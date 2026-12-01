@@ -69,17 +69,16 @@ Development setup, tests, documentation builds, and pull-request guidelines.
 
 ## Citation
 
-If you use **snputils** in your research, please cite [our paper](https://www.biorxiv.org/content/10.64898/2026.02.28.708618):
+If you use **snputils** in your research, please cite [our paper](https://doi.org/10.1093/molbev/msag291):
 
 ```bibtex
 @article{snputils2026,
-    author    = {Bonet, David and Comajoan Cara, Marçal and Barrabés, Míriam and Smeriglio, Riccardo and Agrawal, Devang and Aounallah, Khaled and Geleta, Margarita and Dominguez Mantes, Albert and Thomassin, Christophe and Shanks, Cole and Huang, Edward C. and Franquesa Monés, Marc and Luis, Aina and Saurina, Joan and Perera, Maria and López, Cayetana and Sabat, Benet Oriol and Abante, Jordi and Moreno-Grau, Sonia and Mas Montserrat, Daniel and Ioannidis, Alexander G.},
-    title     = {{snputils}: A High-Performance {Python} Library for Genetic Variation and Population Structure},
-    year      = {2026},
-    doi       = {10.64898/2026.02.28.708618},
-    url       = {https://www.biorxiv.org/content/10.64898/2026.02.28.708618},
-    journal   = {bioRxiv},
-    publisher = {Cold Spring Harbor Laboratory},
+    title   = {{snputils}: A High-Performance Python Library for Genetic Variation and Population Structure},
+    author  = {Bonet, David and Comajoan Cara, Mar{\c{c}}al and Barrab{\'e}s, M{\'i}riam and Smeriglio, Riccardo and Geleta, Margarita and Dominguez Mantes, Albert and Thomassin, Christophe and Agrawal, Devang and Shanks, Cole and Huang, Edward C. and Aounallah, Khaled and Franquesa Mon{\'e}s, Marc and Luis, Aina and Saurina, Joan and Perera, Maria and L{\'o}pez, Cayetana and Jaras, Ainel and Oriol Sabat, Benet and Abante, Jordi and Moreno-Grau, Sonia and Mas Montserrat, Daniel and Ioannidis, Alexander G.},
+    journal = {Molecular Biology and Evolution},
+    year    = {2026},
+    doi     = {10.1093/molbev/msag291},
+    url     = {https://doi.org/10.1093/molbev/msag291},
 }
 ```
 

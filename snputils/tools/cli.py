@@ -692,6 +692,11 @@ def _add_sex_check_arguments(parser: argparse.ArgumentParser) -> None:
         help="Flag non-empty samples with fewer than this many callable X genotypes (0 disables).",
     )
     parser.add_argument(
+        "--pass-only",
+        action="store_true",
+        help="Keep VCF/BCF records with FILTER equal to PASS or '.'. Ignored for BED/PGEN.",
+    )
+    parser.add_argument(
         "--assume-x",
         dest="assume_x",
         action="store_true",

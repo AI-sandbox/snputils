@@ -137,7 +137,7 @@ ibd_pairs = snpobj.flag_related_pairs(method="ibd", ibdobj=ibdobj)
 .. autofunction:: snputils.sex_check
 ```
 
-The function uses the internally bundled Zigo distilled polynomial model. See
+The function uses the bundled Zigo ratio model on non-PAR chromosome-X SNPs. See
 {doc}`../user_guide/analysis` for output interpretation, limitations, and the
 Zigo paper citation.
 

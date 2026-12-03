@@ -83,7 +83,8 @@ snputils sex-check \
 
 The optional sex table must have a sample column (`IID`, `Individual ID`, or
 `sample`) and a sex column (`SEX` or `Gender`). PLINK FAM/PSAM sex metadata is
-used automatically when available. See {doc}`../user_guide/analysis` for result
+used automatically when available. Use `--pass-only` to keep VCF/BCF records
+with FILTER equal to `PASS` or `.`. See {doc}`../user_guide/analysis` for result
 columns, low-information handling, limitations, and the Zigo citation.
 
 **Simulation** — generate admixed haplotype batches (PyTorch required):

@@ -1,3 +1,4 @@
+import json
 from importlib import resources
 
 import numpy as np
@@ -50,11 +51,11 @@ def test_sex_check_selects_x_and_compares_reported_sex() -> None:
     assert results["n_called"].tolist() == [6, 6, 0]
     np.testing.assert_allclose(
         results.loc[0, ["genotype_0_frequency", "genotype_1_frequency", "genotype_2_frequency"]].to_numpy(dtype=float),
-        [0.5, 0.0, 0.5],
+        [1.0, 0.0, 0.0],
     )
     np.testing.assert_allclose(
         results.loc[1, ["genotype_0_frequency", "genotype_1_frequency", "genotype_2_frequency"]].to_numpy(dtype=float),
-        [1 / 3, 1 / 3, 1 / 3],
+        [2 / 3, 1 / 3, 0.0],
     )
     assert results.loc[0, "p_male"] > 0.99
     assert results.loc[1, "p_female"] > 0.99
@@ -71,7 +72,7 @@ def test_sex_check_reports_mismatch_and_not_compared_statuses() -> None:
     assert results["status"].tolist() == ["mismatch", "not_compared", "unknown"]
 
 
-def test_sex_check_applies_zigo_allele_orientation_normalization() -> None:
+def test_sex_check_polarizes_each_site_only_in_multi_sample_inputs() -> None:
     genotypes = np.array(
         [
             [2, 2, 2, 0],
@@ -82,7 +83,7 @@ def test_sex_check_applies_zigo_allele_orientation_normalization() -> None:
     ).T
     snpobj = SNPObject(
         genotypes=genotypes,
-        samples=["diploid_swap", "haploid_swap", "single_sample"],
+        samples=["s0", "s1", "s2"],
         variants_chrom=["X"] * 4,
     )
 
@@ -93,12 +94,14 @@ def test_sex_check_applies_zigo_allele_orientation_normalization() -> None:
     np.testing.assert_allclose(
         observed,
         [
-            [0.75, 0.0, 0.25],
-            [0.75, 0.25, 0.0],
-            [0.0, 0.25, 0.75],
+            [1.0, 0.0, 0.0],
+            [0.25, 0.75, 0.0],
+            [0.5, 0.25, 0.25],
         ],
     )
     assert results["qc_status"].tolist() == ["pass", "pass", "pass"]
+    single = su.sex_check(SNPObject(genotypes=genotypes[:, :1]), assume_x=True)
+    assert single.loc[0, "genotype_2_frequency"] == 0.75
 
 
 def test_sex_check_supports_haploid_3d_calls_and_ignores_invalid_alleles() -> None:
@@ -126,11 +129,11 @@ def test_sex_check_supports_haploid_3d_calls_and_ignores_invalid_alleles() -> No
     assert results["n_called"].tolist() == [4, 4, 0]
     np.testing.assert_allclose(
         results.loc[0, ["genotype_0_frequency", "genotype_1_frequency", "genotype_2_frequency"]].to_numpy(dtype=float),
-        [0.5, 0.5, 0.0],
+        [1.0, 0.0, 0.0],
     )
     np.testing.assert_allclose(
         results.loc[1, ["genotype_0_frequency", "genotype_1_frequency", "genotype_2_frequency"]].to_numpy(dtype=float),
-        [0.25, 0.5, 0.25],
+        [0.5, 0.5, 0.0],
     )
     assert results["inferred_sex"].tolist()[:2] == ["male", "female"]
     assert results["status"].tolist() == ["match", "match", "unknown"]
@@ -144,17 +147,48 @@ def test_sex_check_model_matches_zigo_regression_points() -> None:
             [0.9, 0.1, 0.0],
             [0.34, 0.33, 0.33],
             [0.0, 0.0, 1.0],
+            [0.0, 0.1, 0.9],
+            [0.19, 0.09, 0.72],
+            [0.489999, 0.000001, 0.51],
         ]
     )
     p_male, p_female = _predict_zigo(features)
 
     np.testing.assert_allclose(
         p_male,
-        [0.9985400181, 0.9999909773, 0.864049109, 0.000151050894, 1.0],
+        [1.0, 1.0, 0.00014853446405104179, 0.00040365551192702496, 1.0,
+         0.546231320928746, 0.3069228303192567, 0.999999],
         rtol=1e-8,
         atol=1e-10,
     )
     np.testing.assert_allclose(p_female, 1.0 - p_male)
+
+
+def test_sex_check_counts_actual_alleles_for_mixed_ploidy_dosages() -> None:
+    snpobj = SNPObject(
+        genotypes=np.array([[0, 2], [1, 0], [2, 1], [np.nan, 0.5]]),
+        calldata_ploidy=np.array([[1, 2], [1, 2], [1, 2], [2, 2]]),
+    )
+    report = su.sex_check(snpobj, assume_x=True)
+    # At the first site, the diploid ALT outweighs the haploid REF.
+    np.testing.assert_equal(report["n_called"].to_numpy(), [2, 3])
+    np.testing.assert_allclose(report["genotype_2_frequency"], [1, 0])
+    np.testing.assert_allclose(report["genotype_1_frequency"], [0, 1 / 3])
+
+
+def test_assume_x_still_selects_nonpar_snps() -> None:
+    snpobj = SNPObject(
+        genotypes=np.array([[1], [0], [2], [1], [1], [1], [1]]),
+        variants_pos=[2_781_479, 2_781_480, 154_931_043, 154_931_044, 3_000_000, 3_000_000, 3_000_000],
+        variants_ref=["A", "c", "G", "A", "AT", "A", "N"],
+        variants_alt=["T", "g", "C", "T", "T", "G,T", "A"],
+    )
+    report = su.sex_check(snpobj, assume_x=True)
+    assert report.loc[0, "n_called"] == 2
+    assert report.loc[0, "genotype_2_frequency"] == 0.5
+    snpobj.variants_pos = np.ones(7, dtype=int)
+    with pytest.raises(ValueError, match="non-PAR"):
+        su.sex_check(snpobj, assume_x=True)
 
 
 def test_sex_check_requires_x_metadata_unless_explicitly_overridden() -> None:
@@ -186,6 +220,6 @@ def test_sex_check_rejects_missing_hard_calls_and_invalid_threshold() -> None:
 
 
 def test_zigo_model_is_available_as_package_data() -> None:
-    model = resources.files("snputils.snp").joinpath("models", "zigo.json")
+    model = resources.files("snputils.snp").joinpath("models", "zigo_ratio.json")
     assert model.is_file()
-    assert '"degree": 6' in model.read_text(encoding="utf-8")
+    assert json.loads(model.read_text(encoding="utf-8"))["type"] == "ratio"

@@ -1,0 +1,6 @@
+{
+  "type": "ratio",
+  "description": "P(male) = sigmoid(hom_alt/het - threshold_inv): male if het/hom_alt < 1/threshold_inv. Found by symbolic regression (PySR, logistic loss) on simulated X-chromosome genotype proportions.",
+  "intercept": -8.814545,
+  "het_hom_alt_threshold": 0.11345
+}

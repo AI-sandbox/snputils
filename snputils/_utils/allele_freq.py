@@ -94,6 +94,39 @@ def _aggregate_2d_integer_genotypes(
     return afs, counts, pops.tolist()
 
 
+def _aggregate_phased_integer_genotypes(
+    gt: np.ndarray, pop_indices: np.ndarray, pops: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
+    """Count called and alternate haplotypes in contiguous population groups."""
+    n_snps, n_samples, _ = gt.shape
+    counts = np.empty((n_snps, pops.size), dtype=np.int64)
+    afs = np.full(counts.shape, np.nan)
+    if not gt.size:
+        return afs, counts, pops.tolist()
+
+    # Each sample occupies two columns after flattening the haplotype axis.
+    starts = 2 * np.r_[0, np.cumsum(np.bincount(pop_indices))[:-1]]
+    order = np.argsort(pop_indices) if np.any(pop_indices[1:] < pop_indices[:-1]) else None
+
+    # Limit the integer reduction workspace to about 8 MiB per block.
+    block_rows = max(1, (8 * 1024**2) // (2 * n_samples * np.dtype(np.int64).itemsize))
+    for start in range(0, n_snps, block_rows):
+        rows = slice(start, start + block_rows)
+        calls = gt[rows]
+        if order is not None:
+            calls = np.take(calls, order, axis=1)
+        calls = calls.reshape(len(calls), 2 * n_samples)
+        # Each observed haplotype counts even if its partner is missing.
+        if pops.size == 1:
+            counts[rows, 0] = (calls >= 0).sum(axis=1, dtype=np.int64)
+            alt = (calls == 1).sum(axis=1, dtype=np.int64, keepdims=True)
+        else:
+            np.add.reduceat(calls >= 0, starts, axis=1, dtype=np.int64, out=counts[rows])
+            alt = np.add.reduceat(calls == 1, starts, axis=1, dtype=np.int64)
+        np.divide(alt, counts[rows], out=afs[rows], where=counts[rows] > 0)
+    return afs, counts, pops.tolist()
+
+
 def _normalize_lai_for_mask(
     calldata_lai: np.ndarray,
     *,
@@ -163,11 +196,17 @@ def aggregate_pop_allele_freq(
         except (TypeError, ValueError) as exc:
             raise ValueError("Allele-frequency statistics require numeric genotypes.") from exc
 
-    if np.any(np.isposinf(numeric_gt)):
+    phased_integer = gt.ndim == 3 and gt.dtype.kind in "iu"
+    if not phased_integer and np.any(np.isposinf(numeric_gt)):
         raise ValueError("Allele-frequency statistics do not support infinite genotype values.")
     if gt.ndim == 3:
-        called = np.isfinite(numeric_gt) & (numeric_gt >= 0)
-        if np.any(called & (numeric_gt != 0) & (numeric_gt != 1)):
+        if phased_integer:
+            # Negative integers are missing, so only the upper bound matters.
+            invalid_calls = gt.max(initial=0) > 1
+        else:
+            called = np.isfinite(numeric_gt) & (numeric_gt >= 0)
+            invalid_calls = np.any(called & (numeric_gt != 0) & (numeric_gt != 1))
+        if invalid_calls:
             raise ValueError("Allele-frequency statistics currently support only biallelic allele calls.")
     elif np.any(numeric_gt > 2):
         raise ValueError("Allele-frequency statistics currently support only biallelic dosages between 0 and 2.")
@@ -202,6 +241,9 @@ def aggregate_pop_allele_freq(
             pseudohaploid=pseudohaploid,
             force_diploid=force_diploid_2d,
         )
+
+    if gt.ndim == 3 and gt.shape[2] == 2 and gt.dtype.kind in "iu" and pseudohaploid is False:
+        return _aggregate_phased_integer_genotypes(gt, pop_indices, pops)
 
     # Compute alt allele counts and haplotype counts per SNP and sample
     if gt.ndim == 3:

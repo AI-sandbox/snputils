@@ -3,6 +3,19 @@ import warnings
 import numpy as np
 
 
+def canonical_chromosome(chromosome: object) -> str:
+    if isinstance(chromosome, bytes):
+        chromosome = chromosome.decode("utf-8")
+    text = str(chromosome).strip()
+    lower = text.lower()
+    if lower.startswith("chr"):
+        text = text[3:]
+    text = text.strip()
+    if text.isdigit():
+        return str(int(text))
+    return text.lower()
+
+
 def snp_indices_by_chromosome(chromosomes: np.ndarray, positions: np.ndarray) -> dict[object, np.ndarray]:
     """Group original SNP indices by chromosome, excluding rows with missing coordinates."""
     import pandas as pd

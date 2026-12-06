@@ -5,13 +5,14 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set,
 
 import numpy as np
 
-from snputils._utils.allele_freq import aggregate_pop_allele_freq
+from snputils._utils.ancestry import canonical_chromosome
+from snputils._utils.allele_freq import _ancestry_mask, _validate_allele_freq_genotypes, aggregate_pop_allele_freq
 
 
 def _slice_variant_axis(arr: Any, start: int, stop: int) -> Any:
     if arr is None:
         return None
-    arr = np.asarray(arr)
+    arr = np.asanyarray(arr)
     if arr.ndim == 0:
         return arr
     return arr[start:stop, ...]
@@ -42,17 +43,6 @@ def _iter_snpobject_chunks(snpobj: Any, chunk_size: int) -> Iterator[Any]:
             calldata_lai=_slice_variant_axis(snpobj.calldata_lai, start, stop),
             ancestry_map=snpobj.ancestry_map,
         )
-
-
-def _canonical_chromosome(chromosome: Any) -> str:
-    text = str(chromosome).strip()
-    lower = text.lower()
-    if lower.startswith("chr"):
-        text = text[3:]
-    text = text.strip()
-    if text.isdigit():
-        return str(int(text))
-    return text.lower()
 
 
 class _IterWindowsLAIMapper:
@@ -112,7 +102,7 @@ class _IterWindowsLAIMapper:
                 raise ValueError(
                     "LAI `iter_windows` chunks must provide `chromosomes` with one value per window."
                 )
-            chrom = np.asarray([_canonical_chromosome(c) for c in chrom], dtype=object)
+            chrom = np.asarray([canonical_chromosome(c) for c in chrom], dtype=object)
 
             physical_pos = chunk.get("physical_pos", None)
             if physical_pos is None:
@@ -221,7 +211,7 @@ class _IterWindowsLAIMapper:
         calldata_lai = np.full((n_snps, n_samples_expected, 2), -1, dtype=np.int16)
 
         for snp_idx in range(n_snps):
-            chrom = _canonical_chromosome(variants_chrom[snp_idx])
+            chrom = canonical_chromosome(variants_chrom[snp_idx])
             try:
                 pos = int(variants_pos[snp_idx])
             except Exception as exc:
@@ -472,4 +462,140 @@ def allele_freq_stream(
     return freq_out
 
 
-__all__ = ["allele_freq_stream"]
+def _align_window_samples(laiobj, samples):
+    lai = np.asanyarray(laiobj.lai)
+    haplotypes = laiobj.haplotypes
+    if haplotypes is None:
+        lai_names = laiobj.samples
+        if lai_names is None and samples is None:
+            return lai
+        if lai_names is None:
+            raise ValueError("LAI sample identifiers are required for named genotype samples.")
+        # With sample identifiers alone, columns follow diploid phase order.
+        haplotypes = [f"{name}.{phase}" for name in lai_names for phase in (0, 1)]
+    if samples is None:
+        raise ValueError("Genotype sample identifiers are required for named ancestry columns.")
+    if len(samples) != len(set(samples)):
+        raise ValueError("Genotype sample identifiers must be unique.")
+    expected = [f"{name}.{phase}" for name in samples for phase in (0, 1)]
+    if len(haplotypes) != lai.shape[1]:
+        raise ValueError("Haplotype identifiers do not match the ancestry columns.")
+    if np.array_equal(haplotypes, expected):
+        return lai
+    by_haplotype = {name: i for i, name in enumerate(haplotypes)}
+    if len(by_haplotype) != len(haplotypes):
+        raise ValueError("LAI haplotype identifiers must be unique.")
+    try:
+        order = [by_haplotype[name] for name in expected]
+    except KeyError as exc:
+        raise ValueError(f"Missing ancestry for sample haplotype {exc.args[0]!r}.") from exc
+    return lai[:, order]
+
+
+def ancestry_allele_freq_stream(
+    data: Any,
+    laiobj: Any,
+    *,
+    ancestries: Sequence[Union[str, int]],
+    chunk_size: int = 1024,
+    return_counts: bool = False,
+    **iter_kwargs,
+) -> Any:
+    """Compute cohort-wide biallelic ALT frequencies by local ancestry in one pass.
+
+    Supply a phased SNPObject, a reader exposing iter_read, or an iterable of
+    phased SNPObject chunks. Supply local ancestry as a LocalAncestryObject,
+    an LAI reader or a window file path. Windows stay in memory at their
+    native resolution. Window starts must be sorted within each chromosome.
+    Coordinate matching follows LocalAncestryObject.convert_to_snp_level.
+
+    The result is a (variants, ancestries) float64 array. Columns follow the
+    supplied order of ancestry codes. With return_counts=True, also return
+    int64 called-haplotype counts of the same shape. Missing alleles, masked
+    genotypes or ancestry labels, and uncovered positions contribute zero
+    calls. A zero count gives a NaN
+    frequency. Named genotype samples may be a reordered subset of the LAI
+    samples. Additional keyword arguments are passed to the genotype reader.
+    """
+    from snputils.ancestry.genobj.local import LocalAncestryObject
+    from snputils.ancestry.io.local.read import LAIReader
+    from snputils.snp.genobj.snpobj import SNPObject
+
+    if isinstance(ancestries, (bytes, str)):
+        raise ValueError("Provide a sequence of ancestry codes.")
+    codes = tuple(ancestries)
+    if not codes or len({str(code) for code in codes}) != len(codes):
+        raise ValueError("Provide a nonempty sequence of distinct ancestry codes.")
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be >= 1.")
+    if isinstance(laiobj, (str, PathLike)):
+        laiobj = LAIReader(laiobj)
+    if not isinstance(laiobj, LocalAncestryObject):
+        laiobj = laiobj.read()
+    if laiobj.chromosomes is None or laiobj.physical_pos is None:
+        raise ValueError("LAI windows need chromosome labels and physical positions.")
+
+    if "sample_labels" in iter_kwargs:
+        raise TypeError("sample_labels is unsupported for cohort-wide ancestry frequencies.")
+    if iter_kwargs and not callable(getattr(data, "iter_read", None)):
+        raise TypeError("Genotype reader options require data with an iter_read method.")
+    if isinstance(data, SNPObject):
+        chunks = _iter_snpobject_chunks(data, chunk_size)
+    elif hasattr(data, "iter_read"):
+        chunks = data.iter_read(chunk_size=chunk_size, **iter_kwargs)
+    else:
+        chunks = iter(data)
+
+    window_groups = laiobj._windows_by_chromosome()
+    aligned_lai = None
+    first_samples = None
+    counts_parts, alt_parts = [], []
+    for chunk in chunks:
+        genotype_mask = np.ma.getmask(chunk.genotypes)
+        # Zero is a valid placeholder for every supported dtype, including
+        # unsigned calls. Exclude these placeholders from the denominator below.
+        gt = np.asarray(np.ma.filled(chunk.genotypes, 0))
+        if gt.ndim != 3 or gt.shape[2] != 2:
+            raise ValueError("Phased genotypes with two haplotypes per sample are required.")
+        gt = _validate_allele_freq_genotypes(gt, chunk.variants_alt)
+        if chunk.variants_chrom is None or chunk.variants_pos is None:
+            raise ValueError("Genotypes need chromosome labels and physical positions.")
+        samples = None if chunk.samples is None else tuple(chunk.samples)
+        if aligned_lai is None:
+            first_samples = samples
+            aligned_lai = _align_window_samples(laiobj, samples)
+        if samples != first_samples or aligned_lai.shape[1] != 2 * gt.shape[1]:
+            raise ValueError("Genotype samples must be aligned across chunks.")
+        windows = laiobj._snp_window_indices(chunk.variants_chrom, chunk.variants_pos, window_groups)
+        if len(windows) != len(gt):
+            raise ValueError("Genotype rows and variant coordinates must be aligned.")
+        counts = np.zeros((len(gt), len(codes)), dtype=np.int64)
+        alt = np.zeros_like(counts)
+        boundaries = np.r_[0, np.flatnonzero(windows[1:] != windows[:-1]) + 1, len(windows)]
+        for start, stop in zip(boundaries[:-1], boundaries[1:]):
+            if start == stop or windows[start] < 0:
+                continue
+            row = aligned_lai[windows[start]]
+            calls = gt[start:stop].reshape(stop - start, aligned_lai.shape[1])
+            membership = np.column_stack([
+                np.ma.filled(_ancestry_mask(row, code), False) for code in codes
+            ]).astype(np.float64)
+            called = calls >= 0
+            if genotype_mask is not np.ma.nomask:
+                called &= ~genotype_mask[start:stop].reshape(calls.shape)
+            # Each product sums unit values, exactly representable in float64.
+            counts[start:stop] = called @ membership
+            alt[start:stop] = (calls == 1) @ membership
+        counts_parts.append(counts)
+        alt_parts.append(alt)
+
+    if not counts_parts:
+        raise ValueError("No genotype chunks were provided.")
+    counts = np.concatenate(counts_parts)
+    alt = np.concatenate(alt_parts)
+    freq = np.full(counts.shape, np.nan)
+    np.divide(alt, counts, out=freq, where=counts > 0)
+    return (freq, counts) if return_counts else freq
+
+
+__all__ = ["allele_freq_stream", "ancestry_allele_freq_stream"]

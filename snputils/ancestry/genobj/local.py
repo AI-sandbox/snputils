@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     from snputils.snp.genobj.snpobj import SNPObject
 
 from snputils._utils.printing import array_shape, format_repr
-from snputils._utils.ancestry import known_lai_values, snp_indices_by_chromosome
+from snputils._utils.ancestry import canonical_chromosome, known_lai_values, snp_indices_by_chromosome
 from .base import AncestryObject
 
 log = logging.getLogger(__name__)
@@ -618,6 +618,60 @@ class LocalAncestryObject(AncestryObject):
             laiobj['lai'] = filtered_lai
             return laiobj
 
+    def _windows_by_chromosome(self):
+        """Index windows by the same chromosome names used by the streaming mapper."""
+        import pandas as pd
+
+        starts = self.physical_pos[:, 0]
+        ends = self.physical_pos[:, 1]
+        missing_ends = pd.isna(np.asarray(ends)) | np.ma.getmask(ends)
+        has_missing_ends = bool(np.any(missing_ends))
+        groups = {}
+        for chrom, rows in snp_indices_by_chromosome(self.chromosomes, starts).items():
+            if has_missing_ends:
+                rows = rows[~missing_ends[rows]]
+            groups.setdefault(canonical_chromosome(chrom), []).append(rows)
+        raw_starts = np.asarray(starts)
+        for chrom, parts in groups.items():
+            rows = parts[0] if len(parts) == 1 else np.sort(np.concatenate(parts))
+            if rows.size > 1 and np.any(raw_starts[rows[1:]] < raw_starts[rows[:-1]]):
+                rows = rows[np.argsort(raw_starts[rows], kind="stable")]
+            groups[chrom] = rows
+        return groups
+
+    def _snp_window_indices(self, chromosomes: np.ndarray, positions: np.ndarray, window_groups=None) -> np.ndarray:
+        """Return each SNP's window index, with -1 for unassigned SNPs."""
+        if len(positions) != len(chromosomes):
+            raise ValueError("`variants_pos` and `variants_chrom` must have the same length.")
+        if window_groups is None:
+            window_groups = self._windows_by_chromosome()
+        result = np.full(len(positions), -1, dtype=np.intp)
+        for chrom, rows in snp_indices_by_chromosome(chromosomes, positions).items():
+            windows = window_groups.get(canonical_chromosome(chrom))
+            if windows is None or windows.size == 0:
+                continue
+            pos = np.asarray(positions)[rows]
+            within = np.searchsorted(self.physical_pos[windows, 0], pos, side="right") - 1
+            ends = self.physical_pos[windows, 1]
+            valid = (within >= 0) & (pos <= ends[within])
+            result[rows[valid]] = windows[within[valid]]
+            if valid.all() or not np.any(ends[1:] < ends[:-1]):
+                continue
+
+            # A nested window can end before an earlier window. For misses,
+            # sweep in position order, keeping the latest covering window on top.
+            misses = np.flatnonzero(~valid & (within >= 0))
+            active = []
+            next_window = 0
+            for i in misses[np.argsort(pos[misses])]:
+                active.extend(range(next_window, within[i] + 1))
+                next_window = within[i] + 1
+                while active and ends[active[-1]] < pos[i]:
+                    active.pop()
+                if active:
+                    result[rows[i]] = windows[active[-1]]
+        return result
+
     def convert_to_snp_level(
         self,
         snpobject: Optional['SNPObject'] = None,
@@ -637,6 +691,8 @@ class LocalAncestryObject(AncestryObject):
         If SNP positions (`variants_pos`) and/or chromosomes (`variants_chrom`) are not specified, the method generates 
         SNPs uniformly across the start and end positions of each genomic window. Otherwise, the provided SNP 
         coordinates are used to assign ancestry values based on their respective windows.
+        At overlapping positions, the covering window with the latest start takes
+        precedence. For equal starts, the later input row takes precedence.
         SNPs with null or masked chromosome labels or positions retain missing ancestry (``-1``)
         and produce one warning per conversion.
 
@@ -695,13 +751,24 @@ class LocalAncestryObject(AncestryObject):
 
         if variants_pos is None or variants_chrom is None:
             # Generate all SNP positions and corresponding chromosome labels between window boundaries
+            import pandas as pd
+
+            starts = self.physical_pos[:, 0]
+            ends = self.physical_pos[:, 1]
+            missing_coords = (
+                pd.isna(np.asarray(self.chromosomes)) | np.ma.getmask(self.chromosomes)
+                | pd.isna(np.asarray(starts)) | np.ma.getmask(starts)
+                | pd.isna(np.asarray(ends)) | np.ma.getmask(ends)
+            )
             variants_pos_list = []
             variants_chrom_list = []
             ancestry_list = []
 
             for i in range(self.n_windows):
-                start = int(self.physical_pos[i, 0])
-                end = int(self.physical_pos[i, 1])
+                if missing_coords[i]:
+                    continue
+                start = int(starts[i])
+                end = int(ends[i])
                 chrom = self.chromosomes[i]
 
                 # Generate SNP positions at each base pair within the window range
@@ -729,38 +796,8 @@ class LocalAncestryObject(AncestryObject):
                 variants_chrom = np.empty(0, dtype=np.asarray(self.chromosomes).dtype)
                 calldata_lai = lai_reshaped[:0] if lai_format == "3D" else self.lai[:0]
         else:
-            # Use the provided SNP positions and chromosomes
-            n_snps = len(variants_pos)
-            if len(variants_chrom) != n_snps:
-                raise ValueError("`variants_pos` and `variants_chrom` must have the same length.")
-
-            # Initialize an array to store the corresponding window index for each SNP
-            # Default value is -1, meaning no matching window found
-            snp_to_window_indices = np.full(n_snps, -1, dtype=int)
-
-            snps_by_chrom = snp_indices_by_chromosome(variants_chrom, variants_pos)
-            positions = np.asarray(variants_pos)
-            for chrom, snp_indices in snps_by_chrom.items():
-                snp_pos_chr = positions[snp_indices]
-                
-                # Get indices of windows that belong to the current chromosome
-                window_indices = np.where(self.chromosomes == chrom)[0]
-                if window_indices.size == 0:
-                    continue  # Skip if no windows exist for this chromosome
-                
-                # Extract start and end positions of the windows on this chromosome
-                window_starts_chr = self.physical_pos[:, 0][window_indices]
-                window_ends_chr = self.physical_pos[:, 1][window_indices]
-                
-                # Find the right-most window that a SNP would fit into (sorted order)
-                inds = np.searchsorted(window_starts_chr, snp_pos_chr, side='right') - 1
-                
-                # Mask valid SNPs: ensure they are within a valid range and fall inside window boundaries
-                valid_mask = (inds >= 0) & (inds < len(window_starts_chr)) & (snp_pos_chr <= window_ends_chr[inds])
-
-                # Assign valid SNPs to their corresponding window indices
-                snp_to_window_indices[snp_indices[valid_mask]] = window_indices[inds[valid_mask]]
-                log.debug(f"Number of SNPs within window ranges for chromosome {chrom}: {valid_mask.sum()}")
+            snp_to_window_indices = self._snp_window_indices(variants_chrom, variants_pos)
+            n_snps = len(snp_to_window_indices)
 
             # Initialize SNP-level ancestry array with a missing-value sentinel.
             # `-1` marks SNPs that do not fall within any LAI window.

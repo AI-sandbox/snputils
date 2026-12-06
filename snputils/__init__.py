@@ -59,6 +59,7 @@ _LAZY_ATTRS: Dict[str, Tuple[str, str]] = {
     "StreamingPCA": (".processing", "StreamingPCA"),
     "mdPCA": (".processing", "mdPCA"),
     "maasMDS": (".processing", "maasMDS"),
+    "ancestry_allele_freq_stream": (".stats", "ancestry_allele_freq_stream"),
     "allele_freq_stream": (".stats", "allele_freq_stream"),
     "MultiPhenotypeObject": (".phenotype", "MultiPhenotypeObject"),
     "PhenotypeObject": (".phenotype", "PhenotypeObject"),

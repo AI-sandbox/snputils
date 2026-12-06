@@ -182,29 +182,8 @@ def _ancestry_mask(lai: np.ndarray, ancestry: Union[str, int]) -> np.ndarray:
     return lai.astype(str, copy=False) == str(ancestry)
 
 
-def aggregate_pop_allele_freq(
-    genotypes: np.ndarray,
-    sample_labels: Sequence[Any],
-    *,
-    alternate_alleles: Optional[np.ndarray] = None,
-    ancestry: Optional[Union[str, int]] = None,
-    calldata_lai: Optional[np.ndarray] = None,
-    pseudohaploid: Union[bool, int] = False,
-    force_diploid_2d: bool = True,
-) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
-    """
-    Aggregate sample-level genotypes into per-population allele frequencies.
-
-    Genotype encoding supported:
-        - 3D (n_snps, n_samples, 2): haplotype calls in {0,1}, missing as negative or NaN
-        - 2D (n_snps, n_samples): diploid dosages in {0,1,2}; missing as negative or NaN
-
-    Returns:
-        afs: float array (n_snps, n_pops)
-        counts: int array (n_snps, n_pops) with called haplotypes per SNP and population
-        pops: list of population labels in column order
-    """
-    gt = np.asarray(genotypes)
+def _validate_allele_freq_genotypes(gt: np.ndarray, alternate_alleles: Optional[np.ndarray]) -> np.ndarray:
+    """Validate biallelic genotypes and return their numeric representation."""
     if gt.ndim not in (2, 3):
         raise ValueError("'genotypes' must be 2D or 3D array")
 
@@ -237,6 +216,34 @@ def aggregate_pop_allele_freq(
             raise ValueError("Allele-frequency statistics currently support only biallelic allele calls.")
     elif np.any(numeric_gt > 2):
         raise ValueError("Allele-frequency statistics currently support only biallelic dosages between 0 and 2.")
+    return numeric_gt
+
+
+def aggregate_pop_allele_freq(
+    genotypes: np.ndarray,
+    sample_labels: Sequence[Any],
+    *,
+    alternate_alleles: Optional[np.ndarray] = None,
+    ancestry: Optional[Union[str, int]] = None,
+    calldata_lai: Optional[np.ndarray] = None,
+    pseudohaploid: Union[bool, int] = False,
+    force_diploid_2d: bool = True,
+) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
+    """
+    Aggregate sample-level genotypes into per-population allele frequencies.
+
+    Genotype encoding supported:
+        - 3D (n_snps, n_samples, 2): haplotype calls in {0,1}, missing as negative or NaN
+        - 2D (n_snps, n_samples): diploid dosages in {0,1,2}; missing as negative or NaN
+
+    Returns:
+        afs: float array (n_snps, n_pops)
+        counts: int array (n_snps, n_pops) with called haplotypes per SNP and population
+        pops: list of population labels in column order
+    """
+    gt = np.asarray(genotypes)
+    _validate_allele_freq_genotypes(gt, alternate_alleles)
+    phased_integer = gt.ndim == 3 and gt.dtype.kind in "iu"
 
     n_snps = gt.shape[0]
     n_samples = gt.shape[1]

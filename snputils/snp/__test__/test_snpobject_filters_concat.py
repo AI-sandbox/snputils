@@ -490,6 +490,30 @@ def test_flag_related_pairs_returns_empty_dataframe_with_expected_columns():
         "kinship",
         "n_variants",
     ]
+    assert pairs.dtypes.tolist() == [np.int64, np.int64, np.float64, np.float64, np.int64]
+
+
+def test_flag_related_pairs_lists_upper_triangle_pairs_in_row_order():
+    rng = np.random.default_rng(0)
+    base = rng.integers(0, 3, size=(200, 6)).astype(float)
+    dosages = np.concatenate([base, base[:, [4, 0, 2]]], axis=1)
+    dosages[rng.random(dosages.shape) < 0.05] = np.nan
+    snpobj = SNPObject(
+        genotypes=dosages,
+        samples=np.array([f"s{i}" for i in range(9)], dtype=object),
+    )
+    kinship = snpobj.relatedness(scale="kinship")
+    _, counts = _manual_grm(dosages)
+
+    pairs = snpobj.flag_related_pairs(threshold=0.3, block_size=64)
+
+    expected = [(i, j) for i in range(9) for j in range(i + 1, 9) if kinship[i, j] >= 0.3]
+    assert expected == [(0, 7), (2, 8), (4, 6)]
+    assert list(zip(pairs["sample_index_1"], pairs["sample_index_2"])) == expected
+    assert pairs["sample_1"].tolist() == [f"s{i}" for i, _ in expected]
+    assert pairs["sample_2"].tolist() == [f"s{j}" for _, j in expected]
+    assert pairs["n_variants"].tolist() == [counts[i, j] for i, j in expected]
+    np.testing.assert_allclose(pairs["kinship"], [kinship[i, j] for i, j in expected])
 
 
 def test_prune_related_samples_removes_lower_call_rate_sample_and_preserves_metadata():

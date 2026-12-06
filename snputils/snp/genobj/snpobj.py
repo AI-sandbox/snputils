@@ -2279,9 +2279,10 @@ class SNPObject:
             standardized = (block - (2.0 * allele_freq[:, None])) / scale[:, None]
             standardized[~called] = 0.0
 
-            called_int = called.astype(np.int64, copy=False)
+            # Integer matmul bypasses BLAS. Float64 counts stay exact below 2**53.
+            called_float = called.astype(np.float64)
             numerator += standardized.T @ standardized
-            counts += called_int.T @ called_int
+            counts += (called_float.T @ called_float).astype(np.int64)
 
         relatedness = np.full(numerator.shape, np.nan, dtype=float)
         valid = counts >= min_variants
@@ -3182,34 +3183,26 @@ class SNPObject:
         )
         columns.extend(["relationship", "kinship", *metric_columns])
 
-        records = []
-        n_samples = sample_indexes.size
-        for first in range(n_samples):
-            for second in range(first + 1, n_samples):
-                value = kinship[first, second]
-                if not np.isfinite(value) or value < threshold:
-                    continue
-                record = {
-                    "sample_index_1": int(sample_indexes[first]),
-                    "sample_index_2": int(sample_indexes[second]),
-                    "relationship": float(relationship[first, second]),
-                    "kinship": float(value),
-                }
-                if include_names:
-                    record["sample_1"] = sample_names[sample_indexes[first]]
-                    record["sample_2"] = sample_names[sample_indexes[second]]
-                for column in metric_columns:
-                    metric_value = extra_metrics[column][first, second]
-                    if column in {"n_variants", "n_segments"}:
-                        metric_value = int(metric_value)
-                    else:
-                        metric_value = float(metric_value)
-                    record[column] = metric_value
-                records.append(record)
+        related = np.triu(np.isfinite(kinship) & (kinship >= threshold), k=1)
+        first, second = np.nonzero(related)
+        first_indexes = np.asarray(sample_indexes)[first]
+        second_indexes = np.asarray(sample_indexes)[second]
+        data = {
+            "sample_index_1": first_indexes.astype(np.int64),
+            "sample_index_2": second_indexes.astype(np.int64),
+            "relationship": relationship[first, second].astype(float),
+            "kinship": kinship[first, second].astype(float),
+        }
+        if include_names:
+            data["sample_1"] = sample_names[first_indexes]
+            data["sample_2"] = sample_names[second_indexes]
+        for column in metric_columns:
+            metric_dtype = np.int64 if column in {"n_variants", "n_segments"} else float
+            data[column] = np.asarray(extra_metrics[column])[first, second].astype(metric_dtype)
 
         import pandas as pd
 
-        return pd.DataFrame.from_records(records, columns=columns)
+        return pd.DataFrame(data, columns=columns)
 
     def prune_related_samples(
         self,

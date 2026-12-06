@@ -9,6 +9,12 @@ import operator
 
 import numpy as np
 import polars as pl
+
+try:
+    from snputils.snp.io.read._vcf import decode_phased_rows
+except ImportError:
+    decode_phased_rows = None
+
 from snputils._utils.genotypes import (
     ExplicitGenotypeMode,
     GenotypeMode,
@@ -854,6 +860,24 @@ def _sample_field_bounds(
     return starts, ends
 
 
+_GT_CALLS_PER_BATCH = 131_072
+# Scanning all tabs in NumPy is faster than nine bytes.find calls per row
+# at moderate widths. On wide, full blocks the prefix scan avoids indexing
+# thousands of sample delimiters per row.
+_PHASED_PREFIX_MIN_SAMPLES = 1_536
+_PHASED_PREFIX_MIN_CALLS = 131_072
+
+
+def _try_decode_fixed_phased(
+    raw: np.ndarray, tabs: np.ndarray, ends: np.ndarray, out: np.ndarray,
+) -> bool:
+    """Decode a full set of fixed-width phased sample fields."""
+    if not np.all(ends - tabs[:, 8] == 4 * out.shape[1]):
+        return False
+    starts = np.ascontiguousarray(tabs[:, 8] + 1, dtype=np.int64)
+    return decode_phased_rows(raw, starts, out)
+
+
 def _write_gt_block(
     raw: np.ndarray,
     tabs: np.ndarray,
@@ -868,13 +892,22 @@ def _write_gt_block(
     if not _field_matches_value(raw, tabs[:, 7] + 1, tabs[:, 8], "GT"):
         raise ValueError("The block fast path requires GT-only sample fields.")
 
-    # Bound the temporary arrays even for blocks containing millions of calls.
-    rows_per_batch = max(1, 131_072 // sample_idxs.size)
+    # Check independent batches so one irregular call only forces general
+    # decoding for its batch. The general parser overwrites partial output.
+    fixed_phased = (
+        not return_dosage and decode_phased_rows is not None
+        and sample_idxs.size == n_samples and np.array_equal(sample_idxs, np.arange(n_samples))
+    )
+    rows_per_batch = max(1, _GT_CALLS_PER_BATCH // sample_idxs.size)
     for lo in range(0, len(ends), rows_per_batch):
         hi = min(lo + rows_per_batch, len(ends))
+        target = slice(offset + lo, offset + hi)
+        if fixed_phased and out.dtype == np.int8 and _try_decode_fixed_phased(
+            raw, tabs[lo:hi], ends[lo:hi], out[target],
+        ):
+            continue
         starts, field_ends = _sample_field_bounds(tabs[lo:hi], ends[lo:hi], n_samples, sample_idxs)
         first, second = _decode_gt_fields(raw, starts, field_ends, require_phase=not return_dosage)
-        target = slice(offset + lo, offset + hi)
         if return_dosage:
             non_diploid = None if non_diploid_chromosomes is None else non_diploid_chromosomes[lo:hi]
             out[target] = sum_diploid_alleles(first, second, missing_as_haploid=non_diploid)
@@ -1666,7 +1699,14 @@ class VCFReader(SNPBaseReader):
 
             row = 0
             remainder = first_line
-            # Wide blocks need a tab offset for every sample field.
+            # For wide, unfiltered phased reads the native decoder checks each
+            # sample delimiter itself. Only the metadata tab offsets are needed.
+            try_phased_tail = (
+                n_samples_total >= _PHASED_PREFIX_MIN_SAMPLES and n_selected == n_samples_total
+                and not return_dosage and region_filter is None and decode_phased_rows is not None
+                and np.array_equal(sample_idxs, np.arange(n_samples_total))
+            )
+            # Bound the tab index for blocks that need the general decoder.
             block_size = (1 if n_samples_total > 128 else 8) * 1024 * 1024
 
             while True:
@@ -1700,9 +1740,27 @@ class VCFReader(SNPBaseReader):
                     if region_filter is None and row + height > n_records:
                         raise ValueError("VCF contains more records than counted.")
 
+                    tabs = None
+                    decoded = False
                     if n_samples_total > 128 and not n_selected:
                         tabs = _first_tabs_by_line(block, line_starts, 9)
-                    else:
+                    elif try_phased_tail and genotypes.dtype == np.int8 and height * n_selected > _PHASED_PREFIX_MIN_CALLS:
+                        try:
+                            prefix = _first_tabs_by_line(block, line_starts, 9)
+                        except ValueError:
+                            pass  # The full parser handles malformed column counts.
+                        else:
+                            if _field_matches_value(raw, prefix[:, 7] + 1, prefix[:, 8], "GT"):
+                                decoded = _try_decode_fixed_phased(
+                                    raw, prefix, content_ends, genotypes[lo:lo + height],
+                                )
+                                if decoded:
+                                    tabs = prefix
+                        # Mixed layouts need per-sample offsets. Use those and
+                        # keep decoding fixed-width batches in the general path.
+                        if not decoded:
+                            try_phased_tail = False
+                    if tabs is None:
                         tabs = np.flatnonzero(raw == ord("\t"))
                         if tabs.size != height * tabs_per_record:
                             raise ValueError("VCF records do not all have the expected number of tab-delimited columns.")
@@ -1735,7 +1793,7 @@ class VCFReader(SNPBaseReader):
                             tabs[:, 4],
                         )
 
-                    if n_selected:
+                    if n_selected and not decoded:
                         non_diploid_chromosomes = (
                             _non_diploid_chromosome_mask_or_none(
                                 _decode_fields(raw, line_starts, tabs[:, 0])

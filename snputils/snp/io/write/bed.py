@@ -10,6 +10,28 @@ from snputils.snp.io.write._plink import coerce_sex_codes
 
 log = logging.getLogger(__name__)
 
+# PLINK 1 two-bit codes indexed by the unsigned byte of each int8 hard call.
+_BED_INDEX = np.array([-9, 0, 1, 2], dtype=np.int8).view(np.uint8)
+_BED_CODE = np.zeros(256, dtype=np.uint8)
+_BED_CODE[_BED_INDEX] = [0b01, 0b11, 0b10, 0b00]
+_BED_VALID = np.zeros(256, dtype=bool)
+_BED_VALID[_BED_INDEX] = True
+_BED_BLOCK_BYTES = 1 << 24
+
+
+def _pack_bed_rows(hardcalls: np.ndarray, row_bytes: int) -> bytes:
+    """Pack variant-major hard calls into SNP-major PLINK 1 bytes."""
+    codes = np.zeros((hardcalls.shape[0], 4 * row_bytes), dtype=np.uint8)
+    codes[:, :hardcalls.shape[1]] = _BED_CODE[hardcalls.view(np.uint8)]
+    quads = codes.reshape(hardcalls.shape[0], row_bytes, 4)
+    packed = (
+        quads[..., 0]
+        | (quads[..., 1] << np.uint8(2))
+        | (quads[..., 2] << np.uint8(4))
+        | (quads[..., 3] << np.uint8(6))
+    )
+    return packed.tobytes()
+
 
 class BEDWriter:
     """Writes an object in bed/bim/fam formats in the specified output path.
@@ -52,41 +74,26 @@ class BEDWriter:
         """
         log.info(f"Writing .bed file: {self.__filename}")
 
-        # pgenlib expects a numeric hardcall matrix in (samples, variants) order.
         hardcalls = phased_to_hardcalls(
             self.__snpobj.genotypes,
             rename_missing_values=rename_missing_values,
             before=before,
             after=after,
         )
-        genotype_matrix = np.asarray(hardcalls.T)
-
-        # Infer the number of samples and variants from the matrix
-        samples, variants = genotype_matrix.shape
+        hardcalls = np.ascontiguousarray(hardcalls, dtype=np.int8)
+        variants, samples = hardcalls.shape
+        row_bytes = (samples + 3) // 4
+        rows_per_block = max(1, _BED_BLOCK_BYTES // max(1, 4 * row_bytes))
+        for start in range(0, variants, rows_per_block):
+            block = hardcalls[start:start + rows_per_block]
+            valid = _BED_VALID[block.view(np.uint8)]
+            if not np.all(valid):
+                raise ValueError(f"Unexpected diploid dosage {int(block[~valid][0])}")
 
         with self.__filename.open("wb") as handle:
             handle.write(bytes([0x6C, 0x1B, 0x01]))
-            for snp_i in range(variants):
-                for start in range(0, samples, 4):
-                    byte = 0
-                    for offset in range(4):
-                        sample_i = start + offset
-                        if sample_i >= samples:
-                            code = 0b00
-                        else:
-                            dosage = int(genotype_matrix[sample_i, snp_i])
-                            if dosage == -9:
-                                code = 0b01
-                            elif dosage == 0:
-                                code = 0b11
-                            elif dosage == 1:
-                                code = 0b10
-                            elif dosage == 2:
-                                code = 0b00
-                            else:
-                                raise ValueError(f"Unexpected diploid dosage {dosage}")
-                        byte |= code << (2 * offset)
-                    handle.write(bytes([byte]))
+            for start in range(0, variants, rows_per_block):
+                handle.write(_pack_bed_rows(hardcalls[start:start + rows_per_block], row_bytes))
 
         log.info(f"Finished writing .bed file: {self.__filename}")
 

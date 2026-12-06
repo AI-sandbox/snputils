@@ -217,11 +217,18 @@ applied as universal defaults.
 
 ### Genetic sex checking with Zigo
 
-{func}`~snputils.sex_check` infers genetic sex from normalized chromosome-X
-genotype-class frequencies using the distilled Zigo polynomial model. It accepts
-an in-memory {class}`~snputils.SNPObject`, automatically recognizes chromosome
-labels `X`, `chrX`, and PLINK `23`, and supports either summed 0/1/2 dosages or
-separate biallelic allele calls.
+{func}`~snputils.sex_check` uses Zigo’s ratio model on biallelic A/C/G/T SNPs
+in the shared GRCh37/GRCh38 non-PAR interval of chromosome X
+(2,781,480 through 154,931,043, inclusive). It recognizes `X`, `chrX`, and
+PLINK `23`. For an in-memory {class}`~snputils.SNPObject` without positions or
+allele labels, supply sites already filtered by the missing criteria.
+
+In multi-sample inputs, the most frequent called allele at each site serves as
+reference. Ties and single-sample inputs keep the original REF. A haploid call
+contributes one allele to this count and one homozygous genotype to its sample.
+For samples with heterozygous calls, `p_male` is the sigmoid of
+`n_hom_alt / n_het - 8.814545`, clipped to [0.000001, 0.999999]. A sample
+with calls and zero heterozygotes gets `p_male = 1`.
 
 ```python
 import snputils as su
@@ -249,7 +256,7 @@ The result is one row per sample:
 | `status` | `match`, `mismatch`, `not_compared`, or `unknown` |
 | `p_male`, `p_female` | Model probabilities, reported explicitly rather than as a PLINK-style `F` column |
 | `n_called` | Number of callable chromosome-X genotypes used |
-| `genotype_0_frequency`, `genotype_1_frequency`, `genotype_2_frequency` | Normalized Zigo model features |
+| `genotype_0_frequency`, `genotype_1_frequency`, `genotype_2_frequency` | Fractions of callable genotypes that are homozygous-reference, heterozygous, and homozygous-alternate after site orientation |
 | `qc_status` | `pass`, `low_information`, or `no_data` |
 
 By default, non-empty samples with fewer than 500 calls are retained but marked
@@ -266,6 +273,13 @@ snputils sex-check \
     --sex-path reported_sex.tsv \
     --results-path sex_check.tsv
 ```
+
+`--pass-only` restricts VCF and BCF input to records with FILTER equal to
+`PASS` or `.`. File input preserves the distinction between a haploid GT such
+as `1` and an incomplete diploid GT such as `1/.`. For in-memory dosages,
+supply `calldata_ploidy` when haploid calls are present. Without it, dosage
+`1` is interpreted as heterozygous. In allele-pair arrays, a single called
+allele with missing padding represents a haploid call.
 
 `--sex-path` is optional and accepts a headered table with an `IID`,
 `Individual ID`, or `sample` column and a `SEX` or `Gender` column. BED and PGEN

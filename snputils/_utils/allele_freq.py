@@ -96,6 +96,7 @@ def _aggregate_2d_integer_genotypes(
 
 def _aggregate_phased_integer_genotypes(
     gt: np.ndarray, pop_indices: np.ndarray, pops: np.ndarray,
+    ancestry_mask: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
     """Count called and alternate haplotypes in contiguous population groups."""
     n_snps, n_samples, _ = gt.shape
@@ -117,12 +118,21 @@ def _aggregate_phased_integer_genotypes(
             calls = np.take(calls, order, axis=1)
         calls = calls.reshape(len(calls), 2 * n_samples)
         # Each observed haplotype counts even if its partner is missing.
+        called = calls >= 0
+        alternate = calls == 1
+        if ancestry_mask is not None:
+            selected = ancestry_mask[rows]
+            if order is not None:
+                selected = np.take(selected, order, axis=1)
+            selected = selected.reshape(calls.shape)
+            called &= selected
+            alternate &= selected
         if pops.size == 1:
-            counts[rows, 0] = (calls >= 0).sum(axis=1, dtype=np.int64)
-            alt = (calls == 1).sum(axis=1, dtype=np.int64, keepdims=True)
+            counts[rows, 0] = called.sum(axis=1, dtype=np.int64)
+            alt = alternate.sum(axis=1, dtype=np.int64, keepdims=True)
         else:
-            np.add.reduceat(calls >= 0, starts, axis=1, dtype=np.int64, out=counts[rows])
-            alt = np.add.reduceat(calls == 1, starts, axis=1, dtype=np.int64)
+            np.add.reduceat(called, starts, axis=1, dtype=np.int64, out=counts[rows])
+            alt = np.add.reduceat(alternate, starts, axis=1, dtype=np.int64)
         np.divide(alt, counts[rows], out=afs[rows], where=counts[rows] > 0)
     return afs, counts, pops.tolist()
 
@@ -153,6 +163,23 @@ def _normalize_lai_for_mask(
             f"Expected {(n_snps, n_samples, 2)}, got {lai.shape}."
         )
     return lai
+
+
+def _ancestry_mask(lai: np.ndarray, ancestry: Union[str, int]) -> np.ndarray:
+    """Compare ancestry labels using their exact string representation."""
+    if lai.dtype.kind in "iu":
+        label = str(ancestry)
+        try:
+            value = int(label)
+        except ValueError:
+            pass
+        else:
+            # Only canonical, representable IDs can use a native comparison.
+            limits = np.iinfo(lai.dtype)
+            if str(value) == label and limits.min <= value <= limits.max:
+                return lai == lai.dtype.type(value)
+        return np.zeros(lai.shape, dtype=bool)
+    return lai.astype(str, copy=False) == str(ancestry)
 
 
 def aggregate_pop_allele_freq(
@@ -223,13 +250,19 @@ def aggregate_pop_allele_freq(
     pops, pop_indices = np.unique(sample_labels, return_inverse=True)
     n_pops = pops.size
 
+    mask = None
     if ancestry is not None:
         if gt.ndim != 3:
             raise ValueError("Ancestry-specific masking requires 3D genotype array (n_snps, n_samples, 2).")
         if calldata_lai is None:
             raise ValueError("Ancestry-specific masking requires SNP-level LAI (`calldata_lai`).")
         lai = _normalize_lai_for_mask(calldata_lai, n_snps=n_snps, n_samples=n_samples)
-        mask = lai.astype(str) == str(ancestry)
+        mask = _ancestry_mask(lai, ancestry)
+
+    if phased_integer and gt.shape[2] == 2 and pseudohaploid is False:
+        return _aggregate_phased_integer_genotypes(gt, pop_indices, pops, ancestry_mask=mask)
+
+    if mask is not None:
         gt = gt.astype(float, copy=True)
         gt[~mask] = np.nan
 
@@ -241,9 +274,6 @@ def aggregate_pop_allele_freq(
             pseudohaploid=pseudohaploid,
             force_diploid=force_diploid_2d,
         )
-
-    if gt.ndim == 3 and gt.shape[2] == 2 and gt.dtype.kind in "iu" and pseudohaploid is False:
-        return _aggregate_phased_integer_genotypes(gt, pop_indices, pops)
 
     # Compute alt allele counts and haplotype counts per SNP and sample
     if gt.ndim == 3:

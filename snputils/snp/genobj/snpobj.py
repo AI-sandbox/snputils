@@ -364,7 +364,7 @@ class SNPObject:
                 raise ValueError("calldata_ploidy must contain integer copy counts between 0 and 63.")
             self.calldata_ploidy = calldata_ploidy
         self.__ancestry_map = ancestry_map
-        self.__sample_fid = None if sample_fid is None else np.asarray(sample_fid)
+        self.__sample_fid = None if sample_fid is None else np.asanyarray(sample_fid)
         self.__sample_sex = None if sample_sex is None else np.asarray(sample_sex)
 
         self._sanity_check()
@@ -480,7 +480,7 @@ class SNPObject:
         """
         Update `samples`.
         """
-        self.__samples = np.asarray(x)
+        self.__samples = np.asanyarray(x)
         if (
             self.__sample_fid is not None
             and self.__samples is not None
@@ -509,7 +509,7 @@ class SNPObject:
 
     @sample_fid.setter
     def sample_fid(self, x: Optional[Union[List, np.ndarray]]):
-        self.__sample_fid = None if x is None else np.asarray(x)
+        self.__sample_fid = None if x is None else np.asanyarray(x)
         if self.__sample_fid is not None and self.__samples is not None:
             if len(self.__sample_fid) != len(self.__samples):
                 raise ValueError(
@@ -4351,7 +4351,7 @@ class SNPObject:
             ordered_indices = np.asarray(ordered_list, dtype=int)
 
         def subset_sample_axis(key: str, value: np.ndarray) -> np.ndarray:
-            arr = np.asarray(value)
+            arr = np.asanyarray(value)
             if ordered_indices is not None:
                 if key == "calldata_lai" and arr.ndim == 2:
                     hap_idx = np.ravel(

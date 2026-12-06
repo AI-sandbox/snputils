@@ -967,18 +967,20 @@ class PCA:
     def _prepare_matrix(self, source: _PCAInput) -> Union[np.ndarray, torch.Tensor]:
         """Build the sample-by-variant matrix using the resolved selection."""
         snpobj, average_haplotypes, samples_subset, snps_subset = source
-        if snpobj.genotypes.ndim == 2:
-            X = np.transpose(snpobj.genotypes.astype(float), (1,0))
-        elif snpobj.genotypes.ndim == 3:
-            X = np.transpose(snpobj.genotypes.astype(float), (1,0,2))
-        else:
-            raise ValueError(f"Invalid shape for `genotypes`: expected a 2D or 3D array, but got {snpobj.genotypes.ndim}D array.")
-
         from .dimred_tabular import _pca_subset_indexer
 
-        sample_index = _pca_subset_indexer(samples_subset, X.shape[0])
-        snp_index = _pca_subset_indexer(snps_subset, X.shape[1])
-        X = X[sample_index][:, snp_index]
+        genotypes = snpobj.genotypes
+        if genotypes.ndim not in (2, 3):
+            raise ValueError(f"Invalid shape for `genotypes`: expected a 2D or 3D array, but got {genotypes.ndim}D array.")
+
+        sample_index = _pca_subset_indexer(samples_subset, genotypes.shape[1])
+        snp_index = _pca_subset_indexer(snps_subset, genotypes.shape[0])
+        if isinstance(sample_index, np.ndarray) and isinstance(snp_index, np.ndarray):
+            selected = genotypes[np.ix_(snp_index, sample_index)]
+        else:
+            selected = genotypes[snp_index, sample_index]
+        integer_pairs = genotypes.ndim == 3 and average_haplotypes and selected.dtype.kind in 'biu'
+        X = (selected if integer_pairs else selected.astype(float)).swapaxes(0, 1)
 
         if np.any(~np.isfinite(X) | (X < 0)):
             raise ValueError("PCA does not support missing or non-finite genotype values.")

@@ -56,6 +56,7 @@ _LAZY_ATTRS: Dict[str, Tuple[str, str]] = {
     "AncIBDReader": (".ibd", "AncIBDReader"),
     "IBDReader": (".ibd", "IBDReader"),
     "PCA": (".processing", "PCA"),
+    "StreamingPCA": (".processing", "StreamingPCA"),
     "mdPCA": (".processing", "mdPCA"),
     "maasMDS": (".processing", "maasMDS"),
     "allele_freq_stream": (".stats", "allele_freq_stream"),

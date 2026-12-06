@@ -29,11 +29,13 @@ def weighted_cmdscale(D, weights, num_dims):
     S = -H.dot(D**2).dot(H)/2
     weights_normalized = weights / weights.sum()
     S = demean(S, weights_normalized)
-    W = np.diag(weights)
-    WSW = np.matmul(np.matmul(np.sqrt(W), S), np.sqrt(W))
+    scale = np.sqrt(weights)
+    if np.any(scale == 0):
+        raise np.linalg.LinAlgError("Singular matrix")
+    WSW = (scale[:, None] * S) * scale
     svd = TruncatedSVD(num_dims, algorithm="arpack")
     svd.fit(WSW)
-    dist_transformed = np.matmul(svd.components_, np.linalg.inv(np.sqrt(W))).T
+    dist_transformed = svd.components_.T / scale[:, None]
     return dist_transformed
 
 

@@ -761,6 +761,7 @@ def run_gwas(
         memory_mib=memory,
         covariates_present=covariates_present,
         quantitative=trait_is_quantitative,
+        n_covar=n_covar,
     )
 
     obs_ct = int(y_aligned.size)
@@ -808,7 +809,7 @@ def run_gwas(
         y_binary = y_aligned.astype(np.int64, copy=False)
         if covariates_present:
             covar_f64 = covar_aligned.astype(np.float64, copy=False)
-            logistic_cov_state = _prepare_logistic_covar_state(y_binary, covar_f64)
+            logistic_cov_state = _prepare_logistic_covar_state(y_binary, covar_f64, memory_mib=memory)
         else:
             case_idx = np.flatnonzero(y_binary != 0)
 

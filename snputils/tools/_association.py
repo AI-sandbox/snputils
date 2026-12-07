@@ -563,7 +563,7 @@ def _fit_firth_logistic_with_covariates(
 class _LogisticCovarPrecomputed:
     c1: np.ndarray
     c1_t: np.ndarray
-    c1_quad: np.ndarray
+    c1_quad: Optional[np.ndarray]
     tri_u: np.ndarray
     tri_v: np.ndarray
     cov1_indices: np.ndarray
@@ -581,6 +581,7 @@ _LOGISTIC_MAX_ABS_PARAM = 35.0
 _LOGISTIC_MIN_INFO_RCOND = 1e-7
 _LOGISTIC_MIN_INFO_EIG = 1e-8
 _LOGISTIC_MAX_SE = 10.0
+_LOGISTIC_COVAR_PAIR_CACHE_BYTES = 16 * 1024 * 1024
 
 
 def _expit_into(eta: np.ndarray, out: np.ndarray) -> np.ndarray:
@@ -595,6 +596,8 @@ def _expit_into(eta: np.ndarray, out: np.ndarray) -> np.ndarray:
 def _prepare_logistic_covar_state(
     y_binary: np.ndarray,
     covar_matrix: np.ndarray,
+    *,
+    memory_mib: Optional[int] = None,
 ) -> _LogisticCovarPrecomputed:
     n_samples = int(covar_matrix.shape[0])
     n_covar = int(covar_matrix.shape[1])
@@ -611,7 +614,7 @@ def _prepare_logistic_covar_state(
         return _LogisticCovarPrecomputed(
             c1=c1_empty,
             c1_t=np.ascontiguousarray(c1_empty.T),
-            c1_quad=np.zeros((max(n_samples, 0), tri_u.size), dtype=np.float64),
+            c1_quad=None,
             tri_u=tri_u,
             tri_v=tri_v,
             cov1_indices=cov1_indices,
@@ -661,14 +664,13 @@ def _prepare_logistic_covar_state(
         c1 = np.ones((n_samples, 1), dtype=np.float64)
 
     c1_t = np.ascontiguousarray(c1.T)
-    c1_quad = np.ascontiguousarray(c1[:, tri_u] * c1[:, tri_v])
 
     n_cases = int(np.sum(y_binary))
     if (not covar_full_rank) or n_samples <= (2 + n_covar) or n_cases <= 0 or n_cases >= n_samples:
         return _LogisticCovarPrecomputed(
             c1=c1,
             c1_t=c1_t,
-            c1_quad=c1_quad,
+            c1_quad=None,
             tri_u=tri_u,
             tri_v=tri_v,
             cov1_indices=cov1_indices,
@@ -680,6 +682,15 @@ def _prepare_logistic_covar_state(
             icc_inv=None,
             v0=None,
         )
+
+    c1_quad = None
+    cache_bytes = _LOGISTIC_COVAR_PAIR_CACHE_BYTES
+    if memory_mib is not None:
+        cache_bytes = min(cache_bytes, int(memory_mib) * 1024 * 1024 // 4)
+    if n_samples * tri_u.size * c1.itemsize <= cache_bytes:
+        c1_quad = np.empty((n_samples, tri_u.size), dtype=np.float64)
+        for i, (u, v) in enumerate(zip(tri_u, tri_v)):
+            np.multiply(c1[:, u], c1[:, v], out=c1_quad[:, i])
 
     b_null[0] = _logit(float(np.mean(y)))
     null_conv = False
@@ -813,11 +824,21 @@ def _assemble_logistic_info(
 ) -> np.ndarray:
     m_rows = w.shape[0]
     info = np.empty((m_rows, p, p), dtype=np.float64)
-    quad_vals = w @ state.c1_quad
     idx_u = state.cov1_indices[state.tri_u]
     idx_v = state.cov1_indices[state.tri_v]
-    info[:, idx_u, idx_v] = quad_vals
-    info[:, idx_v, idx_u] = quad_vals
+    if state.c1_quad is None:
+        # Reuse one weighted design for each variant when the pair cache is too large.
+        weighted_covar = np.empty_like(state.c1)
+        for row, weights in zip(info, w):
+            np.multiply(state.c1, weights[:, None], out=weighted_covar)
+            covar_info = state.c1_t @ weighted_covar
+            quad_vals = covar_info[state.tri_u, state.tri_v]
+            row[idx_u, idx_v] = quad_vals
+            row[idx_v, idx_u] = quad_vals
+    else:
+        quad_vals = w @ state.c1_quad
+        info[:, idx_u, idx_v] = quad_vals
+        info[:, idx_v, idx_u] = quad_vals
 
     i_gc = wg @ state.c1
     info[:, 1, state.cov1_indices] = i_gc
@@ -833,6 +854,8 @@ def _fit_logistic_batch_with_covariates(
     max_iter: int = 50,
     tol: float = 1e-8,
     precomputed: Optional[_LogisticCovarPrecomputed] = None,
+    *,
+    memory_mib: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     W, n_samples = dosage_batch.shape
     n_covar = int(covar_matrix.shape[1])
@@ -870,7 +893,9 @@ def _fit_logistic_batch_with_covariates(
         return beta_out, se_out, z_out, p_out, test_out, errcode_out
 
     covar = covar_matrix.astype(np.float64, copy=False)
-    state = precomputed if precomputed is not None else _prepare_logistic_covar_state(y_binary, covar)
+    state = precomputed if precomputed is not None else _prepare_logistic_covar_state(
+        y_binary, covar, memory_mib=memory_mib,
+    )
 
     if not state.covar_full_rank:
         for idx in fit_idx.tolist():
@@ -1151,6 +1176,7 @@ def _compute_effective_chunk_size(
     memory_mib: Optional[int],
     covariates_present: bool = False,
     quantitative: bool = False,
+    n_covar: int = 0,
 ) -> int:
     base_chunk = max(1, int(batch_size))
     if memory_mib is None:
@@ -1166,6 +1192,9 @@ def _compute_effective_chunk_size(
         bytes_per_sample = 56
 
     bytes_per_window = max(1, int(n_samples) * bytes_per_sample)
+    if covariates_present and not quantitative:
+        # Budget the information matrix and its copies during batched solves.
+        bytes_per_window += 3 * (2 + n_covar) ** 2 * np.dtype(np.float64).itemsize
     budget_bytes = int(memory_mib) * 1024 * 1024
     usable_bytes = max(1, int(budget_bytes * 0.30))
     memory_chunk = max(1, usable_bytes // bytes_per_window)

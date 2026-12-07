@@ -505,6 +505,8 @@ def _fit_logistic_with_covariates_complete_cases(
     dosage_batch: np.ndarray,
     y_binary: np.ndarray,
     covar_matrix: np.ndarray,
+    *,
+    memory_mib: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Fit windows after excluding samples whose ancestry dosage is missing."""
     n_windows = dosage_batch.shape[0]
@@ -524,6 +526,7 @@ def _fit_logistic_with_covariates_complete_cases(
             dosage_batch[window_indexes][:, sample_mask],
             y_binary[sample_mask],
             covar_matrix[sample_mask],
+            memory_mib=memory_mib,
         )
         beta[window_indexes], se[window_indexes], z_stat[window_indexes], p[window_indexes], test[window_indexes], errcode[window_indexes] = fitted
     return beta, se, z_stat, p, test, errcode, obs_ct
@@ -634,6 +637,7 @@ def run_admixture_mapping(
         memory_mib=memory,
         covariates_present=covariates_present,
         quantitative=trait_is_quantitative,
+        n_covar=n_covar,
     )
     if laiobj is not None:
         ancestries = _resolve_ancestries(laiobj)
@@ -696,7 +700,7 @@ def run_admixture_mapping(
         y_binary = y_aligned.astype(np.int64, copy=False)
         if covariates_present:
             covar_f64 = covar_aligned.astype(np.float64, copy=False)
-            logistic_cov_state = _prepare_logistic_covar_state(y_binary, covar_f64)
+            logistic_cov_state = _prepare_logistic_covar_state(y_binary, covar_f64, memory_mib=memory)
         else:
             case_idx = np.flatnonzero(y_binary != 0)
             n_cases_const = int(case_idx.size)
@@ -932,6 +936,7 @@ def run_admixture_mapping(
                                     dosage_batch,
                                     y_binary,
                                     covar_f64,
+                                    memory_mib=memory,
                                 )
                         else:
                             n_counts_batch, c_counts_batch = _compute_group_counts_from_lai(

@@ -416,6 +416,31 @@ def test_gwas_quantitative_covariates_matches_reference(tmp_path: Path):
     np.testing.assert_allclose(merged["P"].to_numpy(), merged["P_ref"].to_numpy(), rtol=3e-2, atol=1e-8)
 
 
+def test_logistic_gwas_with_many_covariates_respects_memory_budget(tmp_path: Path):
+    rng = np.random.default_rng(118)
+    n_samples = 3_000
+    samples = [f"s{i}" for i in range(n_samples)]
+    dosage = rng.integers(0, 3, size=(1, n_samples), dtype=np.int8)
+    covar = rng.standard_normal((n_samples, 120))
+    y = rng.binomial(1, expit(-0.3 + 0.35 * dosage[0] + 0.45 * covar[:, 0]))
+    snpobj = _make_snpobj_from_dosage(samples, dosage, ["1"], [100], ["v1"], ["A"], ["G"])
+
+    observed = run_gwas(
+        phe_path=PhenotypeObject(samples, y, phenotype_name="toy", quantitative=False),
+        snp_path=snpobj,
+        results_path=tmp_path / "covar_memory.tsv.gz",
+        covar=CovariateObject(samples, covar),
+        batch_size=1,
+        memory=64,
+    )
+
+    assert observed["TEST"].tolist() == ["ADD"]
+    assert observed["ERRCODE"].tolist() == ["."]
+    assert observed["OBS_CT"].tolist() == [n_samples]
+    assert np.isfinite(observed["BETA"]).all()
+    assert np.isfinite(observed["P"]).all()
+
+
 def test_gwas_accepts_in_memory_covariate_object(tmp_path: Path):
     sample_ids, dosage, chromosomes, positions, variant_ids, refs, alts = _build_synthetic_gwas(
         n_samples=90,

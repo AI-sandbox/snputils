@@ -416,6 +416,30 @@ def test_gwas_quantitative_covariates_matches_reference(tmp_path: Path):
     np.testing.assert_allclose(merged["P"].to_numpy(), merged["P_ref"].to_numpy(), rtol=3e-2, atol=1e-8)
 
 
+@pytest.mark.parametrize("perturbation", [0.0, 1e-8], ids=["exact", "nearly-exact"])
+def test_gwas_distinguishes_exact_fit_from_small_residuals(tmp_path: Path, perturbation: float):
+    dosage = np.array([[0, 0, 1, 1, 2]], dtype=np.int8)
+    samples = [f"s{i}" for i in range(dosage.shape[1])]
+    y = 10.0 + 2.0 * dosage[0]
+    y[-1] += perturbation
+    snpobj = _make_snpobj_from_dosage(samples, dosage, ["1"], [100], ["v1"], ["A"], ["G"])
+
+    observed = run_gwas(
+        phe_path=PhenotypeObject(samples, y, phenotype_name="toy", quantitative=True),
+        snp_path=snpobj,
+        results_path=tmp_path / "linear_fit.tsv.gz",
+        batch_size=1,
+    ).iloc[0]
+
+    if perturbation == 0.0:
+        assert observed["ERRCODE"] == "DEGENERATE"
+        assert np.isnan(observed["P"])
+    else:
+        assert observed["ERRCODE"] == "."
+        assert 0.0 < observed["P"] < 1e-20
+        assert observed["BETA"] == pytest.approx(2.0)
+
+
 def test_logistic_gwas_with_many_covariates_respects_memory_budget(tmp_path: Path):
     rng = np.random.default_rng(118)
     n_samples = 3_000

@@ -193,23 +193,54 @@ def _fit_linear_dosage_batch(
     fit_idx = np.flatnonzero(~(no_obs | no_var))
     if fit_idx.size == 0:
         return beta_out, se_out, t_out, p_out, errcode_out
+    if syy == 0.0:
+        errcode_out[fit_idx] = "DEGENERATE"
+        return beta_out, se_out, t_out, p_out, errcode_out
 
     sxx_f = sxx[fit_idx]
     sxy_f = (g_f64 @ y_centered)[fit_idx]
     syy_f = syy
+    y_sum_squares = syy
     if called_samples is not None:
         y_sums = called_samples @ np.column_stack((y_centered, y_centered * y_centered))
         fully_called = n_obs[fit_idx] == n_samples
         mean_y = y_sums[fit_idx, 0] / n_obs[fit_idx]
         mean_y[fully_called] = 0.0
         sxy_f -= sum_g[fit_idx] * mean_y
-        syy_f = y_sums[fit_idx, 1] - y_sums[fit_idx, 0] * mean_y
+        y_sum_squares = y_sums[fit_idx, 1]
+        syy_f = y_sum_squares - y_sums[fit_idx, 0] * mean_y
         syy_f[fully_called] = syy
 
-    beta1 = sxy_f / sxx_f
-    ssr = np.maximum(syy_f - beta1 * sxy_f, 0.0)
+    small_sxx = sxx_f <= 1e-12
+    beta1 = np.divide(sxy_f, sxx_f, out=np.zeros_like(sxy_f), where=~small_sxx)
+    explained = beta1 * sxy_f
+    ssr = syy_f - explained
+    # Subtracting two nearly equal moments can obscure the actual residual.
+    roundoff = 32.0 * np.finfo(np.float64).eps
+    cancellation_limit = roundoff * n_obs[fit_idx] * np.maximum(y_sum_squares, np.abs(explained))
+    for j in np.flatnonzero(small_sxx | (ssr <= cancellation_limit)):
+        row = fit_idx[j]
+        x = g_f64[row]
+        y = y_centered
+        if called_samples is not None:
+            x = x[called_samples[row]]
+            y = y[called_samples[row]]
+        x = x - x[0]
+        x -= x.mean()
+        y = y - y[0]
+        y -= y.mean()
+        sxx_f[j] = x @ x
+        if sxx_f[j] <= 0.0:
+            ssr[j] = np.nan
+            continue
+        beta1[j] = (x @ y) / sxx_f[j]
+        residual = y - beta1[j] * x
+        ssr[j] = residual @ residual
+        if ssr[j] <= roundoff**2 * (y @ y):
+            ssr[j] = 0.0
+
     df = n_obs[fit_idx] - 2
-    mse = ssr / df
+    mse = np.maximum(ssr, 0.0) / df
     se = np.sqrt(mse / sxx_f)
 
     valid = np.isfinite(se) & (se > 0.0)

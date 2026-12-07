@@ -2154,7 +2154,7 @@ class SNPObject:
             total += prob
 
         probs /= total
-        p_value = probs[probs <= probs[obs_hets] + 1e-12].sum()
+        p_value = probs[probs <= probs[obs_hets] * (1.0 + 1e-12)].sum()
         return min(1.0, float(p_value))
 
     def _ld_dosages(
@@ -3470,6 +3470,335 @@ class SNPObject:
             }
         return pd.DataFrame(data)
 
+    def _hwe_genotype_counts(
+        self,
+        samples: Optional[Union[str, Sequence[str], np.ndarray]] = None,
+        *,
+        context: str = "HWE exact test",
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if self.genotypes is None:
+            raise ValueError("Genotype data `genotypes` is None.")
+
+        sample_indexes = self._sample_subset_indices(samples)
+        gt = np.asarray(self.genotypes)
+        if gt.ndim not in (2, 3):
+            raise ValueError("'genotypes' must be a 2D or 3D array.")
+        if gt.dtype.kind == "c":
+            raise ValueError("'genotypes' must contain numeric hard calls.")
+
+        if gt.ndim == 3 and gt.shape[2] != 2:
+            dosages, called = self._hard_call_dosages(samples=samples, context=context)
+            hom_ref = np.sum(called & (dosages == 0), axis=1, dtype=np.int64)
+            hets = np.sum(called & (dosages == 1), axis=1, dtype=np.int64)
+            hom_alt = np.sum(called & (dosages == 2), axis=1, dtype=np.int64)
+            return hets, hom_ref, hom_alt
+
+        n_snps = int(gt.shape[0])
+        n_sel = int(sample_indexes.shape[0])
+        all_samples_inorder = (
+            samples is None
+            and n_sel == int(gt.shape[1])
+        )
+
+        hom_ref = np.zeros(n_snps, dtype=np.int64)
+        hets = np.zeros(n_snps, dtype=np.int64)
+        hom_alt = np.zeros(n_snps, dtype=np.int64)
+
+        if n_snps == 0 or n_sel == 0:
+            if gt.dtype.kind not in "biuf":
+                try:
+                    gt.astype(float, copy=False)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("'genotypes' must contain numeric hard calls.") from exc
+            return hets, hom_ref, hom_alt
+
+        width_factor = 2 if gt.ndim == 3 else 1
+        block_rows = max(64, min(2048, (4 * 1024 * 1024) // max(1, n_sel * width_factor)))
+
+        if gt.dtype == np.bool_ or gt.dtype.kind in "iu":
+            for start in range(0, n_snps, block_rows):
+                stop = min(start + block_rows, n_snps)
+                if gt.ndim == 3:
+                    sub = gt[start:stop] if all_samples_inorder else gt[start:stop, sample_indexes, :]
+                    a0 = sub[:, :, 0]
+                    a1 = sub[:, :, 1]
+                    if sub.dtype == np.bool_:
+                        n_called = np.full(stop - start, n_sel, dtype=np.int64)
+                        hr = np.sum(~a0 & ~a1, axis=1, dtype=np.int64)
+                        ha = np.sum(a0 & a1, axis=1, dtype=np.int64)
+                        hom_ref[start:stop] = hr
+                        hom_alt[start:stop] = ha
+                        hets[start:stop] = n_called - hr - ha
+                    elif sub.dtype.kind == "u":
+                        if int(sub.max()) > 1:
+                            raise ValueError(f"{context} requires biallelic hard calls encoded as 0/1 alleles.")
+                        n_called = np.full(stop - start, n_sel, dtype=np.int64)
+                        hr = np.sum((a0 == 0) & (a1 == 0), axis=1, dtype=np.int64)
+                        ha = np.sum((a0 == 1) & (a1 == 1), axis=1, dtype=np.int64)
+                        hom_ref[start:stop] = hr
+                        hom_alt[start:stop] = ha
+                        hets[start:stop] = n_called - hr - ha
+                    else:
+                        max_val = int(sub.max())
+                        if sub.dtype == np.int8 and sub.flags.c_contiguous:
+                            pairs = sub.view(np.uint16)[:, :, 0]
+                            called = (pairs & np.uint16(0x8080)) == 0
+                            if max_val > 1:
+                                if np.any(called & ((a0 > 1) | (a1 > 1))):
+                                    raise ValueError(f"{context} requires biallelic hard calls encoded as 0/1 alleles.")
+                            hr = np.sum(pairs == np.uint16(0x0000), axis=1, dtype=np.int64)
+                            ha = np.sum(pairs == np.uint16(0x0101), axis=1, dtype=np.int64)
+                            n_called = np.sum(called, axis=1, dtype=np.int64)
+                        else:
+                            called = (a0 >= 0) & (a1 >= 0)
+                            if max_val > 1:
+                                if np.any(called & ((a0 > 1) | (a1 > 1))):
+                                    raise ValueError(f"{context} requires biallelic hard calls encoded as 0/1 alleles.")
+                                hr = np.sum(called & (a0 == 0) & (a1 == 0), axis=1, dtype=np.int64)
+                                ha = np.sum(called & (a0 == 1) & (a1 == 1), axis=1, dtype=np.int64)
+                            else:
+                                hr = np.sum((a0 == 0) & (a1 == 0), axis=1, dtype=np.int64)
+                                ha = np.sum((a0 == 1) & (a1 == 1), axis=1, dtype=np.int64)
+                            n_called = np.sum(called, axis=1, dtype=np.int64)
+                        hom_ref[start:stop] = hr
+                        hom_alt[start:stop] = ha
+                        hets[start:stop] = n_called - hr - ha
+                else:
+                    sub = gt[start:stop] if all_samples_inorder else gt[start:stop, sample_indexes]
+                    if sub.dtype == np.bool_:
+                        hom_ref[start:stop] = np.sum(~sub, axis=1, dtype=np.int64)
+                        hets[start:stop] = np.sum(sub, axis=1, dtype=np.int64)
+                    else:
+                        if int(sub.max()) > 2:
+                            raise ValueError(f"{context} requires hard-call dosages encoded as 0, 1, or 2.")
+                        hom_ref[start:stop] = np.sum(sub == 0, axis=1, dtype=np.int64)
+                        hets[start:stop] = np.sum(sub == 1, axis=1, dtype=np.int64)
+                        hom_alt[start:stop] = np.sum(sub == 2, axis=1, dtype=np.int64)
+            return hets, hom_ref, hom_alt
+
+        # Float or object/string numeric fallback in bounded chunks
+        for start in range(0, n_snps, block_rows):
+            stop = min(start + block_rows, n_snps)
+            raw = gt[start:stop] if all_samples_inorder else (
+                gt[start:stop, sample_indexes, :] if gt.ndim == 3 else gt[start:stop, sample_indexes]
+            )
+            try:
+                sub_f = raw.astype(float, copy=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("'genotypes' must contain numeric hard calls.") from exc
+
+            if gt.ndim == 3:
+                a0 = sub_f[:, :, 0]
+                a1 = sub_f[:, :, 1]
+                called = np.isfinite(a0) & (a0 >= 0) & np.isfinite(a1) & (a1 >= 0)
+                if np.any(called):
+                    r0 = np.rint(a0)
+                    r1 = np.rint(a1)
+                    if not np.all((~called) | ((a0 == r0) & (a1 == r1) & (r0 <= 1.0) & (r1 <= 1.0))):
+                        ca = sub_f[called]
+                        if not np.all(np.isclose(ca, 0) | np.isclose(ca, 1)):
+                            raise ValueError(f"{context} requires biallelic hard calls encoded as 0/1 alleles.")
+                    hr = np.sum(called & (r0 == 0) & (r1 == 0), axis=1, dtype=np.int64)
+                    ha = np.sum(called & (r0 == 1) & (r1 == 1), axis=1, dtype=np.int64)
+                    n_called = np.sum(called, axis=1, dtype=np.int64)
+                    hom_ref[start:stop] = hr
+                    hom_alt[start:stop] = ha
+                    hets[start:stop] = n_called - hr - ha
+            else:
+                called = np.isfinite(sub_f) & (sub_f >= 0)
+                if np.any(called):
+                    rd = np.rint(sub_f)
+                    if not np.all((~called) | ((sub_f == rd) & (rd <= 2.0))):
+                        cd = sub_f[called]
+                        valid_d = np.isclose(cd, 0) | np.isclose(cd, 1) | np.isclose(cd, 2)
+                        if not np.all(valid_d):
+                            raise ValueError(f"{context} requires hard-call dosages encoded as 0, 1, or 2.")
+                    hom_ref[start:stop] = np.sum(called & (rd == 0), axis=1, dtype=np.int64)
+                    hets[start:stop] = np.sum(called & (rd == 1), axis=1, dtype=np.int64)
+                    hom_alt[start:stop] = np.sum(called & (rd == 2), axis=1, dtype=np.int64)
+        return hets, hom_ref, hom_alt
+
+    @staticmethod
+    def _hwe_exact_pvalue_batch(
+        obs_hets: np.ndarray,
+        obs_hom_ref: np.ndarray,
+        obs_hom_alt: np.ndarray,
+    ) -> np.ndarray:
+        n_snps = int(obs_hets.shape[0])
+        p_values = np.full(n_snps, np.nan, dtype=np.float64)
+        if n_snps == 0:
+            return p_values
+
+        genotypes = obs_hets + obs_hom_ref + obs_hom_alt
+        has_calls = genotypes > 0
+        if not np.any(has_calls):
+            return p_values
+
+        obs_hom_rare = np.minimum(obs_hom_ref, obs_hom_alt)
+        rare_copies = 2 * obs_hom_rare + obs_hets
+
+        # Monomorphic (rare_copies == 0) and singleton (rare_copies == 1) have exact p == 1.0
+        trivial = has_calls & (rare_copies <= 1)
+        p_values[trivial] = 1.0
+
+        nontrivial_idx = np.flatnonzero(has_calls & (rare_copies > 1))
+        if nontrivial_idx.size == 0:
+            return p_values
+
+        gen_nt = genotypes[nontrivial_idx]
+        rc_nt = rare_copies[nontrivial_idx]
+        oh_nt = obs_hets[nontrivial_idx]
+
+        max_gen = int(gen_nt.max())
+        if max_gen < (1 << 20):
+            keys = (gen_nt << 42) | (rc_nt << 21) | oh_nt
+            uniq_keys, inverse = np.unique(keys, return_inverse=True)
+            u_gen = uniq_keys >> 42
+            u_rc = (uniq_keys >> 21) & ((1 << 21) - 1)
+            u_oh = uniq_keys & ((1 << 21) - 1)
+        else:
+            triples = np.column_stack([gen_nt, rc_nt, oh_nt])
+            uniq_triples, inverse = np.unique(triples, axis=0, return_inverse=True)
+            u_gen = uniq_triples[:, 0]
+            u_rc = uniq_triples[:, 1]
+            u_oh = uniq_triples[:, 2]
+
+        # Sort unique triples by rare_copies so each batch uses minimal column width
+        order = np.argsort(u_rc, kind="mergesort")
+        u_gen_s = u_gen[order]
+        u_rc_s = u_rc[order]
+        u_oh_s = u_oh[order]
+
+        n_uniq = int(u_rc_s.shape[0])
+        u_p_sorted = np.empty(n_uniq, dtype=np.float64)
+
+        def _eval_batch(
+            b_gen: np.ndarray,
+            b_rc: np.ndarray,
+            b_oh: np.ndarray,
+            full_tails: bool = False,
+        ) -> tuple[np.ndarray, bool]:
+            b_len = int(b_gen.shape[0])
+            mid = (b_rc * (2 * b_gen - b_rc)) // (2 * b_gen)
+            mid = mid + ((b_rc & 1) != (mid & 1)).astype(np.int64)
+
+            k_mid = mid >> 1
+            k_obs = b_oh >> 1
+            k_max = b_rc >> 1
+            delta = k_obs - k_mid
+
+            max_down_full = int(k_mid.max())
+            max_up_full = int((k_max - k_mid).max())
+
+            # SD(k) <= sqrt(gen)/4; beyond 6*sqrt(gen)+48 (>=24 SDs), relative prob < 1e-120.
+            # When obs_hets is far in either tail, extend both tails (including up to 2*|delta|
+            # on the opposite side for skewed MAF) and verify boundary decay < 1e-16 * p_obs.
+            if not full_tails and (max_down_full > 128 or max_up_full > 128):
+                max_gen_val = float(b_gen.max())
+                band = int(6.0 * np.sqrt(max_gen_val)) + 48
+                max_neg = int(np.max(np.maximum(-delta, 0)))
+                max_pos = int(np.max(np.maximum(delta, 0)))
+                need_down = max(max_neg, 2 * max_pos) + 64
+                need_up = max(max_pos, 2 * max_neg) + 64
+                d_steps = min(max_down_full, max(band, need_down))
+                u_steps = min(max_up_full, max(band, need_up))
+            else:
+                d_steps = max_down_full
+                u_steps = max_up_full
+
+            hr_mid = ((b_rc - mid) >> 1).astype(np.float64)
+            hc_mid = (b_gen - mid).astype(np.float64) - hr_mid
+            mid_f = mid.astype(np.float64)
+
+            if d_steps > 0:
+                s_d = np.arange(d_steps, dtype=np.float64)[None, :]
+                valid_d = s_d < k_mid[:, None]
+                h_d = mid_f[:, None] - 2.0 * s_d
+                hr_d = hr_mid[:, None] + s_d
+                hc_d = hc_mid[:, None] + s_d
+                denom_d = 4.0 * (hr_d + 1.0) * (hc_d + 1.0)
+                ratio_d = np.where(valid_d, (h_d * (h_d - 1.0)) / np.where(valid_d, denom_d, 1.0), 0.0)
+                probs_d = np.cumprod(ratio_d, axis=1)
+                sum_d = probs_d.sum(axis=1)
+            else:
+                valid_d = None
+                probs_d = None
+                sum_d = np.zeros(b_len, dtype=np.float64)
+
+            if u_steps > 0:
+                max_u_per_row = (k_max - k_mid)[:, None]
+                s_u = np.arange(u_steps, dtype=np.float64)[None, :]
+                valid_u = s_u < max_u_per_row
+                h_u = mid_f[:, None] + 2.0 * s_u
+                hr_u = hr_mid[:, None] - s_u
+                hc_u = hc_mid[:, None] - s_u
+                denom_u = (h_u + 2.0) * (h_u + 1.0)
+                ratio_u = np.where(valid_u, (4.0 * hr_u * hc_u) / denom_u, 0.0)
+                probs_u = np.cumprod(ratio_u, axis=1)
+                sum_u = probs_u.sum(axis=1)
+            else:
+                valid_u = None
+                probs_u = None
+                sum_u = np.zeros(b_len, dtype=np.float64)
+
+            total = 1.0 + sum_d + sum_u
+            inv_total = 1.0 / total
+            p_mid = inv_total
+
+            if probs_d is not None:
+                probs_d *= inv_total[:, None]
+            if probs_u is not None:
+                probs_u *= inv_total[:, None]
+
+            p_obs = p_mid.copy()
+            neg_rows = np.flatnonzero(delta < 0)
+            if neg_rows.size > 0 and probs_d is not None:
+                p_obs[neg_rows] = probs_d[neg_rows, -delta[neg_rows] - 1]
+            pos_rows = np.flatnonzero(delta > 0)
+            if pos_rows.size > 0 and probs_u is not None:
+                p_obs[pos_rows] = probs_u[pos_rows, delta[pos_rows] - 1]
+
+            if not full_tails:
+                need_full_d = (
+                    d_steps < max_down_full
+                    and probs_d is not None
+                    and valid_d is not None
+                    and bool(np.any(valid_d[:, -1] & (probs_d[:, -1] > p_obs * 1e-16)))
+                )
+                need_full_u = (
+                    u_steps < max_up_full
+                    and probs_u is not None
+                    and valid_u is not None
+                    and bool(np.any(valid_u[:, -1] & (probs_u[:, -1] > p_obs * 1e-16)))
+                )
+                if need_full_d or need_full_u:
+                    return p_obs, True
+
+            thr = p_obs * (1.0 + 1e-12)
+            p_sum = np.where(p_mid <= thr, p_mid, 0.0)
+            if probs_d is not None and valid_d is not None:
+                p_sum += np.where(valid_d & (probs_d <= thr[:, None]), probs_d, 0.0).sum(axis=1)
+            if probs_u is not None and valid_u is not None:
+                p_sum += np.where(valid_u & (probs_u <= thr[:, None]), probs_u, 0.0).sum(axis=1)
+
+            return np.minimum(1.0, p_sum), False
+
+        batch_size = 256
+        for b_start in range(0, n_uniq, batch_size):
+            b_stop = min(b_start + batch_size, n_uniq)
+            b_gen = u_gen_s[b_start:b_stop]
+            b_rc = u_rc_s[b_start:b_stop]
+            b_oh = u_oh_s[b_start:b_stop]
+            p_batch, retry_full = _eval_batch(b_gen, b_rc, b_oh, full_tails=False)
+            if retry_full:
+                p_batch, _ = _eval_batch(b_gen, b_rc, b_oh, full_tails=True)
+            u_p_sorted[b_start:b_stop] = p_batch
+
+        u_p = np.empty(n_uniq, dtype=np.float64)
+        u_p[order] = u_p_sorted
+        p_values[nontrivial_idx] = u_p[inverse]
+        return p_values
+
     def hwe_pvalue(
         self,
         samples: Optional[Union[str, Sequence[str], np.ndarray]] = None,
@@ -3494,28 +3823,188 @@ class SNPObject:
             NumPy array of HWE p-values, or a DataFrame if ``as_dataframe=True``.
             Variants with no called genotypes in the selected samples return NaN.
         """
-        dosages, called = self._hard_call_dosages(samples=samples)
-        p_values = np.full(dosages.shape[0], np.nan, dtype=float)
-
-        for variant_idx in range(dosages.shape[0]):
-            observed = dosages[variant_idx, called[variant_idx]]
-            if observed.size == 0:
-                continue
-
-            obs_hom_ref = int(np.count_nonzero(observed == 0))
-            obs_hets = int(np.count_nonzero(observed == 1))
-            obs_hom_alt = int(np.count_nonzero(observed == 2))
-            p_values[variant_idx] = self._hwe_exact_pvalue(
-                obs_hets=obs_hets,
-                obs_hom_ref=obs_hom_ref,
-                obs_hom_alt=obs_hom_alt,
-            )
+        obs_hets, obs_hom_ref, obs_hom_alt = self._hwe_genotype_counts(samples=samples)
+        p_values = self._hwe_exact_pvalue_batch(
+            obs_hets=obs_hets,
+            obs_hom_ref=obs_hom_ref,
+            obs_hom_alt=obs_hom_alt,
+        )
 
         return self._format_call_rate_output(
             p_values,
             column="hwe_pvalue",
             as_dataframe=as_dataframe,
         )
+
+    def _prepare_ld_tile_source(
+        self,
+        samples: Optional[Union[str, Sequence[str], np.ndarray]] = None,
+        *,
+        context: str = "LD pruning",
+    ):
+        if self.calldata_gp is not None:
+            dosages = self._ld_dosages(samples=samples)
+            n_d_snps, n_d_samples = int(dosages.shape[0]), int(dosages.shape[1])
+            return (
+                n_d_snps,
+                n_d_samples,
+                False,
+                lambda a, b, s0=0, s1=None: np.ascontiguousarray(
+                    dosages[a:b, s0 : (n_d_samples if s1 is None else s1)], dtype=np.float64
+                ),
+            )
+
+        if self.genotypes is None:
+            raise ValueError("SNPObject requires either `genotypes` or `calldata_gp` for dosage-based QC.")
+
+        sample_indexes = self._sample_subset_indices(samples)
+        gt = np.asarray(self.genotypes)
+        if gt.ndim not in (2, 3):
+            raise ValueError("'genotypes' must be a 2D or 3D array.")
+        if gt.dtype.kind == "c":
+            raise ValueError("'genotypes' must contain numeric values.")
+        if gt.ndim == 3 and gt.shape[2] != 2:
+            dosages = self._ld_dosages(samples=samples)
+            n_d_snps, n_d_samples = int(dosages.shape[0]), int(dosages.shape[1])
+            return (
+                n_d_snps,
+                n_d_samples,
+                False,
+                lambda a, b, s0=0, s1=None: np.ascontiguousarray(
+                    dosages[a:b, s0 : (n_d_samples if s1 is None else s1)], dtype=np.float64
+                ),
+            )
+
+        n_snps = int(gt.shape[0])
+        n_sel = int(sample_indexes.shape[0])
+        all_samples_inorder = samples is None and n_sel == int(gt.shape[1])
+
+        if gt.dtype.kind not in "biuf":
+            dosages = self._ld_dosages(samples=samples)
+            n_d_snps, n_d_samples = int(dosages.shape[0]), int(dosages.shape[1])
+            return (
+                n_d_snps,
+                n_d_samples,
+                False,
+                lambda a, b, s0=0, s1=None: np.ascontiguousarray(
+                    dosages[a:b, s0 : (n_d_samples if s1 is None else s1)], dtype=np.float64
+                ),
+            )
+
+        width_factor = 2 if gt.ndim == 3 else 1
+        val_s_step = 32768
+        eff_val_cols = min(n_sel, val_s_step) * width_factor
+        val_block = max(16, min(2048, (2 * 1024 * 1024) // max(1, eff_val_cols)))
+
+        # Upfront block-wise validation preserving exact error messages with bounded memory
+        if n_snps > 0 and n_sel > 0 and gt.dtype != np.bool_:
+            for v_start in range(0, n_snps, val_block):
+                v_stop = min(v_start + val_block, n_snps)
+                for s0 in range(0, n_sel, val_s_step):
+                    s1 = min(s0 + val_s_step, n_sel)
+                    full_s = s0 == 0 and s1 == n_sel
+                    if gt.ndim == 3:
+                        if all_samples_inorder:
+                            sub = gt[v_start:v_stop] if full_s else gt[v_start:v_stop, s0:s1, :]
+                        else:
+                            sel_s = sample_indexes if full_s else sample_indexes[s0:s1]
+                            sub = gt[v_start:v_stop, sel_s, :]
+                        if gt.dtype.kind in "iu":
+                            if int(sub.max()) > 1:
+                                if gt.dtype.kind == "u":
+                                    raise ValueError(f"{context} requires biallelic allele calls encoded as 0/1.")
+                                a0 = sub[:, :, 0]
+                                a1 = sub[:, :, 1]
+                                called = (a0 >= 0) & (a1 >= 0)
+                                if np.any(called & ((a0 > 1) | (a1 > 1))):
+                                    raise ValueError(f"{context} requires biallelic allele calls encoded as 0/1.")
+                        else:
+                            sub_f = sub.astype(np.float64, copy=False)
+                            a0 = sub_f[:, :, 0]
+                            a1 = sub_f[:, :, 1]
+                            called = np.isfinite(a0) & (a0 >= 0.0) & np.isfinite(a1) & (a1 >= 0.0)
+                            if np.any(called):
+                                r0 = np.rint(a0)
+                                r1 = np.rint(a1)
+                                if not np.all((~called) | ((a0 == r0) & (a1 == r1) & (r0 <= 1.0) & (r1 <= 1.0))):
+                                    ca = sub_f[called]
+                                    if not np.all(np.isclose(ca, 0) | np.isclose(ca, 1)):
+                                        raise ValueError(f"{context} requires biallelic allele calls encoded as 0/1.")
+                    else:
+                        if all_samples_inorder:
+                            sub = gt[v_start:v_stop] if full_s else gt[v_start:v_stop, s0:s1]
+                        else:
+                            sel_s = sample_indexes if full_s else sample_indexes[s0:s1]
+                            sub = gt[v_start:v_stop, sel_s]
+                        if gt.dtype.kind in "iu":
+                            if int(sub.max()) > 2:
+                                raise ValueError(f"{context} requires dosages between 0 and 2.")
+                        else:
+                            sub_f = sub.astype(np.float64, copy=False)
+                            called = np.isfinite(sub_f) & (sub_f >= 0.0)
+                            if np.any(called):
+                                if np.any(sub_f[called] > 2.0):
+                                    raise ValueError(f"{context} requires dosages between 0 and 2.")
+
+        all_hardcall = bool(gt.dtype == np.bool_ or gt.dtype.kind in "iu")
+
+        def extract_tile(
+            start: int,
+            stop: int,
+            s_start: int = 0,
+            s_stop: Optional[int] = None,
+        ) -> np.ndarray:
+            if s_stop is None:
+                s_stop = n_sel
+            full_s = s_start == 0 and s_stop == n_sel
+            cur_n = s_stop - s_start
+            if gt.ndim == 3:
+                if all_samples_inorder:
+                    sub = gt[start:stop] if full_s else gt[start:stop, s_start:s_stop, :]
+                else:
+                    sel_s = sample_indexes if full_s else sample_indexes[s_start:s_stop]
+                    sub = gt[start:stop, sel_s, :]
+                if gt.dtype == np.bool_ or gt.dtype.kind == "u":
+                    return sub[:, :, 0].astype(np.float64) + sub[:, :, 1].astype(np.float64)
+                if gt.dtype.kind == "i":
+                    a0 = sub[:, :, 0]
+                    a1 = sub[:, :, 1]
+                    if sub.size == 0 or int(sub.min()) >= 0:
+                        return a0.astype(np.float64) + a1.astype(np.float64)
+                    called = (a0 >= 0) & (a1 >= 0)
+                    out = np.full((stop - start, cur_n), np.nan, dtype=np.float64)
+                    out[called] = a0[called].astype(np.float64) + a1[called].astype(np.float64)
+                    return out
+                sub_f = sub.astype(np.float64, copy=False)
+                a0 = sub_f[:, :, 0]
+                a1 = sub_f[:, :, 1]
+                called = np.isfinite(a0) & (a0 >= 0.0) & np.isfinite(a1) & (a1 >= 0.0)
+                if np.all(called):
+                    return a0 + a1
+                out = np.full((stop - start, cur_n), np.nan, dtype=np.float64)
+                out[called] = a0[called] + a1[called]
+                return out
+
+            if all_samples_inorder:
+                sub = gt[start:stop] if full_s else gt[start:stop, s_start:s_stop]
+            else:
+                sel_s = sample_indexes if full_s else sample_indexes[s_start:s_stop]
+                sub = gt[start:stop, sel_s]
+            if gt.dtype == np.bool_ or gt.dtype.kind == "u":
+                return np.ascontiguousarray(sub, dtype=np.float64)
+            if gt.dtype.kind == "i":
+                if sub.size == 0 or int(sub.min()) >= 0:
+                    return np.ascontiguousarray(sub, dtype=np.float64)
+                out = sub.astype(np.float64)
+                out[sub < 0] = np.nan
+                return out
+            out = np.array(sub, dtype=np.float64, copy=True, order="C")
+            invalid = ~(np.isfinite(out) & (out >= 0.0))
+            if np.any(invalid):
+                out[invalid] = np.nan
+            return out
+
+        return n_snps, n_sel, all_hardcall, extract_tile
 
     def ld_prune_mask(
         self,
@@ -3555,29 +4044,245 @@ class SNPObject:
         min_samples = self._validate_integer_parameter("min_samples", min_samples, 2)
         threshold = self._validate_probability_threshold("r2_threshold", r2_threshold)
 
-        dosages = self._ld_dosages(samples=samples)
-        n_snps = dosages.shape[0]
+        n_snps, n_samples, all_hardcall, extract_tile = self._prepare_ld_tile_source(samples=samples)
         keep = np.ones(n_snps, dtype=bool)
+        if n_snps < 2 or n_samples < min_samples:
+            return keep
 
-        for start in range(0, n_snps, step_size):
-            stop = min(start + window_size, n_snps)
-            if stop - start < 2:
+        # Keep variant tile height fixed so sliding-window overlap is amortized;
+        # memory at large n_samples (and large window_size) is bounded below by
+        # streaming sample chunks of at most max_chunk_elems float64 values.
+        tile_rows = 256 if window_size <= 512 else 64
+        max_chunk_elems = 1_048_576  # 8 MiB per float64 chunk (~48 MiB peak working set)
+        boundary_tol = 1e-9
+        eps = 2.220446049250313e-16
+        u_eps = (4.0 * float(n_samples) + 64.0) * eps
+
+        for t_start in range(0, n_snps - 1, tile_rows):
+            t_stop = min(t_start + tile_rows, n_snps - 1)
+            if not np.any(keep[t_start:t_stop]):
                 continue
 
-            window_indexes = np.arange(start, stop)
-            for offset, first_idx in enumerate(window_indexes[:-1]):
-                if not keep[first_idx]:
-                    continue
-                for second_idx in window_indexes[offset + 1:]:
-                    if not keep[second_idx]:
-                        continue
-                    r2 = self._pairwise_r2_ignore_missing(
-                        dosages[first_idx],
-                        dosages[second_idx],
-                        min_samples=min_samples,
+            row_indices = np.arange(t_start, t_stop, dtype=np.int64)
+            win_starts = (row_indices // step_size) * step_size
+            in_win = row_indices < (win_starts + window_size)
+            reaches = np.where(in_win, np.minimum(win_starts + window_size, n_snps), row_indices)
+            has_targets = keep[t_start:t_stop] & (reaches > (row_indices + 1))
+            if not np.any(has_targets):
+                continue
+            r_cnt = int(np.flatnonzero(has_targets)[-1]) + 1
+            reaches = reaches[:r_cnt]
+            col_stop = int(reaches.max())
+            c_cnt = col_stop - t_start
+
+            r_grid = np.arange(r_cnt, dtype=np.int64)[:, None]
+            c_grid = np.arange(c_cnt, dtype=np.int64)[None, :]
+            active_pair_mask = (c_grid > r_grid) & (c_grid < (reaches - t_start)[:, None])
+
+            if c_cnt * n_samples <= max_chunk_elems:
+                x_b = extract_tile(t_start, col_stop)
+                x_a = x_b[:r_cnt]
+                has_missing = bool(np.isnan(x_b).any())
+                if not has_missing:
+                    hc_b = (
+                        np.ones(c_cnt, dtype=bool)
+                        if all_hardcall
+                        else np.all((x_b == 0.0) | (x_b == 1.0) | (x_b == 2.0), axis=1)
                     )
-                    if np.isfinite(r2) and r2 > threshold:
-                        keep[second_idx] = False
+                    mean_b = x_b.mean(axis=1, keepdims=True)
+                    z_b = x_b - mean_b
+                    ss_b = np.einsum("ij,ij->i", z_b, z_b)
+                    p_xy = z_b[:r_cnt] @ z_b.T
+                else:
+                    m_bool = np.isfinite(x_b)
+                    hc_b = (
+                        np.ones(c_cnt, dtype=bool)
+                        if all_hardcall
+                        else np.all((~m_bool) | (x_b == 0.0) | (x_b == 1.0) | (x_b == 2.0), axis=1)
+                    )
+                    m_b = m_bool.astype(np.float64)
+                    cnt_b = m_b.sum(axis=1)
+                    raw_b = np.where(m_bool, x_b, 0.0)
+                    mean_b = np.where(cnt_b > 0.0, raw_b.sum(axis=1) / np.maximum(cnt_b, 1.0), 0.0)
+                    z_b = np.where(m_bool, x_b - mean_b[:, None], 0.0)
+                    z2_b = z_b * z_b
+
+                    m_a = m_b[:r_cnt]
+                    z_a = z_b[:r_cnt]
+                    z2_a = z2_b[:r_cnt]
+
+                    u_stack = np.vstack([m_a, z_a, z2_a]) @ m_b.T
+                    v_stack = m_a @ np.vstack([z_b, z2_b]).T
+                    p_xy = z_a @ z_b.T
+            else:
+                x_b = None
+                x_a = None
+                s_block = max(256, max_chunk_elems // max(1, c_cnt))
+                sum_b = np.zeros(c_cnt, dtype=np.float64)
+                cnt_b = np.zeros(c_cnt, dtype=np.float64)
+                hc_b = np.ones(c_cnt, dtype=bool)
+                has_missing = False
+
+                for s0 in range(0, n_samples, s_block):
+                    s1 = min(s0 + s_block, n_samples)
+                    xb = extract_tile(t_start, col_stop, s0, s1)
+                    if np.isnan(xb).any():
+                        has_missing = True
+                        mb = np.isfinite(xb)
+                        if not all_hardcall:
+                            hc_b &= np.all((~mb) | (xb == 0.0) | (xb == 1.0) | (xb == 2.0), axis=1)
+                        cnt_b += mb.sum(axis=1, dtype=np.float64)
+                        sum_b += np.where(mb, xb, 0.0).sum(axis=1)
+                    else:
+                        if not all_hardcall:
+                            hc_b &= np.all((xb == 0.0) | (xb == 1.0) | (xb == 2.0), axis=1)
+                        cnt_b += float(s1 - s0)
+                        sum_b += xb.sum(axis=1)
+
+                mean_b = np.where(cnt_b > 0.0, sum_b / np.maximum(cnt_b, 1.0), 0.0)
+
+                if not has_missing:
+                    ss_b = np.zeros(c_cnt, dtype=np.float64)
+                    p_xy = np.zeros((r_cnt, c_cnt), dtype=np.float64)
+                    mean_col = mean_b[:, None]
+                    for s0 in range(0, n_samples, s_block):
+                        s1 = min(s0 + s_block, n_samples)
+                        xb = extract_tile(t_start, col_stop, s0, s1)
+                        zb = xb - mean_col
+                        ss_b += np.einsum("ij,ij->i", zb, zb)
+                        p_xy += zb[:r_cnt] @ zb.T
+                else:
+                    u_stack = np.zeros((3 * r_cnt, c_cnt), dtype=np.float64)
+                    v_stack = np.zeros((r_cnt, 2 * c_cnt), dtype=np.float64)
+                    p_xy = np.zeros((r_cnt, c_cnt), dtype=np.float64)
+                    mean_col = mean_b[:, None]
+                    for s0 in range(0, n_samples, s_block):
+                        s1 = min(s0 + s_block, n_samples)
+                        xb = extract_tile(t_start, col_stop, s0, s1)
+                        m_bool = np.isfinite(xb)
+                        mb = m_bool.astype(np.float64)
+                        zb = np.where(m_bool, xb - mean_col, 0.0)
+                        z2b = zb * zb
+                        ma = mb[:r_cnt]
+                        za = zb[:r_cnt]
+                        z2a = z2b[:r_cnt]
+                        u_stack += np.vstack([ma, za, z2a]) @ mb.T
+                        v_stack += ma @ np.vstack([zb, z2b]).T
+                        p_xy += za @ zb.T
+
+            hc_a = hc_b[:r_cnt, None]
+            hc_c = hc_b[None, :]
+
+            if not has_missing:
+                ss_a = ss_b[:r_cnt]
+                known_zero_var = (hc_a & (ss_a[:, None] < 0.25)) | (hc_c & (ss_b[None, :] < 0.25))
+                denom = ss_a[:, None] * ss_b[None, :]
+                valid_pair = (~known_zero_var) & (denom > 0.0)
+                safe_denom = np.where(valid_pair, denom, 1.0)
+                r2_mat = np.where(valid_pair, np.minimum(1.0, (p_xy * p_xy) / safe_denom), np.nan)
+
+                min_var_floor = 256.0 * float(n_samples) * (eps * eps)
+                ill_cond = (
+                    active_pair_mask
+                    & (~known_zero_var)
+                    & (((~hc_a) & (ss_a[:, None] <= min_var_floor)) | ((~hc_c) & (ss_b[None, :] <= min_var_floor)))
+                )
+                safe_ssx = np.where(valid_pair, ss_a[:, None], 1.0)
+                safe_ssy = np.where(valid_pair, ss_b[None, :], 1.0)
+                quant_err = (
+                    32.0
+                    * eps
+                    * np.sqrt(float(n_samples))
+                    * (1.0 / np.sqrt(safe_ssx) + 1.0 / np.sqrt(safe_ssy))
+                )
+                err_bound = np.maximum(boundary_tol, 16.0 * u_eps + quant_err)
+                near_thr = active_pair_mask & valid_pair & (np.abs(r2_mat - threshold) <= err_bound)
+                recheck_mask = ill_cond | near_thr
+            else:
+                n_mat = u_stack[:r_cnt]
+                s_x = u_stack[r_cnt : 2 * r_cnt]
+                q_x = u_stack[2 * r_cnt :]
+                s_y = v_stack[:, :c_cnt]
+                q_y = v_stack[:, c_cnt:]
+
+                enough = n_mat >= min_samples
+                inv_n = np.where(enough, 1.0 / np.maximum(n_mat, 1.0), 0.0)
+                ssx = q_x - s_x * s_x * inv_n
+                ssy = q_y - s_y * s_y * inv_n
+                cov = p_xy - s_x * s_y * inv_n
+
+                known_zero_var = enough & ((hc_a & (ssx < 0.25)) | (hc_c & (ssy < 0.25)))
+                denom = ssx * ssy
+                valid_pair = enough & (~known_zero_var) & (ssx > 0.0) & (ssy > 0.0) & (denom > 0.0)
+                safe_denom = np.where(valid_pair, denom, 1.0)
+                r2_mat = np.where(valid_pair, np.minimum(1.0, (cov * cov) / safe_denom), np.nan)
+
+                min_var_floor = 256.0 * np.maximum(n_mat, 1.0) * (eps * eps)
+                ill_cond = (
+                    active_pair_mask
+                    & enough
+                    & (~known_zero_var)
+                    & (
+                        ((~hc_a) & (ssx <= np.maximum(min_var_floor, 64.0 * u_eps * np.maximum(q_x, 0.0))))
+                        | ((~hc_c) & (ssy <= np.maximum(min_var_floor, 64.0 * u_eps * np.maximum(q_y, 0.0))))
+                    )
+                )
+                safe_ssx = np.where(valid_pair, ssx, 1.0)
+                safe_ssy = np.where(valid_pair, ssy, 1.0)
+                kx = np.where(valid_pair, np.maximum(q_x, 0.0) / safe_ssx, 1.0)
+                ky = np.where(valid_pair, np.maximum(q_y, 0.0) / safe_ssy, 1.0)
+                quant_err = (
+                    32.0
+                    * eps
+                    * np.sqrt(np.maximum(n_mat, 1.0))
+                    * (1.0 / np.sqrt(safe_ssx) + 1.0 / np.sqrt(safe_ssy))
+                )
+                cancel_err = 8.0 * u_eps * (kx + ky + np.sqrt(kx * ky)) + 4.0 * (u_eps * u_eps) * (kx * ky)
+                err_bound = np.maximum(boundary_tol, quant_err + cancel_err)
+                near_thr = active_pair_mask & valid_pair & (np.abs(r2_mat - threshold) <= err_bound)
+                recheck_mask = ill_cond | near_thr
+
+            if np.any(recheck_mask):
+                rr, cc = np.nonzero(recheck_mask)
+                if x_b is not None and x_a is not None:
+                    for r_idx, c_idx in zip(rr.tolist(), cc.tolist()):
+                        r2_mat[r_idx, c_idx] = self._pairwise_r2_ignore_missing(
+                            x_a[r_idx],
+                            x_b[c_idx],
+                            min_samples=min_samples,
+                        )
+                else:
+                    max_cached_rows = max(4, (4 * max_chunk_elems) // max(1, n_samples))  # ~32 MiB budget (4-row min)
+                    row_cache: dict[int, np.ndarray] = {}
+                    for r_idx, c_idx in zip(rr.tolist(), cc.tolist()):
+                        row_r = row_cache.get(r_idx)
+                        if row_r is None:
+                            if len(row_cache) >= max_cached_rows:
+                                row_cache.clear()
+                            row_r = extract_tile(t_start + r_idx, t_start + r_idx + 1)[0]
+                            row_cache[r_idx] = row_r
+                        row_c = row_cache.get(c_idx)
+                        if row_c is None:
+                            if len(row_cache) >= max_cached_rows:
+                                row_cache.clear()
+                                row_cache[r_idx] = row_r
+                            row_c = extract_tile(t_start + c_idx, t_start + c_idx + 1)[0]
+                            row_cache[c_idx] = row_c
+                        r2_mat[r_idx, c_idx] = self._pairwise_r2_ignore_missing(
+                            row_r,
+                            row_c,
+                            min_samples=min_samples,
+                        )
+
+            prune_mat = np.isfinite(r2_mat) & (r2_mat > threshold)
+            reaches_list = reaches.tolist()
+            for r_idx in range(r_cnt):
+                global_i = t_start + r_idx
+                if not keep[global_i]:
+                    continue
+                reach_end = reaches_list[r_idx]
+                if reach_end > global_i + 1:
+                    keep[global_i + 1 : reach_end] &= ~prune_mat[r_idx, r_idx + 1 : reach_end - t_start]
 
         return keep
 

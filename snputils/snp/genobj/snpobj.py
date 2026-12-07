@@ -6453,7 +6453,7 @@ class SNPObject:
                 chrom_positions = positions[candidates]
                 indices = candidates[(chrom_positions >= start) & (chrom_positions <= end)]
             if indices.size:
-                lai[i] = mode(self.calldata_lai[indices], axis=0, nan_policy='omit').mode
+                lai[i] = self._window_ancestry_mode(self.calldata_lai[indices])
             else:
                 lai[i] = np.nan
 
@@ -6474,6 +6474,18 @@ class SNPObject:
             physical_pos=physical_pos,
             chromosomes=chromosomes
         )
+
+    @staticmethod
+    def _window_ancestry_mode(calls: np.ndarray) -> np.ndarray:
+        if calls.dtype.kind in "iu" and calls.size and not np.ma.isMaskedArray(calls):
+            minimum = int(calls.min())
+            label_count = int(calls.max()) - minimum + 1
+            if label_count <= 8:
+                labels = np.arange(label_count, dtype=calls.dtype) + calls.dtype.type(minimum)
+                counts = [np.count_nonzero(calls == label, axis=0) for label in labels]
+                # SciPy chooses the smallest label when counts tie.
+                return labels[np.argmax(counts, axis=0)]
+        return mode(calls, axis=0, nan_policy="omit").mode
 
     def save(self, file: Union[str, Path]) -> None:
         """

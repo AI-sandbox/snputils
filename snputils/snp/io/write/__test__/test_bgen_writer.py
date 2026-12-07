@@ -280,7 +280,7 @@ def test_bgen_writer_rejects_incompatible_phased_width(tmp_path):
         BGENWriter(snpobj, tmp_path / "bad.bgen").write(phased=True)
 
 
-def test_bgen_writer_encodes_hardcalls_as_probabilities(tmp_path):
+def test_bgen_writer_encodes_hardcalls_as_probabilities(tmp_path, monkeypatch):
     path = tmp_path / "hardcalls.bgen"
     snpobj = SNPObject(
         genotypes=np.array([[0, 1, 2], [2, 0, -1]], dtype=np.int8),
@@ -293,6 +293,10 @@ def test_bgen_writer_encodes_hardcalls_as_probabilities(tmp_path):
     )
 
     snpobj.save_bgen(path)
+    monkeypatch.setattr("snputils.snp.io.write.bgen._HARDCALL_PROBABILITY_BLOCK_BYTES", 1)
+    blocked = tmp_path / "hardcalls_one_variant_per_block.bgen"
+    snpobj.save_bgen(blocked)
+    assert blocked.read_bytes() == path.read_bytes()
     observed = BGENReader(path).read()
 
     expected = np.array(
@@ -303,6 +307,24 @@ def test_bgen_writer_encodes_hardcalls_as_probabilities(tmp_path):
         dtype=np.float32,
     )
     np.testing.assert_allclose(observed.calldata_gp, expected, equal_nan=True)
+
+
+def test_bgen_writer_validates_later_hardcalls_before_overwriting(tmp_path, monkeypatch):
+    path = tmp_path / "existing.bgen"
+    path.write_bytes(b"existing output")
+    snpobj = SNPObject(
+        genotypes=np.array([[0], [3]], dtype=np.int8),
+        variants_ref=np.array(["A", "C"]),
+        variants_alt=np.array(["G", "T"]),
+        variants_chrom=np.array(["1", "1"]),
+        variants_pos=np.array([10, 20]),
+    )
+    monkeypatch.setattr("snputils.snp.io.write.bgen._HARDCALL_PROBABILITY_BLOCK_BYTES", 1)
+
+    with pytest.raises(ValueError, match="hard calls encoded as 0, 1, 2"):
+        snpobj.save_bgen(path)
+
+    assert path.read_bytes() == b"existing output"
 
 
 @pytest.mark.parametrize("compression", ["zlib", "zstd"])

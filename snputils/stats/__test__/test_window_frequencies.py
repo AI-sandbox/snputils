@@ -51,6 +51,28 @@ def test_window_frequencies_boundaries_and_reordered_samples(chunk_size):
     assert snp.calldata_lai is None
 
 
+@pytest.mark.parametrize("dtype", [np.int8, str])
+def test_missing_ancestry_is_never_counted_as_a_requested_ancestry(dtype):
+    lai = LocalAncestryObject(
+        samples=["a"],
+        haplotypes=["a.0", "a.1"],
+        lai=np.array([[-1, -1], [-1, 1]], dtype=dtype),
+        chromosomes=np.array(["1", "1"]),
+        physical_pos=np.array([[10, 19], [20, 29]]),
+    )
+    snp = SNPObject(
+        genotypes=np.array([[[1, 0]], [[0, 1]]], dtype=np.int8),
+        samples=["a"],
+        variants_chrom=np.array(["1", "1"]),
+        variants_pos=np.array([10, 20]),
+    )
+
+    freq, counts = ancestry_allele_freq_stream(snp, lai, ancestries=[-1, 1], return_counts=True)
+
+    np.testing.assert_array_equal(counts, [[0, 0], [0, 1]])
+    np.testing.assert_array_equal(freq, [[np.nan, np.nan], [np.nan, 1.0]])
+
+
 def test_consumes_reader_once_and_checks_samples_across_chunks():
     from snputils.stats.streaming import _iter_snpobject_chunks
 

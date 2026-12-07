@@ -5,7 +5,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set,
 
 import numpy as np
 
-from snputils._utils.ancestry import canonical_chromosome
+from snputils._utils.ancestry import canonical_chromosome, known_lai_mask
 from snputils._utils.allele_freq import _ancestry_mask, _validate_allele_freq_genotypes, aggregate_pop_allele_freq
 
 
@@ -579,7 +579,9 @@ def ancestry_allele_freq_stream(
             calls = gt[start:stop].reshape(stop - start, aligned_lai.shape[1])
             membership = np.column_stack([
                 np.ma.filled(_ancestry_mask(row, code), False) for code in codes
-            ]).astype(np.float64)
+            ])
+            membership &= known_lai_mask(row)[:, None]
+            membership = membership.astype(np.float64)
             called = calls >= 0
             if genotype_mask is not np.ma.nomask:
                 called &= ~genotype_mask[start:stop].reshape(calls.shape)

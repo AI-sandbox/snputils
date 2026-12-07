@@ -62,6 +62,26 @@ def phased_to_hardcalls(
         raise ValueError("`genotypes` must be a 2D or 3D array.")
 
     missing_code = _native_missing_code(after)
+    max_allele = 1 if gt.ndim == 3 else 2
+    if (
+        rename_missing_values
+        and gt.dtype.kind in "biu"
+        and (gt.ndim == 2 or gt.shape[2] == 2)
+        and isinstance(before, (int, float, np.integer, np.floating))
+        and float(before) < 0
+        and -128 <= missing_code <= 127
+        and gt.max(initial=0) <= max_allele
+    ):
+        if gt.ndim == 2:
+            hardcalls = gt.astype(np.int8, copy=True)
+            missing = gt < 0
+        else:
+            first, second = gt[..., 0], gt[..., 1]
+            hardcalls = np.add(first, second, dtype=np.int8)
+            missing = (first < 0) | (second < 0)
+        hardcalls[missing] = missing_code
+        return hardcalls
+
     numeric = validate_hardcall_values(
         gt,
         allowed_values=(0, 1) if gt.ndim == 3 else (0, 1, 2),

@@ -196,6 +196,9 @@ class PGENWriter:
                 variant_ct=num_variants,
                 hardcall_phase_present=False,
             ) as writer:
-                for variant_index in range(num_variants):
-                    variant_genotypes = genotypes[variant_index].astype(np.int8, copy=False)
-                    writer.append_biallelic(np.ascontiguousarray(variant_genotypes))
+                append_batch = getattr(writer, "append_biallelic_batch", None)
+                if append_batch is not None and genotypes.flags.c_contiguous:
+                    append_batch(genotypes)
+                else:
+                    for variant_genotypes in genotypes:
+                        writer.append_biallelic(np.ascontiguousarray(variant_genotypes))

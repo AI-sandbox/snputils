@@ -157,6 +157,8 @@ def _fit_linear_dosage_batch(
     dosage_batch: np.ndarray,
     y_centered: np.ndarray,
     syy: float,
+    *,
+    called_samples: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     W, n_samples = dosage_batch.shape
 
@@ -170,27 +172,43 @@ def _fit_linear_dosage_batch(
         errcode_out[:] = "NO_OBS"
         return beta_out, se_out, t_out, p_out, errcode_out
 
-    g_f64 = dosage_batch.astype(np.float64, copy=False)
+    g_f64 = dosage_batch.astype(np.float64, copy=called_samples is not None)
+    if called_samples is None:
+        n_obs = np.full(W, n_samples, dtype=np.int64)
+    else:
+        n_obs = np.count_nonzero(called_samples, axis=1)
+        g_f64[~called_samples] = 0.0
+    no_obs = n_obs <= 2
+    errcode_out[no_obs] = "NO_OBS"
+
     sum_g = np.sum(g_f64, axis=1)
     sum_g2 = np.einsum("ij,ij->i", g_f64, g_f64)
-    sxx = sum_g2 - (sum_g * sum_g) / float(n_samples)
-    no_var = sxx <= 1e-12
-    if np.any(no_var):
-        for r_i in np.flatnonzero(no_var).tolist():
-            if not np.all(g_f64[r_i] == g_f64[r_i, 0]):
-                no_var[r_i] = False
+    sxx = sum_g2 - (sum_g * sum_g) / np.maximum(n_obs, 1)
+    no_var = ~no_obs & (sxx <= 1e-12)
+    for r_i in np.flatnonzero(no_var):
+        row = g_f64[r_i] if called_samples is None else g_f64[r_i, called_samples[r_i]]
+        no_var[r_i] = np.all(row == row[0])
     errcode_out[no_var] = "NO_VARIATION"
 
-    fit_idx = np.flatnonzero(~no_var)
+    fit_idx = np.flatnonzero(~(no_obs | no_var))
     if fit_idx.size == 0:
         return beta_out, se_out, t_out, p_out, errcode_out
 
     sxx_f = sxx[fit_idx]
-    sxy = g_f64 @ y_centered
-    sxy_f = sxy[fit_idx]
+    sxy_f = (g_f64 @ y_centered)[fit_idx]
+    syy_f = syy
+    if called_samples is not None:
+        y_sums = called_samples @ np.column_stack((y_centered, y_centered * y_centered))
+        fully_called = n_obs[fit_idx] == n_samples
+        mean_y = y_sums[fit_idx, 0] / n_obs[fit_idx]
+        mean_y[fully_called] = 0.0
+        sxy_f -= sum_g[fit_idx] * mean_y
+        syy_f = y_sums[fit_idx, 1] - y_sums[fit_idx, 0] * mean_y
+        syy_f[fully_called] = syy
+
     beta1 = sxy_f / sxx_f
-    ssr = np.maximum(syy - beta1 * sxy_f, 0.0)
-    df = float(n_samples - 2)
+    ssr = np.maximum(syy_f - beta1 * sxy_f, 0.0)
+    df = n_obs[fit_idx] - 2
     mse = ssr / df
     se = np.sqrt(mse / sxx_f)
 
@@ -201,7 +219,7 @@ def _fit_linear_dosage_batch(
         se_out[valid_idx] = se[valid]
         t_stat = beta1[valid] / se[valid]
         t_out[valid_idx] = t_stat
-        p_vals = 2.0 * stats.t.sf(np.abs(t_stat), df=df)
+        p_vals = 2.0 * stats.t.sf(np.abs(t_stat), df=df[valid])
         p_vals[~np.isfinite(p_vals)] = np.nan
         p_out[valid_idx] = p_vals
 
@@ -1125,69 +1143,6 @@ def _odds_ratio_batch(beta: np.ndarray) -> np.ndarray:
     result[finite & (beta > 700)] = np.inf
     result[finite & (beta < -700)] = 0.0
     return result
-
-
-def _fit_linear_batch(
-    n_batch: np.ndarray,
-    sum_y_batch: np.ndarray,
-    sum_y2_batch: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    x = _X_DOSAGE
-    W = n_batch.shape[0]
-
-    beta_out = np.full(W, np.nan, dtype=np.float64)
-    se_out = np.full(W, np.nan, dtype=np.float64)
-    t_out = np.full(W, np.nan, dtype=np.float64)
-    p_out = np.full(W, np.nan, dtype=np.float64)
-    errcode_out = np.full(W, ".", dtype=object)
-
-    n_total = np.sum(n_batch, axis=1)
-
-    no_obs = n_total <= 2.0
-    errcode_out[no_obs] = "NO_OBS"
-
-    x_bar = np.sum(n_batch * x[None, :], axis=1) / np.maximum(n_total, 1.0)
-    sxx = np.sum(n_batch * (x[None, :] - x_bar[:, None]) ** 2, axis=1)
-    no_var = ~no_obs & (sxx <= 0.0)
-    errcode_out[no_var] = "NO_VARIATION"
-
-    can_fit = ~(no_obs | no_var)
-    fit_idx = np.where(can_fit)[0]
-    if fit_idx.size == 0:
-        return beta_out, se_out, t_out, p_out, errcode_out
-
-    sy_f = sum_y_batch[fit_idx]
-    sy2_f = sum_y2_batch[fit_idx]
-    nt_f = n_total[fit_idx]
-    xbar_f = x_bar[fit_idx]
-    sxx_f = sxx[fit_idx]
-
-    ybar_f = np.sum(sy_f, axis=1) / nt_f
-    sxy_f = np.sum(sy_f * x[None, :], axis=1) - nt_f * xbar_f * ybar_f
-    syy_f = np.sum(sy2_f, axis=1) - nt_f * ybar_f ** 2
-
-    beta1 = sxy_f / sxx_f
-    ssr = syy_f - sxy_f ** 2 / sxx_f
-    ssr = np.maximum(ssr, 0.0)
-    df = nt_f - 2.0
-    mse = ssr / np.maximum(df, 1.0)
-    se = np.sqrt(mse / sxx_f)
-
-    valid = np.isfinite(se) & (se > 0.0) & (df > 0.0)
-    valid_idx = fit_idx[valid]
-
-    beta_out[valid_idx] = beta1[valid]
-    se_out[valid_idx] = se[valid]
-    t_stat = beta1[valid] / se[valid]
-    t_out[valid_idx] = t_stat
-    p_vals = 2.0 * stats.t.sf(np.abs(t_stat), df=df[valid])
-    p_vals[~np.isfinite(p_vals)] = np.nan
-    p_out[valid_idx] = p_vals
-
-    invalid_fit = fit_idx[~valid]
-    errcode_out[invalid_fit] = "DEGENERATE"
-
-    return beta_out, se_out, t_out, p_out, errcode_out
 
 
 def _compute_effective_chunk_size(

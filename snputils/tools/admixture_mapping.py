@@ -22,7 +22,6 @@ from ._association import (
     _confidence_interval_label,
     _enforce_memory_budget,
     _finalize_chrom_column,
-    _fit_linear_batch,
     _fit_linear_batch_with_covariates,
     _fit_linear_dosage_batch,
     _fit_logistic_batch,
@@ -469,59 +468,6 @@ def _compute_dosage_from_lai(
     return np.where(called_samples, signed_dosage, np.int8(-1))
 
 
-def _compute_linear_stats_from_lai(
-    haplotype_0: np.ndarray,
-    haplotype_1: np.ndarray,
-    ancestry_code: int,
-    y: np.ndarray,
-    called_samples: Optional[np.ndarray] = None,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute sufficient statistics for OLS on dosage groups directly from haplotype arrays."""
-    if called_samples is None:
-        m = haplotype_0 == ancestry_code
-        p = haplotype_1 == ancestry_code
-        samples_total: Union[int, np.ndarray] = haplotype_0.shape[1]
-    else:
-        m = called_samples & (haplotype_0 == ancestry_code)
-        p = called_samples & (haplotype_1 == ancestry_code)
-        samples_total = np.sum(called_samples, axis=1, dtype=np.int64)
-
-    both = m & p
-    n2 = np.sum(both, axis=1, dtype=np.int64)
-    sum_m = np.sum(m, axis=1, dtype=np.int64)
-    sum_p = np.sum(p, axis=1, dtype=np.int64)
-    n1 = sum_m + sum_p - 2 * n2
-    n0 = samples_total - n1 - n2
-
-    y_f64 = y.astype(np.float64, copy=False)
-    y_sq = y_f64 * y_f64
-    y_cols2 = np.column_stack([y_f64, y_sq])
-
-    if called_samples is None:
-        sum_y_total: Union[float, np.ndarray] = float(np.sum(y_f64))
-        sum_y2_total: Union[float, np.ndarray] = float(np.sum(y_sq))
-    else:
-        called_stats = called_samples.astype(np.float64) @ y_cols2
-        sum_y_total = called_stats[:, 0]
-        sum_y2_total = called_stats[:, 1]
-
-    s_both = both.astype(np.float64) @ y_cols2
-    del both
-    s_m = m.astype(np.float64) @ y_cols2
-    s_p = p.astype(np.float64) @ y_cols2
-
-    sy2, sy2_sq = s_both[:, 0], s_both[:, 1]
-    sy1 = s_m[:, 0] + s_p[:, 0] - 2.0 * sy2
-    sy1_sq = s_m[:, 1] + s_p[:, 1] - 2.0 * sy2_sq
-    sy0 = sum_y_total - sy1 - sy2
-    sy0_sq = sum_y2_total - sy1_sq - sy2_sq
-
-    n_counts = np.stack([n0, n1, n2], axis=1).astype(np.float64)
-    sum_y = np.stack([sy0, sy1, sy2], axis=1)
-    sum_y2 = np.stack([sy0_sq, sy1_sq, sy2_sq], axis=1)
-    return n_counts, sum_y, sum_y2
-
-
 def _fit_linear_with_covariates_complete_cases(
     dosage_batch: np.ndarray,
     y: np.ndarray,
@@ -879,32 +825,23 @@ def run_admixture_mapping(
                                     covar_f64,
                                 )
                             df_linear: Union[float, np.ndarray] = obs_ct_arr - (2 + n_covar)
-                        elif called_samples is None:
+                        else:
                             assert y_centered is not None
                             dosage_batch = _compute_dosage_from_lai(
                                 haplotype_0,
                                 haplotype_1,
                                 ancestry_code_int,
-                                None,
-                            )
-                            beta_arr, se_arr, t_arr, p_arr, errcode_arr = _fit_linear_dosage_batch(
-                                dosage_batch, y_centered, syy_total,
-                            )
-                            obs_ct_arr = np.full(n_windows_in_chunk, obs_ct, dtype=np.int64)
-                            df_linear = float(obs_ct - 2)
-                        else:
-                            n_batch, sy_batch, sy2_batch = _compute_linear_stats_from_lai(
-                                haplotype_0,
-                                haplotype_1,
-                                ancestry_code_int,
-                                y_f64,
                                 called_samples,
                             )
-                            beta_arr, se_arr, t_arr, p_arr, errcode_arr = _fit_linear_batch(
-                                n_batch, sy_batch, sy2_batch,
+                            beta_arr, se_arr, t_arr, p_arr, errcode_arr = _fit_linear_dosage_batch(
+                                dosage_batch, y_centered, syy_total, called_samples=called_samples,
                             )
-                            obs_ct_arr = np.sum(n_batch, axis=1, dtype=np.float64).astype(np.int64)
-                            df_linear = obs_ct_arr - 2
+                            if called_samples is None:
+                                obs_ct_arr = np.full(n_windows_in_chunk, obs_ct, dtype=np.int64)
+                                df_linear = float(obs_ct - 2)
+                            else:
+                                obs_ct_arr = np.count_nonzero(called_samples, axis=1)
+                                df_linear = obs_ct_arr - 2
 
                         if ci is not None:
                             if isinstance(df_linear, float):

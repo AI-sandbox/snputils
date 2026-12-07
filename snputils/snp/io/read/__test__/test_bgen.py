@@ -26,6 +26,35 @@ def test_bgen_bulk_probability_read_reports_missing_native_extension(monkeypatch
         BGENReader("unused.bgen").read(fields=["GP"], threads=2)
 
 
+@pytest.mark.parametrize("narrow_first", [False, True])
+def test_bgen_default_read_preserves_per_record_rounding_with_mixed_widths(tmp_path, narrow_first):
+    path = tmp_path / "mixed_widths.bgen"
+    probabilities = np.array([
+        [[0.2, 0.4, 0.4], [0.1, 0.4, 0.5]],
+        [[0.5, 0.5, np.nan], [np.nan, np.nan, np.nan]],
+    ])
+    if narrow_first:
+        probabilities = probabilities[::-1]
+    snpobj = SNPObject(
+        calldata_gp=probabilities,
+        samples=np.array(["S1", "S2"]),
+        variants_chrom=np.array(["1", "2"]),
+        variants_pos=np.array([10, 20]),
+        variants_id=np.array(["v1", "v2"]),
+        variants_ref=np.array(["A", "C"]),
+        variants_alt=np.array(["G", "T"]),
+    )
+    BGENWriter(snpobj, path).write(compression=None, bit_depth=8, phased=False)
+    reader = BGENReader(path)
+
+    actual = reader.read()
+    expected = reader.read(sample_idxs=[0, 1])
+
+    np.testing.assert_array_equal(actual.calldata_gp, expected.calldata_gp)
+    for field in ("samples", "variants_chrom", "variants_pos", "variants_id", "variants_ref", "variants_alt"):
+        np.testing.assert_array_equal(getattr(actual, field), getattr(expected, field))
+
+
 def test_bgen_missing_native_extension_keeps_serial_fallback(tmp_path, monkeypatch):
     path = tmp_path / "empty.bgen"
     path.write_bytes(struct.pack("<IIII4sI", 20, 20, 0, 0, b"bgen", 2 << 2))

@@ -854,7 +854,8 @@ decode_layout2_probabilities_into_impl(
     uint32_t output_width,
     float *out,
     const char **error_message,
-    uint32_t *actual_width)
+    uint32_t *actual_width,
+    int exact)
 {
     Layout2Info info;
     uint64_t bit_offset = 0;
@@ -878,7 +879,7 @@ decode_layout2_probabilities_into_impl(
     }
 
 #if BGEN_HAVE_AVX2
-    if (output_width == 4 && info.n_alleles == 2 && info.min_ploidy == 2 && info.max_ploidy == 2 && info.phased && info.bit_depth == 16) {
+    if (!exact && output_width == 4 && info.n_alleles == 2 && info.min_ploidy == 2 && info.max_ploidy == 2 && info.phased && info.bit_depth == 16) {
         if ((uint64_t)info.probabilities_len < (uint64_t)info.n_samples * 4U) {
             *error_message = "Malformed BGEN genotype block: probability bits are truncated.";
             return -1;
@@ -891,7 +892,7 @@ decode_layout2_probabilities_into_impl(
 #endif
 
 #if BGEN_HAVE_AVX2
-    if (output_width == 4 && info.n_alleles == 2 && info.min_ploidy == 2 && info.max_ploidy == 2 && info.phased && info.bit_depth == 8) {
+    if (!exact && output_width == 4 && info.n_alleles == 2 && info.min_ploidy == 2 && info.max_ploidy == 2 && info.phased && info.bit_depth == 8) {
         if ((uint64_t)info.probabilities_len < (uint64_t)info.n_samples * 2U) {
             *error_message = "Malformed BGEN genotype block: probability bits are truncated.";
             return -1;
@@ -903,7 +904,7 @@ decode_layout2_probabilities_into_impl(
     }
 #endif
 
-    if (info.n_alleles == 2 && info.min_ploidy == 2 && info.max_ploidy == 2 && info.phased && info.bit_depth == 16) {
+    if (!exact && info.n_alleles == 2 && info.min_ploidy == 2 && info.max_ploidy == 2 && info.phased && info.bit_depth == 16) {
         const unsigned char *bits = info.probabilities;
         if ((uint64_t)info.probabilities_len < (uint64_t)info.n_samples * 4U) {
             *error_message = "Malformed BGEN genotype block: probability bits are truncated.";
@@ -932,7 +933,7 @@ decode_layout2_probabilities_into_impl(
         return 0;
     }
 
-    if (info.n_alleles == 2 && info.min_ploidy == 2 && info.max_ploidy == 2 && !info.phased && info.bit_depth == 16) {
+    if (!exact && info.n_alleles == 2 && info.min_ploidy == 2 && info.max_ploidy == 2 && !info.phased && info.bit_depth == 16) {
         const unsigned char *bits = info.probabilities;
         if ((uint64_t)info.probabilities_len < (uint64_t)info.n_samples * 4U) {
             *error_message = "Malformed BGEN genotype block: probability bits are truncated.";
@@ -960,7 +961,7 @@ decode_layout2_probabilities_into_impl(
         return 0;
     }
 
-    if (info.n_alleles == 2 && info.min_ploidy == 2 && info.max_ploidy == 2 && info.phased && info.bit_depth == 8) {
+    if (!exact && info.n_alleles == 2 && info.min_ploidy == 2 && info.max_ploidy == 2 && info.phased && info.bit_depth == 8) {
         const unsigned char *bits = info.probabilities;
         if ((uint64_t)info.probabilities_len < (uint64_t)info.n_samples * 2U) {
             *error_message = "Malformed BGEN genotype block: probability bits are truncated.";
@@ -989,7 +990,7 @@ decode_layout2_probabilities_into_impl(
         return 0;
     }
 
-    if (info.n_alleles == 2 && info.min_ploidy == 2 && info.max_ploidy == 2 && !info.phased && info.bit_depth == 8) {
+    if (!exact && info.n_alleles == 2 && info.min_ploidy == 2 && info.max_ploidy == 2 && !info.phased && info.bit_depth == 8) {
         const unsigned char *bits = info.probabilities;
         if ((uint64_t)info.probabilities_len < (uint64_t)info.n_samples * 2U) {
             *error_message = "Malformed BGEN genotype block: probability bits are truncated.";
@@ -1093,7 +1094,8 @@ decode_layout2_probabilities_into(
     uint32_t expected_samples,
     uint16_t expected_alleles,
     uint32_t output_width,
-    float *out)
+    float *out,
+    int exact)
 {
     const char *error_message = NULL;
     int status = decode_layout2_probabilities_into_impl(
@@ -1104,7 +1106,8 @@ decode_layout2_probabilities_into(
         output_width,
         out,
         &error_message,
-        NULL);
+        NULL,
+        exact);
     if (status < 0) {
         PyErr_SetString(PyExc_ValueError, error_message);
     }
@@ -1324,6 +1327,7 @@ typedef struct {
     uint32_t output_width;
     uint32_t required_output_width;
     int return_probabilities;
+    int exact_probabilities;
     int assume_no_missing;
     char *non_diploid_rows;
     float *out;
@@ -1537,7 +1541,8 @@ bgen_decode_worker(void *argument)
                     * (uint64_t)task->n_samples
                     * (uint64_t)task->output_width,
                 &task->error_message,
-                &actual_width);
+                &actual_width,
+                task->exact_probabilities);
             if (decode_status < 0 && actual_width > task->output_width) {
                 if (actual_width > task->required_output_width) {
                     task->required_output_width = actual_width;
@@ -1586,7 +1591,8 @@ read_file_parallel(
     BgenZstdApi *zstd,
     uint32_t *required_output_width,
     char *non_diploid_rows,
-    int assume_no_missing)
+    int assume_no_missing,
+    int exact_probabilities)
 {
     struct stat file_stat;
     size_t file_size;
@@ -1648,6 +1654,7 @@ read_file_parallel(
         task->output_width = output_width;
         task->required_output_width = output_width;
         task->return_probabilities = return_probabilities;
+        task->exact_probabilities = exact_probabilities;
         task->non_diploid_rows = non_diploid_rows;
         task->assume_no_missing = assume_no_missing;
         task->out = out;
@@ -1711,7 +1718,7 @@ cleanup:
 #endif
 
 static PyObject *
-read_file_probabilities(PyObject *self, PyObject *args)
+read_file_probabilities_impl(PyObject *args, int exact)
 {
     const char *path;
     int threads = 1;
@@ -1824,7 +1831,8 @@ read_file_probabilities(PyObject *self, PyObject *args)
                     zstd,
                     &required_width,
                     NULL,
-                    0);
+                    0,
+                    exact);
                 if (parallel_status < 0) {
                     goto error;
                 }
@@ -1859,7 +1867,8 @@ read_file_probabilities(PyObject *self, PyObject *args)
                 header.n_samples,
                 n_alleles,
                 out_width,
-                out) < 0) {
+                out,
+                exact) < 0) {
             goto error;
         }
 
@@ -1891,7 +1900,8 @@ read_file_probabilities(PyObject *self, PyObject *args)
                     out
                         + (uint64_t)variant
                         * (uint64_t)header.n_samples
-                        * (uint64_t)out_width) < 0) {
+                        * (uint64_t)out_width,
+                    exact) < 0) {
                 goto error;
             }
         }
@@ -1930,6 +1940,19 @@ error:
         fclose(fp);
     }
     return NULL;
+}
+
+static PyObject *
+read_file_probabilities(PyObject *self, PyObject *args)
+{
+    return read_file_probabilities_impl(args, 0);
+}
+
+static PyObject *
+read_file_probabilities_exact(PyObject *self, PyObject *args)
+{
+    // Match the per-record decoder's double-precision arithmetic and rounding.
+    return read_file_probabilities_impl(args, 1);
 }
 
 static PyObject *
@@ -2000,7 +2023,7 @@ read_file_dosage(PyObject *self, PyObject *args)
     if (threads > 1) {
 #if BGEN_HAVE_PTHREAD && BGEN_HAVE_MMAP
         if (read_file_parallel(fp, &header, out, 1, 0, threads, libdeflate, zstd,
-                               NULL, non_diploid_rows, assume_no_missing) < 0) {
+                               NULL, non_diploid_rows, assume_no_missing, 0) < 0) {
             goto error;
         }
         goto success;
@@ -2527,6 +2550,12 @@ static PyMethodDef BgenMethods[] = {
         read_file_probabilities,
         METH_VARARGS,
         "Read all BGEN layout-2 genotype probabilities into one float32 NumPy array."
+    },
+    {
+        "read_file_probabilities_exact",
+        read_file_probabilities_exact,
+        METH_VARARGS,
+        "Read layout-2 probabilities with the per-record decoder's rounding."
     },
     {
         "read_file_dosage",

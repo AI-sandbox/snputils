@@ -25,6 +25,8 @@ class StreamingPCA:
     pass. Chunks must include unique sample IDs (or unique family and individual
     ID pairs) and variant IDs or genomic loci.
     The combined ID, locus and allele fields must distinguish each variant.
+    Projection requires nonmissing REF and ALT for every variant in both
+    the fitted and projected cohorts. Fitting alone can omit those fields.
     The first pass stores one temporary identity fingerprint per variant.
     The Gram solver supports components with numerically positive variance.
     """
@@ -100,6 +102,7 @@ class StreamingPCA:
             gram += matrix @ matrix.T
         first.verify_unique()
         fitted_identity = first.digest()
+        has_complete_alleles = first.has_complete_alleles
         del first  # Release the uniqueness buffer before the eigensolve and second pass.
         if gram is None:
             raise ValueError("No variants in the PCA input.")
@@ -139,6 +142,7 @@ class StreamingPCA:
         self._haplotype_shape = fit_haplotype_shape
         self._average_haplotypes = self.average_haplotypes
         self._variants = fitted_identity
+        self._has_complete_alleles = has_complete_alleles
         self._digest_version = _DIGEST_VERSION
         self.samples_ = fit_samples
         self.sample_fid_ = fit_families
@@ -149,15 +153,20 @@ class StreamingPCA:
         return basis * (singular * sign)
 
     def transform(self, reader, *, chunk_size=1024, **reader_options):
-        """Project another cohort with matching variant identity, order, and alleles."""
+        """Project a cohort with matching variant identity, order, and nonmissing REF and ALT."""
         if not hasattr(self, "components_"):
             raise ValueError("Fit the PCA model before projecting.")
         if getattr(self, "_digest_version", None) != _DIGEST_VERSION:
             raise ValueError("Refit this PCA model to verify variant metadata.")
+        # Older fits can still verify alleles by matching the complete projection digest.
+        if not getattr(self, "_has_complete_alleles", all(self._variants[0][-2:])):
+            raise ValueError("Refit the PCA model with nonmissing REF and ALT for every variant before projecting.")
         variants = _VariantDigest()
         offset = 0
         scores = None
         for matrix, _, _, haplotype_shape in self._blocks(reader, chunk_size, reader_options, variants):
+            if not variants.has_complete_alleles:
+                raise ValueError("Projection requires nonmissing REF and ALT for every variant.")
             stop = offset + matrix.shape[1]
             if (stop > len(self.mean_) or haplotype_shape != self._haplotype_shape or
                     self.average_haplotypes != self._average_haplotypes):
@@ -168,7 +177,7 @@ class StreamingPCA:
             scores += matrix @ self.components_[:, offset:stop].T
             offset = stop
         if offset != len(self.mean_) or variants.digest() != self._variants:
-            raise ValueError("Projection variants must match the fitted variants in identity and order.")
+            raise ValueError("Projection variants must match the fitted variants in identity and order, including REF and ALT.")
         return scores
 
 
@@ -278,20 +287,25 @@ class _VariantDigest:
         self.check_unique = check_unique
         self.columns = [hashlib.sha256() for _ in self.fields]
         self.present = None
+        self.has_complete_alleles = True
         self._fingerprints = bytearray() if check_unique else None
 
     def update(self, chunk):
-        columns = [getattr(chunk, field) for field in self.fields]
+        n = len(chunk.genotypes)
+        columns = []
+        for field in self.fields:
+            column = getattr(chunk, field, None)
+            shape = np.shape(column)
+            if n and shape == (0,):
+                column = None
+            elif column is not None and shape != (n,):
+                raise ValueError("Each variant field must have one value per genotype row.")
+            columns.append(column)
         present = tuple(column is not None for column in columns)
         if self.present is None:
             self.present = present
         elif present != self.present:
             raise ValueError("Variant metadata fields changed between blocks.")
-        n = len(chunk.genotypes)
-        for column in columns:
-            if column is not None and np.shape(column) != (n,):
-                raise ValueError("Each variant field must have one value per genotype row.")
-
         known_specs = []
         row_specs = []
         for h, column in zip(self.columns, columns):
@@ -306,6 +320,7 @@ class _VariantDigest:
             if self.check_unique:
                 row_specs.append((row_kind, row_data))
 
+        self.has_complete_alleles &= known_specs[3] is True and known_specs[4] is True
         k0, k1, k2 = known_specs[0], known_specs[1], known_specs[2]
         if k0 is True or (k1 is True and k2 is True):
             pass

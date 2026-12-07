@@ -19,7 +19,11 @@ class Reader:
     def iter_read(self, chunk_size):
         for i in range(0, len(self.ids), chunk_size):
             sl = slice(i, i + chunk_size)
-            yield SNPObject(genotypes=self.genotypes[sl], variants_id=self.ids[sl], samples=self.samples)
+            yield SNPObject(
+                genotypes=self.genotypes[sl], variants_id=self.ids[sl], samples=self.samples,
+                variants_ref=np.repeat("A", len(self.genotypes[sl])),
+                variants_alt=np.repeat("G", len(self.genotypes[sl])),
+            )
 
 
 @pytest.mark.parametrize(("dosage", "average"), [(True, True), (False, True), (False, False)])
@@ -85,6 +89,14 @@ def test_fit_from_vcf_reader(tmp_path):
     got = stream.fit_transform(reader, chunk_size=7, genotype_mode="phased")
     np.testing.assert_allclose(got * np.sign((got * exact).sum(0)), exact, atol=1e-8)
     np.testing.assert_allclose(stream.transform(reader, chunk_size=6, genotype_mode="phased"), got, atol=1e-8)
+    without_alleles = dict(fields=["GT", "IID", "ID", "#CHROM", "POS"], genotype_mode="phased")
+    omitted_model = StreamingPCA(3)
+    omitted = omitted_model.fit_transform(reader, chunk_size=7, **without_alleles)
+    np.testing.assert_allclose(omitted, got, atol=1e-8)
+    with pytest.raises(ValueError, match="Refit.*REF and ALT"):
+        omitted_model.transform(reader)
+    with pytest.raises(ValueError, match="Projection requires.*REF and ALT"):
+        stream.transform(reader, **without_alleles)
 
 
 def test_each_variant_requires_identity():
@@ -273,6 +285,29 @@ class _ColumnReader:
             stop = min(start + chunk_size, n)
             kwargs = {k: (None if v is None else v[start:stop]) for k, v in self.columns.items()}
             yield SNPObject(genotypes=self.genotypes[start:stop], samples=self.samples, **kwargs)
+
+
+@pytest.mark.parametrize("missing_alt", ["omitted", "dot", "masked"])
+def test_projection_requires_alleles_on_every_fitted_and_projected_variant(missing_alt):
+    data = np.array([[0, 1, 2, 0], [2, 0, 0, 1]], dtype=np.int8)
+    samples = np.array(["a", "b", "c", "d"])
+    columns = dict(variants_id=np.array(["v0", "v1"]), variants_ref=np.array(["A", "C"]))
+    complete = _ColumnReader(data, samples, **columns, variants_alt=np.array(["G", "T"]))
+    alt = {
+        "omitted": None,
+        "dot": np.array(["G", "."]),
+        "masked": np.ma.array(["G", "T"], mask=[False, True]),
+    }[missing_alt]
+    incomplete = _ColumnReader(2 - data, samples, **columns, variants_alt=alt)
+
+    model = StreamingPCA(1)
+    model.fit_transform(incomplete, chunk_size=1)
+    with pytest.raises(ValueError, match="Refit.*REF and ALT"):
+        model.transform(_ColumnReader(data, samples, **columns, variants_alt=alt))
+
+    model.fit_transform(complete)
+    with pytest.raises(ValueError, match="Projection requires.*REF and ALT"):
+        model.transform(incomplete, chunk_size=1)
 
 
 def _reference_digest(chunks):
@@ -537,14 +572,16 @@ def test_masked_sample_and_family_ids_across_snpobject_and_custom_readers(chunk_
             def iter_read(self, chunk_size):
                 for start in range(0, len(genotypes), chunk_size):
                     sl = slice(start, start + chunk_size)
+                    alleles = dict(variants_ref=np.repeat("A", len(genotypes[sl])),
+                                   variants_alt=np.repeat("G", len(genotypes[sl])))
                     if chunk_kind == "snpobject_init":
                         yield SNPObject(
                             genotypes=genotypes[sl], variants_id=vids[sl],
-                            samples=samples, sample_fid=sample_fid,
+                            samples=samples, sample_fid=sample_fid, **alleles,
                         )
                     elif chunk_kind == "snpobject_setter":
                         obj = SNPObject(genotypes=genotypes[sl], variants_id=vids[sl],
-                                        samples=np.array([f"tmp{i}" for i in range(5)]))
+                                        samples=np.array([f"tmp{i}" for i in range(5)]), **alleles)
                         obj.samples = samples
                         obj.sample_fid = sample_fid
                         yield obj
@@ -552,8 +589,7 @@ def test_masked_sample_and_family_ids_across_snpobject_and_custom_readers(chunk_
                         yield SimpleNamespace(
                             genotypes=genotypes[sl], variants_id=vids[sl],
                             variants_chrom=None, variants_pos=None,
-                            variants_ref=None, variants_alt=None,
-                            samples=samples, sample_fid=sample_fid,
+                            samples=samples, sample_fid=sample_fid, **alleles,
                         )
         return _R()
 

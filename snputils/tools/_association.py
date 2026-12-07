@@ -629,9 +629,13 @@ def _prepare_logistic_covar_state(
     covar_matrix: np.ndarray,
     *,
     memory_mib: Optional[int] = None,
-) -> _LogisticCovarPrecomputed:
+) -> Optional[_LogisticCovarPrecomputed]:
     n_samples = int(covar_matrix.shape[0])
     n_covar = int(covar_matrix.shape[1])
+    if n_samples <= 2 + n_covar:
+        # The batch fitter reports NO_OBS without using a covariate state.
+        return None
+
     k1 = 1 + n_covar
 
     y = y_binary.astype(np.float64, copy=False)
@@ -640,8 +644,8 @@ def _prepare_logistic_covar_state(
     cov1_indices = np.array([0] + list(range(2, 2 + n_covar)), dtype=np.int64)
     b_null = np.zeros(k1, dtype=np.float64)
 
-    if n_samples == 0 or not np.all(np.isfinite(covar)):
-        c1_empty = np.ones((max(n_samples, 0), k1), dtype=np.float64)
+    if not np.all(np.isfinite(covar)):
+        c1_empty = np.ones((n_samples, k1), dtype=np.float64)
         return _LogisticCovarPrecomputed(
             c1=c1_empty,
             c1_t=np.ascontiguousarray(c1_empty.T),
@@ -662,42 +666,36 @@ def _prepare_logistic_covar_state(
     # without altering span([1, covar]) or the SNP coefficient / standard error.
     covar_full_rank = True
     if n_covar > 0:
-        if n_samples <= k1:
+        cov_c = covar - np.mean(covar, axis=0, keepdims=True)
+        cov_c -= np.mean(cov_c, axis=0, keepdims=True)
+        col_norms = np.linalg.norm(cov_c, axis=0)
+        if np.any(col_norms <= 0.0):
             covar_full_rank = False
             c1 = np.ascontiguousarray(
                 np.column_stack([np.ones(n_samples, dtype=np.float64), covar])
             )
         else:
-            cov_c = covar - np.mean(covar, axis=0, keepdims=True)
-            cov_c -= np.mean(cov_c, axis=0, keepdims=True)
-            col_norms = np.linalg.norm(cov_c, axis=0)
-            if np.any(col_norms <= 0.0):
+            cov_scaled = cov_c / col_norms[None, :]
+            q_cov, r_cov = np.linalg.qr(cov_scaled, mode="reduced")
+            diag_r = np.abs(np.diag(r_cov))
+            if diag_r.size != n_covar or float(np.min(diag_r)) <= 1e-10:
                 covar_full_rank = False
                 c1 = np.ascontiguousarray(
                     np.column_stack([np.ones(n_samples, dtype=np.float64), covar])
                 )
             else:
-                cov_scaled = cov_c / col_norms[None, :]
-                q_cov, r_cov = np.linalg.qr(cov_scaled, mode="reduced")
-                diag_r = np.abs(np.diag(r_cov))
-                if diag_r.size != n_covar or float(np.min(diag_r)) <= 1e-10:
-                    covar_full_rank = False
-                    c1 = np.ascontiguousarray(
-                        np.column_stack([np.ones(n_samples, dtype=np.float64), covar])
-                    )
-                else:
-                    q_cov = q_cov - np.mean(q_cov, axis=0, keepdims=True)
-                    z_cov = q_cov * math.sqrt(float(n_samples))
-                    c1 = np.ascontiguousarray(
-                        np.column_stack([np.ones(n_samples, dtype=np.float64), z_cov])
-                    )
+                q_cov = q_cov - np.mean(q_cov, axis=0, keepdims=True)
+                z_cov = q_cov * math.sqrt(float(n_samples))
+                c1 = np.ascontiguousarray(
+                    np.column_stack([np.ones(n_samples, dtype=np.float64), z_cov])
+                )
     else:
         c1 = np.ones((n_samples, 1), dtype=np.float64)
 
     c1_t = np.ascontiguousarray(c1.T)
 
     n_cases = int(np.sum(y_binary))
-    if (not covar_full_rank) or n_samples <= (2 + n_covar) or n_cases <= 0 or n_cases >= n_samples:
+    if (not covar_full_rank) or n_cases <= 0 or n_cases >= n_samples:
         return _LogisticCovarPrecomputed(
             c1=c1,
             c1_t=c1_t,
@@ -927,6 +925,7 @@ def _fit_logistic_batch_with_covariates(
     state = precomputed if precomputed is not None else _prepare_logistic_covar_state(
         y_binary, covar, memory_mib=memory_mib,
     )
+    assert state is not None
 
     if not state.covar_full_rank:
         for idx in fit_idx.tolist():

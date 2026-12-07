@@ -465,6 +465,39 @@ def test_logistic_gwas_with_many_covariates_respects_memory_budget(tmp_path: Pat
     assert np.isfinite(observed["P"]).all()
 
 
+@pytest.mark.parametrize("n_covar", [46, 4096], ids=["no-residual-df", "wide-design"])
+def test_logistic_gwas_skips_covariate_pairs_with_too_few_observations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, n_covar: int,
+):
+    n_samples = 48
+    samples = [f"s{i}" for i in range(n_samples)]
+    dosage = (np.arange(n_samples, dtype=np.int8) % 3)[None, :]
+    y = np.arange(n_samples) % 2
+    covar = np.random.default_rng(119).standard_normal((n_samples, n_covar))
+    snpobj = _make_snpobj_from_dosage(samples, dosage, ["1"], [100], ["v1"], ["A"], ["G"])
+
+    triu_indices = np.triu_indices
+
+    def check_triu_indices(n, *args, **kwargs):
+        assert n != n_covar + 1, "Covariate pairs should only be built for a fit with residual degrees of freedom"
+        return triu_indices(n, *args, **kwargs)
+
+    monkeypatch.setattr(np, "triu_indices", check_triu_indices)
+    observed = run_gwas(
+        phe_path=PhenotypeObject(samples, y, phenotype_name="toy", quantitative=False),
+        snp_path=snpobj,
+        results_path=tmp_path / "insufficient_observations.tsv.gz",
+        covar=CovariateObject(samples, covar),
+        batch_size=1,
+        memory=64,
+    )
+
+    assert observed["TEST"].tolist() == ["ADD"]
+    assert observed["ERRCODE"].tolist() == ["NO_OBS"]
+    assert observed["OBS_CT"].tolist() == [n_samples]
+    assert observed["P"].isna().all()
+
+
 def test_gwas_accepts_in_memory_covariate_object(tmp_path: Path):
     sample_ids, dosage, chromosomes, positions, variant_ids, refs, alts = _build_synthetic_gwas(
         n_samples=90,

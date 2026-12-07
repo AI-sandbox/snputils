@@ -48,6 +48,41 @@ def test_vcf_writer_roundtrips_sampleless_annotation_only_vcf(tmp_path):
     np.testing.assert_array_equal(observed.variants_info.astype(str), snpobj.variants_info.astype(str))
 
 
+@pytest.mark.parametrize("suffix", [".vcf", ".vcf.gz"])
+@pytest.mark.parametrize("sample_count", [0, 2])
+def test_vcf_writer_preserves_output_across_prefix_blocks(tmp_path, monkeypatch, suffix, sample_count):
+    snpobj = SNPObject(
+        genotypes=np.tile([[[0, 1], [-1, 1]]], (5, 1, 1)).astype(np.int8)[:, :sample_count],
+        samples=np.array(["S1", "S2"])[:sample_count],
+        variants_chrom=np.array(["1", "1", "1", "2", "2"]),
+        variants_pos=np.array([100, 200, 300, 100, 200]),
+        variants_id=np.array(["v1", "v2", "v3", "v4", "v5"]),
+        variants_ref=np.array(["A", "C", "G", "T", "A"]),
+        variants_alt=np.array(["G", "A", "A,T", "C", "<DEL>"]),
+        variants_qual=np.array([np.nan, 5, 10, 15, 20]),
+        variants_filter_pass=np.array([True, False, True, True, False]),
+        variants_info=np.array(["NOTE=café", ".", "AF=0.125", ".", "END=250"]),
+    )
+    single_block = tmp_path / f"single_block{suffix}"
+    multiple_blocks = tmp_path / f"multiple_blocks{suffix}"
+    VCFWriter(snpobj, single_block, phased=True).write()
+
+    monkeypatch.setattr("snputils.snp.io.write.vcf._PREFIX_BLOCK_ROWS", 2)
+    VCFWriter(snpobj, multiple_blocks, phased=True).write()
+
+    assert multiple_blocks.read_bytes() == single_block.read_bytes()
+    if suffix == ".vcf.gz":
+        contents = gzip.decompress(multiple_blocks.read_bytes()).decode("utf-8")
+    else:
+        contents = multiple_blocks.read_text(encoding="utf-8")
+    assert "##INFO=<ID=END," in contents
+    third_record = [line for line in contents.splitlines() if not line.startswith("#")][2]
+    expected = "1\t300\tv3\tG\tA,T\t10.0\tPASS\tAF=0.125"
+    if sample_count:
+        expected += "\tGT\t0|1\t.|1"
+    assert third_record == expected
+
+
 def test_vcf_writer_roundtrips_missing_genotypes(tmp_path):
     path = tmp_path / "missing.vcf"
     genotypes = np.array([[[0, 1], [-1, -1]], [[1, -1], [1, 1]]], dtype=np.int8)

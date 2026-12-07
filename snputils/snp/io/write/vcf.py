@@ -11,6 +11,8 @@ from snputils.snp.io.write import _vcf
 
 log = logging.getLogger(__name__)
 
+_PREFIX_BLOCK_ROWS = 8192
+
 
 def _effective_n_jobs(n_jobs: Optional[int]) -> int:
     if n_jobs is None:
@@ -327,11 +329,10 @@ class VCFWriter:
         n_samples = data_chrom.n_samples
         has_samples = n_samples > 0
 
-        info_list = info_values.tolist()
         header_parts = ["##fileformat=VCFv4.1\n"]
         if has_samples:
             header_parts.append('##FORMAT=<ID=GT,Number=1,Type=String,Description="Phased Genotype">\n')
-        if any("END=" in s for s in info_list):
+        if any("END=" in s for s in info_values):
             header_parts.append('##INFO=<ID=END,Number=1,Type=Integer,Description="End position of the segment">\n')
         for c in set(data_chrom.variants_chrom):
             header_parts.append(f"##contig=<ID={c}>\n")
@@ -344,27 +345,29 @@ class VCFWriter:
         if n_windows == 0:
             return header_bytes, b"", np.zeros(1, dtype=np.int64), None
 
-        chrom_list = _as_item_list(data_chrom.variants_chrom)
-        pos_list = _as_item_list(data_chrom.variants_pos)
-        id_list = _as_item_list(data_chrom.variants_id)
-        ref_list = _as_item_list(data_chrom.variants_ref)
-        alt_list = _as_item_list(data_chrom.variants_alt)
-        qual_list = qual_values.tolist()
-        filter_list = filter_values.tolist()
-
+        columns = (
+            data_chrom.variants_chrom, data_chrom.variants_pos, data_chrom.variants_id,
+            data_chrom.variants_ref, data_chrom.variants_alt, qual_values, filter_values, info_values,
+        )
         suffix_tail = "\tGT\t" if has_samples else "\n"
-        prefixes = []
-        for i in range(n_windows):
-            alt_txt = _vcf_alt_text(alt_list[i])
-            prefixes.append(
-                f"{chrom_list[i]!s}\t{pos_list[i]!s}\t{id_list[i]!s}\t{ref_list[i]!s}\t"
-                f"{alt_txt}\t{qual_list[i]}\t{filter_list[i]}\t{info_list[i]}{suffix_tail}".encode("utf-8")
-            )
-
         offsets = np.empty(n_windows + 1, dtype=np.int64)
         offsets[0] = 0
-        offsets[1:] = np.cumsum(np.fromiter((len(p) for p in prefixes), dtype=np.int64, count=n_windows))
-        prefix_blob = b"".join(prefixes)
+        prefix_blob = bytearray()
+        for start in range(0, n_windows, _PREFIX_BLOCK_ROWS):
+            stop = min(start + _PREFIX_BLOCK_ROWS, n_windows)
+            rows = zip(*(_as_item_list(column[start:stop]) for column in columns))
+            prefixes = [
+                f"{chrom!s}\t{pos!s}\t{variant_id!s}\t{ref!s}\t{_vcf_alt_text(alt)}\t"
+                f"{qual}\t{filters}\t{info}{suffix_tail}".encode("utf-8")
+                for chrom, pos, variant_id, ref, alt, qual, filters, info in rows
+            ]
+            if len(prefixes) != stop - start:
+                raise IndexError("VCF variant metadata is shorter than the genotype array.")
+            block_offsets = offsets[start + 1:stop + 1]
+            lengths = np.fromiter(map(len, prefixes), dtype=np.int64, count=len(prefixes))
+            np.cumsum(lengths, out=block_offsets)
+            block_offsets += len(prefix_blob)
+            prefix_blob.extend(b"".join(prefixes))
 
         if not has_samples:
             gt_contig = None

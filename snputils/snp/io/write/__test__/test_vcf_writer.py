@@ -178,6 +178,8 @@ def test_vcf_writer_rejects_unmatched_negative_alleles(tmp_path, allele, options
         ([1, -9], -9, 0.0, "1/0"),
         ([-1, -9], -1, 0, "0/0"),
         ([1.0, np.nan], np.nan, ".", "1/."),
+        (np.array([99, 1], dtype=np.uint64), 99, ".", "./1"),
+        (np.array([1, np.iinfo(np.uint64).max], dtype=np.uint64), np.iinfo(np.uint64).max, ".", "1/."),
     ],
 )
 def test_vcf_writer_encodes_custom_missing_marker(tmp_path, alleles, before, after, expected):
@@ -189,6 +191,16 @@ def test_vcf_writer_encodes_custom_missing_marker(tmp_path, alleles, before, aft
 
     assert path.read_text().splitlines()[-1].split("\t")[-1] == expected
     np.testing.assert_array_equal(snpobj.genotypes, original)
+
+
+def test_vcf_writer_rejects_uint64_allele_overflow_when_replacing_missing(tmp_path):
+    path = tmp_path / "overflow.vcf"
+    snpobj = _single_sample_snpobj(np.array([99, np.iinfo(np.uint64).max], dtype=np.uint64))
+
+    with pytest.raises(ValueError, match="out of range"):
+        VCFWriter(snpobj, path).write(before=99)
+
+    assert not path.exists()
 
 
 @pytest.mark.parametrize(

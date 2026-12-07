@@ -114,6 +114,13 @@ def _encode_vcf_genotypes(
                 raise ValueError("VCF GT requires '.' or nonnegative integer allele indexes.")
         if before == replacement or not np.any(missing):
             return genotypes
+        if replacement < 0 and genotypes.dtype == np.uint64:
+            max_allele = int(genotypes.max(initial=0, where=~missing))
+            if max_allele > np.iinfo(np.int64).max:
+                raise ValueError(f"VCF GT allele index {max_allele} is out of range for a signed 64-bit integer.")
+            encoded = genotypes.astype(np.int64)
+            encoded[missing] = replacement
+            return encoded
         out_dtype = np.result_type(genotypes.dtype, np.int16 if replacement < 0 else np.min_scalar_type(replacement))
         return np.where(missing, replacement, genotypes.astype(out_dtype, copy=False))
 

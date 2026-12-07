@@ -7,6 +7,7 @@ import numpy as np
 
 from snputils._utils.ancestry import canonical_chromosome, known_lai_mask
 from snputils._utils.allele_freq import _ancestry_mask, _validate_allele_freq_genotypes, aggregate_pop_allele_freq
+from snputils.snp.genobj.snpobj import _is_missing_variant_id
 
 
 def _slice_variant_axis(arr: Any, start: int, stop: int) -> Any:
@@ -32,7 +33,7 @@ def _iter_snpobject_chunks(snpobj: Any, chunk_size: int) -> Iterator[Any]:
         stop = min(start + int(chunk_size), n_snps)
         yield SNPObject(
             genotypes=_slice_variant_axis(snpobj.genotypes, start, stop),
-            samples=None if snpobj.samples is None else np.asarray(snpobj.samples),
+            samples=None if snpobj.samples is None else np.asanyarray(snpobj.samples),
             variants_ref=_slice_variant_axis(snpobj.variants_ref, start, stop),
             variants_alt=_slice_variant_axis(snpobj.variants_alt, start, stop),
             variants_chrom=_slice_variant_axis(snpobj.variants_chrom, start, stop),
@@ -462,6 +463,13 @@ def allele_freq_stream(
     return freq_out
 
 
+def _require_nonmissing_identifiers(identifiers, label):
+    if np.ma.is_masked(identifiers) or any(
+        name is np.ma.masked or _is_missing_variant_id(name) for name in identifiers
+    ):
+        raise ValueError(f"Provide nonmissing {label} identifiers.")
+
+
 def _align_window_samples(laiobj, samples):
     lai = np.asanyarray(laiobj.lai)
     haplotypes = laiobj.haplotypes
@@ -471,8 +479,11 @@ def _align_window_samples(laiobj, samples):
             return lai
         if lai_names is None:
             raise ValueError("LAI sample identifiers are required for named genotype samples.")
+        _require_nonmissing_identifiers(lai_names, "LAI sample")
         # With sample identifiers alone, columns follow diploid phase order.
         haplotypes = [f"{name}.{phase}" for name in lai_names for phase in (0, 1)]
+    else:
+        _require_nonmissing_identifiers(haplotypes, "LAI haplotype")
     if samples is None:
         raise ValueError("Genotype sample identifiers are required for named ancestry columns.")
     if len(samples) != len(set(samples)):
@@ -565,7 +576,12 @@ def ancestry_allele_freq_stream(
         gt = _validate_allele_freq_genotypes(gt, chunk.variants_alt)
         if chunk.variants_chrom is None or chunk.variants_pos is None:
             raise ValueError("Genotypes need chromosome labels and physical positions.")
-        samples = None if chunk.samples is None else tuple(chunk.samples)
+        samples = chunk.samples
+        if samples is not None:
+            if np.shape(samples) != (gt.shape[1],):
+                raise ValueError("Sample identifiers must match the genotype sample axis.")
+            _require_nonmissing_identifiers(samples, "sample")
+            samples = tuple(samples)
         if aligned_lai is None:
             first_samples = samples
             aligned_lai = _align_window_samples(laiobj, samples)

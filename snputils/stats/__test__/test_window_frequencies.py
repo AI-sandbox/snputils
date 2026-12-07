@@ -133,6 +133,28 @@ def test_invalid_alleles_checked_outside_windows_and_sample_mismatch():
 
 
 @pytest.mark.parametrize("source", ["object", "iterator"])
+@pytest.mark.parametrize("samples", [np.ma.array(["c", "a"], mask=[True, False]), [None, "a"]])
+def test_missing_genotype_sample_identifiers_are_rejected(source, samples):
+    snp = variants()
+    snp.samples = samples
+    data = snp if source == "object" else iter([snp])
+    with pytest.raises(ValueError, match="nonmissing sample identifiers"):
+        ancestry_allele_freq_stream(data, windows(), ancestries=[0])
+
+
+@pytest.mark.parametrize("axis", ["sample", "haplotype"])
+def test_missing_ancestry_identifiers_are_rejected(axis):
+    lai = windows()
+    if axis == "sample":
+        lai.samples = np.ma.array(lai.samples, mask=[False, False, True])
+        lai.haplotypes = None
+    else:
+        lai.haplotypes = np.ma.array(lai.haplotypes, mask=[False] * 5 + [True])
+    with pytest.raises(ValueError, match=f"nonmissing LAI {axis} identifiers"):
+        ancestry_allele_freq_stream(variants(), lai, ancestries=[0])
+
+
+@pytest.mark.parametrize("source", ["object", "iterator"])
 def test_masked_chromosome_and_position_are_uncovered(source):
     snp = SNPObject(
         genotypes=np.ones((3, 1, 2), dtype=np.int8), samples=["a"],

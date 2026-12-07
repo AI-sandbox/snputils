@@ -1410,3 +1410,46 @@ def test_missing_lai_uses_complete_cases_with_quantitative_covariates(tmp_path: 
         atol=1e-12,
         equal_nan=True,
     )
+
+
+def test_admixture_mapping_preserves_int64_chrom_dtype(tmp_path: Path):
+    sample_ids, y, lai, chromosomes, starts, ends, ancestry_map = make_synthetic_dataset(
+        n_samples=48, n_windows=12, seed=55
+    )
+    phe_obj = PhenotypeObject(sample_ids, y, phenotype_name="toy", quantitative=False)
+    anc_str = {str(k): v for k, v in ancestry_map.items()}
+    haplotypes = [f"{sid}.{phase}" for sid in sample_ids for phase in (0, 1)]
+
+    lai_num = LocalAncestryObject(
+        haplotypes=haplotypes,
+        lai=lai,
+        samples=list(sample_ids),
+        ancestry_map=anc_str,
+        chromosomes=np.asarray([f"chr{int(c)}" for c in chromosomes], dtype=object),
+        physical_pos=np.column_stack([starts, ends]),
+    )
+    res_num = run_admixture_mapping(
+        phe_path=phe_obj,
+        lai_source=lai_num,
+        results_path=tmp_path / "num_chrom",
+        keep_hla=True,
+    )
+    assert res_num["#CHROM"].dtype == np.int64
+
+    chrom_mixed = np.asarray([str(int(c)) for c in chromosomes], dtype=object)
+    chrom_mixed[-1] = "X"
+    lai_mix = LocalAncestryObject(
+        haplotypes=haplotypes,
+        lai=lai,
+        samples=list(sample_ids),
+        ancestry_map=anc_str,
+        chromosomes=chrom_mixed,
+        physical_pos=np.column_stack([starts, ends]),
+    )
+    res_mix = run_admixture_mapping(
+        phe_path=phe_obj,
+        lai_source=lai_mix,
+        results_path=tmp_path / "mix_chrom",
+        keep_hla=True,
+    )
+    assert res_mix["#CHROM"].dtype == object

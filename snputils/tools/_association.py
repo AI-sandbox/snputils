@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
-import pandas as pd
 from scipy import stats
 
 from snputils.phenotype.covariates import parse_covar_col_nums, read_covar_file
@@ -22,6 +21,24 @@ except ImportError:  # pragma: no cover
     psutil = None
 
 log = logging.getLogger(__name__)
+
+
+def _format_float_col_for_tsv(arr: np.ndarray) -> List[object]:
+    lst = arr.tolist()
+    if np.isnan(arr).any():
+        return ["" if x != x else x for x in lst]
+    return lst
+
+
+def _finalize_chrom_column(chrom_chunks: Sequence[np.ndarray]) -> np.ndarray:
+    chrom_obj = np.concatenate(chrom_chunks)
+    chrom_list = chrom_obj.tolist()
+    if chrom_list and all(
+        isinstance(x, (int, np.integer)) and not isinstance(x, (bool, np.bool_))
+        for x in chrom_list
+    ):
+        return np.asarray(chrom_list, dtype=np.int64)
+    return chrom_obj
 
 
 @dataclass
@@ -105,25 +122,92 @@ def _normalize_chromosome(chromosome: object) -> Union[int, str]:
     return int(text_lower) if text_lower.isdigit() else text
 
 
-def _compute_group_counts_batch(dosage_batch: np.ndarray, y_binary: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    n_samples = dosage_batch.shape[1]
-    cases_total = int(np.sum(y_binary))
+def _compute_group_counts_batch(
+    dosage_batch: np.ndarray,
+    y_binary: np.ndarray,
+    case_idx: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    n_samples = int(dosage_batch.shape[1])
+    if case_idx is None:
+        case_idx = np.flatnonzero(y_binary != 0)
+    n_cases = float(case_idx.size)
 
-    mask1 = dosage_batch == 1
-    mask2 = dosage_batch == 2
+    n1 = np.sum(dosage_batch == 1, axis=1, dtype=np.int64).astype(np.float64)
+    n2 = np.sum(dosage_batch == 2, axis=1, dtype=np.int64).astype(np.float64)
+    n0 = float(n_samples) - n1 - n2
 
-    n1 = np.sum(mask1, axis=1, dtype=np.int64)
-    n2 = np.sum(mask2, axis=1, dtype=np.int64)
-    n0 = n_samples - n1 - n2
-
-    y_int64 = y_binary.astype(np.int64, copy=False)
-    c1 = mask1 @ y_int64
-    c2 = mask2 @ y_int64
-    c0 = cases_total - c1 - c2
+    if case_idx.size == 0:
+        c1 = np.zeros_like(n1)
+        c2 = np.zeros_like(n2)
+    elif case_idx.size == n_samples:
+        c1 = n1.copy()
+        c2 = n2.copy()
+    else:
+        d_cases = dosage_batch[:, case_idx]
+        c1 = np.sum(d_cases == 1, axis=1, dtype=np.int64).astype(np.float64)
+        c2 = np.sum(d_cases == 2, axis=1, dtype=np.int64).astype(np.float64)
+    c0 = n_cases - c1 - c2
 
     n_counts = np.stack([n0, n1, n2], axis=1)
     c_counts = np.stack([c0, c1, c2], axis=1)
-    return n_counts.astype(np.float64), c_counts.astype(np.float64)
+    return n_counts, c_counts
+
+
+def _fit_linear_dosage_batch(
+    dosage_batch: np.ndarray,
+    y_centered: np.ndarray,
+    syy: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    W, n_samples = dosage_batch.shape
+
+    beta_out = np.full(W, np.nan, dtype=np.float64)
+    se_out = np.full(W, np.nan, dtype=np.float64)
+    t_out = np.full(W, np.nan, dtype=np.float64)
+    p_out = np.full(W, np.nan, dtype=np.float64)
+    errcode_out = np.full(W, ".", dtype=object)
+
+    if n_samples <= 2:
+        errcode_out[:] = "NO_OBS"
+        return beta_out, se_out, t_out, p_out, errcode_out
+
+    g_f64 = dosage_batch.astype(np.float64, copy=False)
+    sum_g = np.sum(g_f64, axis=1)
+    sum_g2 = np.einsum("ij,ij->i", g_f64, g_f64)
+    sxx = sum_g2 - (sum_g * sum_g) / float(n_samples)
+    no_var = sxx <= 1e-12
+    if np.any(no_var):
+        for r_i in np.flatnonzero(no_var).tolist():
+            if not np.all(g_f64[r_i] == g_f64[r_i, 0]):
+                no_var[r_i] = False
+    errcode_out[no_var] = "NO_VARIATION"
+
+    fit_idx = np.flatnonzero(~no_var)
+    if fit_idx.size == 0:
+        return beta_out, se_out, t_out, p_out, errcode_out
+
+    sxx_f = sxx[fit_idx]
+    sxy = g_f64 @ y_centered
+    sxy_f = sxy[fit_idx]
+    beta1 = sxy_f / sxx_f
+    ssr = np.maximum(syy - beta1 * sxy_f, 0.0)
+    df = float(n_samples - 2)
+    mse = ssr / df
+    se = np.sqrt(mse / sxx_f)
+
+    valid = np.isfinite(se) & (se > 0.0)
+    valid_idx = fit_idx[valid]
+    if valid_idx.size > 0:
+        beta_out[valid_idx] = beta1[valid]
+        se_out[valid_idx] = se[valid]
+        t_stat = beta1[valid] / se[valid]
+        t_out[valid_idx] = t_stat
+        p_vals = 2.0 * stats.t.sf(np.abs(t_stat), df=df)
+        p_vals[~np.isfinite(p_vals)] = np.nan
+        p_out[valid_idx] = p_vals
+
+    invalid_fit = fit_idx[~valid]
+    errcode_out[invalid_fit] = "DEGENERATE"
+    return beta_out, se_out, t_out, p_out, errcode_out
 
 
 def _prepare_fwl(y: np.ndarray, covar_matrix: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -162,8 +246,8 @@ def _fit_linear_batch_with_covariates(
 
     dosage_f64 = dosage_batch.astype(np.float64, copy=False)
     projected = dosage_f64 @ q
-    dosage_sq_sum = np.sum(dosage_f64 * dosage_f64, axis=1)
-    sxx = dosage_sq_sum - np.sum(projected * projected, axis=1)
+    dosage_sq_sum = np.einsum("ij,ij->i", dosage_f64, dosage_f64)
+    sxx = dosage_sq_sum - np.einsum("ij,ij->i", projected, projected)
     sxx = np.maximum(sxx, 0.0)
     no_var = sxx <= 0.0
     errcode_out[no_var] = "NO_VARIATION"
@@ -636,6 +720,7 @@ def _fit_logistic_batch_with_covariates(
             errcode_out[idx] = "NONCONVERGENCE"
 
     return beta_out, se_out, z_out, p_out, test_out, errcode_out
+
 
 
 def _odds_ratio_batch(beta: np.ndarray) -> np.ndarray:

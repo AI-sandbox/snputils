@@ -1160,3 +1160,51 @@ def test_gwas_alignment_is_invariant_to_phenotype_and_covar_order(tmp_path: Path
         atol=1e-12,
         equal_nan=True,
     )
+
+
+def test_run_gwas_preserves_int64_chrom_dtype_and_large_mean_linear_precision(tmp_path: Path):
+    rng = np.random.default_rng(7123)
+    n_samples, n_variants = 120, 10
+    sample_ids = [f"S{i:04d}" for i in range(n_samples)]
+    dosage = rng.integers(0, 3, size=(n_variants, n_samples), dtype=np.uint8)
+    y_large_mean = 1e8 + 0.5 * dosage[0].astype(np.float64) + rng.normal(0.0, 1.0, size=n_samples)
+
+    snp_num = _make_snpobj_from_dosage(
+        sample_ids=sample_ids,
+        dosage=dosage,
+        chromosomes=["chr1"] * 5 + ["22"] * 5,
+        positions=list(range(100, 100 + 10 * n_variants, 10)),
+        variant_ids=[f"rs{i}" for i in range(n_variants)],
+        refs=["A"] * n_variants,
+        alts=["G"] * n_variants,
+    )
+    phe_obj = PhenotypeObject(samples=sample_ids, values=y_large_mean, phenotype_name="quant", quantitative=True)
+    res_num = run_gwas(
+        phe_path=phe_obj,
+        snp_path=snp_num,
+        results_path=tmp_path / "num.tsv.gz",
+        batch_size=4,
+    )
+    assert res_num["#CHROM"].dtype == np.int64
+    # Direct centered OLS avoids catastrophic cancellation in sum(y^2) - n * ybar^2 at mean 1e8
+    res_lin = stats.linregress(dosage[0].astype(np.float64), y_large_mean)
+    np.testing.assert_allclose(float(res_num.loc[0, "BETA"]), float(res_lin.slope), rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(float(res_num.loc[0, "SE"]), float(res_lin.stderr), rtol=1e-10, atol=1e-12)
+
+    snp_mix = _make_snpobj_from_dosage(
+        sample_ids=sample_ids,
+        dosage=dosage,
+        chromosomes=["1"] * 9 + ["X"],
+        positions=list(range(100, 100 + 10 * n_variants, 10)),
+        variant_ids=[f"rs{i}" for i in range(n_variants)],
+        refs=["A"] * n_variants,
+        alts=["G"] * n_variants,
+    )
+    res_mix = run_gwas(
+        phe_path=phe_obj,
+        snp_path=snp_mix,
+        results_path=tmp_path / "mix.tsv.gz",
+        batch_size=4,
+    )
+    assert res_mix["#CHROM"].dtype == object
+

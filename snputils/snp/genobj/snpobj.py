@@ -1886,18 +1886,20 @@ class SNPObject:
         degenerate = (row_missing == 0) | (row_called == 0)
         p_values[degenerate] = 1.0
 
-        for variant_idx in np.flatnonzero(~degenerate):
-            table = np.vstack(
-                [missing_counts[variant_idx], called_counts[variant_idx]]
-            ).astype(int, copy=False)
-            result = fisher_exact(table)
-            if hasattr(result, "statistic"):
-                statistics[variant_idx] = float(result.statistic)
-                p_values[variant_idx] = float(result.pvalue)
-            else:
-                odds_ratio, p_value = result
-                statistics[variant_idx] = float(odds_ratio)
-                p_values[variant_idx] = float(p_value)
+        # Variants with identical contingency tables share the same exact test.
+        valid = ~degenerate
+        tables, inverse = np.unique(
+            np.column_stack([missing_counts[valid], called_counts[valid]]),
+            axis=0,
+            return_inverse=True,
+        )
+        inverse = inverse.reshape(-1)
+        fisher_p = np.empty(len(tables), dtype=float)
+        fisher_stat = np.empty(len(tables), dtype=float)
+        for index, table in enumerate(tables):
+            fisher_stat[index], fisher_p[index] = fisher_exact(table.reshape(2, 2))
+        p_values[valid] = fisher_p[inverse]
+        statistics[valid] = fisher_stat[inverse]
 
         return p_values, statistics
 
@@ -3006,10 +3008,13 @@ class SNPObject:
         if called.shape[1] != group_ids.shape[0]:
             raise ValueError("Internal error: group labels and selected samples are misaligned.")
 
-        group_one_hot = np.zeros((group_ids.shape[0], n_groups), dtype=np.int64)
-        group_one_hot[np.arange(group_ids.shape[0]), group_ids] = 1
-        missing_counts = (~called).astype(np.int64, copy=False) @ group_one_hot
-        called_counts = called.astype(np.int64, copy=False) @ group_one_hot
+        # Group sample columns once and count each group with one reduction.
+        group_sizes = np.bincount(group_ids, minlength=n_groups)
+        group_starts = np.r_[0, group_sizes.cumsum()[:-1]]
+        if np.any(group_ids[1:] < group_ids[:-1]):
+            called = called[:, np.argsort(group_ids, kind="stable")]
+        called_counts = np.add.reduceat(called, group_starts, axis=1, dtype=np.int64)
+        missing_counts = group_sizes - called_counts
 
         chi2_p, chi2_stat, expected_min = self._chi2_missingness_stats(
             missing_counts,
@@ -3039,11 +3044,11 @@ class SNPObject:
             )
             if np.any(use_fisher):
                 fisher_p, fisher_stat = self._fisher_missingness_stats(
-                    missing_counts,
-                    called_counts,
+                    missing_counts[use_fisher],
+                    called_counts[use_fisher],
                 )
-                p_values[use_fisher] = fisher_p[use_fisher]
-                statistics[use_fisher] = fisher_stat[use_fisher]
+                p_values[use_fisher] = fisher_p
+                statistics[use_fisher] = fisher_stat
                 method_names[use_fisher] = "fisher"
 
         return self._format_differential_missingness_output(

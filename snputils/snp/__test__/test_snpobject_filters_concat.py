@@ -265,6 +265,38 @@ def test_differential_missingness_aligns_phenotype_groups_and_filters_variants()
     assert filtered.variants_id.tolist() == ["complete", "balanced"]
 
 
+@pytest.mark.parametrize(("test", "n_tables"), [("auto", 2), ("fisher", 3)])
+def test_differential_missingness_reuses_identical_fisher_tables(monkeypatch, test, n_tables):
+    from scipy.stats import fisher_exact
+
+    genotypes = np.zeros((6, 48), dtype=np.int8)
+    genotypes[0, [0, 2]] = -1
+    genotypes[1, 1] = -1
+    genotypes[2, [4, 6]] = -1
+    genotypes[3, :24] = -1
+    genotypes[5] = -1
+    groups = np.tile(["case", "control"], 24)
+    snpobj = SNPObject(genotypes=genotypes)
+    fisher_calls = 0
+
+    def count_fisher_calls(table):
+        nonlocal fisher_calls
+        fisher_calls += 1
+        return fisher_exact(table)
+
+    monkeypatch.setattr("snputils.snp.genobj.snpobj.fisher_exact", count_fisher_calls)
+
+    report = snpobj.differential_missingness(groups, test=test, as_dataframe=True)
+
+    sparse_p = fisher_exact([[2, 0], [22, 24]])[1]
+    np.testing.assert_allclose(report["differential_missingness_pvalue"], [sparse_p, 1, sparse_p, 1, 1, 1])
+    assert report["missing_count_case"].tolist() == [2, 0, 2, 12, 0, 24]
+    assert report["missing_count_control"].tolist() == [0, 1, 0, 12, 0, 24]
+    expected_tests = ["fisher"] * 3 + ["chi2" if test == "auto" else "fisher"] * 3
+    assert report["test"].tolist() == expected_tests
+    assert fisher_calls == n_tables
+
+
 def test_differential_missingness_supports_multigroup_chi_square():
     snpobj = SNPObject(
         genotypes=np.array(

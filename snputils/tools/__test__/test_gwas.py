@@ -1209,6 +1209,31 @@ def test_run_gwas_preserves_int64_chrom_dtype_and_large_mean_linear_precision(tm
     assert res_mix["#CHROM"].dtype == object
 
 
+def test_run_gwas_keeps_mixed_chromosome_labels_across_batch_sizes(tmp_path: Path):
+    samples = ["a", "b", "c", "d", "e", "f"]
+    phenotype = PhenotypeObject(
+        samples=samples, values=np.arange(6, dtype=float), phenotype_name="quant", quantitative=True,
+    )
+    snpobj = SNPObject(
+        genotypes=np.array([[0, 1, 2, 0, 1, 2], [0, 1, 2, 1, 2, 0]]),
+        samples=np.array(samples),
+        variants_chrom=np.array([1.0, 1], dtype=object),
+        variants_pos=np.array([25, 25]),
+        variants_ref=np.array(["A", "A"]),
+        variants_alt=np.array(["C", "G"]),
+    )
+
+    for batch_size in (1, 2):
+        path = tmp_path / f"batch_{batch_size}.tsv"
+        result = run_gwas(phenotype, snpobj, path, batch_size=batch_size)
+
+        assert result["#CHROM"].tolist() == ["1.0", 1]
+        assert result["ID"].tolist() == ["1.0:25", "1:25"]
+        written = pd.read_csv(path, sep="\t", dtype={"#CHROM": str})
+        assert written["#CHROM"].tolist() == ["1.0", "1"]
+        assert written["ID"].tolist() == ["1.0:25", "1:25"]
+
+
 def test_run_gwas_logistic_with_covariates_large_effect_and_firth_fallback(tmp_path: Path):
     rng = np.random.default_rng(9104)
     n_samples, n_variants = 240, 18

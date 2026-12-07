@@ -497,16 +497,16 @@ def _coerce_variant_chrom_array(
     if arr.size != length:
         raise ValueError("Variant chromosome length mismatch for GWAS chunk.")
 
-    cache: Dict[object, Union[int, str]] = {}
+    cache: Dict[str, Union[int, str]] = {}
     for idx, raw in enumerate(arr.tolist()):
-        norm = cache.get(raw)
+        text = str(raw).strip()
+        norm = cache.get(text)
         if norm is None:
-            text = str(raw).strip()
             if text and text.upper() != "NAN":
                 norm = _normalize_chromosome(text)
             else:
                 norm = "."
-            cache[raw] = norm
+            cache[text] = norm
         out[idx] = norm
     return out
 

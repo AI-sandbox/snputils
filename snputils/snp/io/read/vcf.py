@@ -16,6 +16,11 @@ try:
 except ImportError:
     decode_phased_rows = None
 
+try:
+    from snputils.snp.io.read._vcf import decode_dosage_rows
+except ImportError:
+    decode_dosage_rows = None
+
 from snputils._utils.genotypes import (
     ExplicitGenotypeMode,
     GenotypeMode,
@@ -897,14 +902,14 @@ _PHASED_PREFIX_MIN_SAMPLES = 1_536
 _PHASED_PREFIX_MIN_CALLS = 131_072
 
 
-def _try_decode_fixed_phased(
-    raw: np.ndarray, tabs: np.ndarray, ends: np.ndarray, out: np.ndarray,
+def _try_decode_fixed_gt(
+    raw: np.ndarray, tabs: np.ndarray, ends: np.ndarray, out: np.ndarray, decode_rows,
 ) -> bool:
-    """Decode a full set of fixed-width phased sample fields."""
+    """Decode a full set of fixed-width sample fields."""
     if not np.all(ends - tabs[:, 8] == 4 * out.shape[1]):
         return False
     starts = np.ascontiguousarray(tabs[:, 8] + 1, dtype=np.int64)
-    return decode_phased_rows(raw, starts, out)
+    return decode_rows(raw, starts, out)
 
 
 def _write_gt_block(
@@ -923,16 +928,17 @@ def _write_gt_block(
 
     # Check independent batches so one irregular call only forces general
     # decoding for its batch. The general parser overwrites partial output.
-    fixed_phased = (
-        not return_dosage and decode_phased_rows is not None
+    decode_rows = decode_dosage_rows if return_dosage else decode_phased_rows
+    fixed_gt = (
+        decode_rows is not None and non_diploid_chromosomes is None
         and sample_idxs.size == n_samples and np.array_equal(sample_idxs, np.arange(n_samples))
     )
     rows_per_batch = max(1, _GT_CALLS_PER_BATCH // sample_idxs.size)
     for lo in range(0, len(ends), rows_per_batch):
         hi = min(lo + rows_per_batch, len(ends))
         target = slice(offset + lo, offset + hi)
-        if fixed_phased and out.dtype == np.int8 and _try_decode_fixed_phased(
-            raw, tabs[lo:hi], ends[lo:hi], out[target],
+        if fixed_gt and out.dtype == np.int8 and _try_decode_fixed_gt(
+            raw, tabs[lo:hi], ends[lo:hi], out[target], decode_rows,
         ):
             continue
         starts, field_ends = _sample_field_bounds(tabs[lo:hi], ends[lo:hi], n_samples, sample_idxs)
@@ -1803,8 +1809,8 @@ class VCFReader(SNPBaseReader):
                             pass  # The full parser handles malformed column counts.
                         else:
                             if _field_matches_value(raw, prefix[:, 7] + 1, prefix[:, 8], "GT"):
-                                decoded = _try_decode_fixed_phased(
-                                    raw, prefix, content_ends, genotypes[lo:lo + height],
+                                decoded = _try_decode_fixed_gt(
+                                    raw, prefix, content_ends, genotypes[lo:lo + height], decode_phased_rows,
                                 )
                                 if decoded:
                                     tabs = prefix

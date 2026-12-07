@@ -445,7 +445,7 @@ error:
 /* Decode a block or return False so the caller can overwrite it with the
  * general parser. The caller has checked the width of every record. */
 static PyObject *
-decode_phased_rows(PyObject *self, PyObject *args)
+decode_fixed_rows(PyObject *args, int return_dosage)
 {
     PyObject *raw_obj, *starts_obj, *out_obj;
     Py_buffer raw = {0}, starts = {0}, out = {0};
@@ -463,15 +463,15 @@ decode_phased_rows(PyObject *self, PyObject *args)
     if (raw.ndim != 1 || strcmp(raw.format, "B") != 0 ||
         starts.ndim != 1 || starts.itemsize != sizeof(int64_t) ||
         (strcmp(starts.format, "l") != 0 && strcmp(starts.format, "q") != 0) ||
-        out.ndim != 3 || strcmp(out.format, "b") != 0 ||
-        out.shape[0] != starts.shape[0] || out.shape[2] != 2) {
-        PyErr_SetString(PyExc_ValueError, "Invalid buffers for phased VCF decoding.");
+        out.ndim != (return_dosage ? 2 : 3) || strcmp(out.format, "b") != 0 ||
+        out.shape[0] != starts.shape[0] || (!return_dosage && out.shape[2] != 2)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid buffers for fixed-width VCF decoding.");
         goto done;
     }
 
     Py_ssize_t n_samples = out.shape[1];
     if (n_samples < 1 || n_samples > PY_SSIZE_T_MAX / 4) {
-        PyErr_SetString(PyExc_ValueError, "Invalid sample count for phased VCF decoding.");
+        PyErr_SetString(PyExc_ValueError, "Invalid sample count for fixed-width VCF decoding.");
         goto done;
     }
     /* Zero marks an invalid byte. Subtract two to recover the allele:
@@ -487,7 +487,7 @@ decode_phased_rows(PyObject *self, PyObject *args)
         int64_t start;
         memcpy(&start, (const char *)starts.buf + row * sizeof(start), sizeof(start));
         if (start < 0 || start > raw.len - width) {
-            PyErr_SetString(PyExc_ValueError, "Phased VCF record outside input bounds.");
+            PyErr_SetString(PyExc_ValueError, "Fixed-width VCF record outside input bounds.");
             goto done;
         }
         const unsigned char *data = (const unsigned char *)raw.buf + start;
@@ -495,13 +495,18 @@ decode_phased_rows(PyObject *self, PyObject *args)
             const unsigned char *gt = data + i * 4;
             uint8_t a = allele_code[gt[0]];
             uint8_t b = allele_code[gt[2]];
-            if (gt[1] != '|' || (i + 1 < n_samples && gt[3] != '\t') ||
+            if ((gt[1] != '|' && (!return_dosage || gt[1] != '/')) ||
+                (i + 1 < n_samples && gt[3] != '\t') ||
                 !a || !b) {
                 result = PyBool_FromLong(0);
                 goto done;
             }
-            *dst++ = (int8_t)(a - 2);
-            *dst++ = (int8_t)(b - 2);
+            if (return_dosage) {
+                *dst++ = (int8_t)((a == 1 || b == 1) ? -1 : a + b - 4);
+            } else {
+                *dst++ = (int8_t)(a - 2);
+                *dst++ = (int8_t)(b - 2);
+            }
         }
     }
     result = PyBool_FromLong(1);
@@ -513,9 +518,23 @@ done:
     return result;
 }
 
+static PyObject *
+decode_phased_rows(PyObject *self, PyObject *args)
+{
+    return decode_fixed_rows(args, 0);
+}
+
+static PyObject *
+decode_dosage_rows(PyObject *self, PyObject *args)
+{
+    return decode_fixed_rows(args, 1);
+}
+
 static PyMethodDef VcfMethods[] = {
     {"decode_phased_rows", decode_phased_rows, METH_VARARGS,
      "Decode simple phased GTs into a contiguous int8 output buffer."},
+    {"decode_dosage_rows", decode_dosage_rows, METH_VARARGS,
+     "Decode fixed-width diploid GTs to dosages in a contiguous int8 output buffer."},
     {
         "decode_gt",
         decode_gt,

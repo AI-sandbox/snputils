@@ -34,7 +34,7 @@ def _sex_check_snpobject() -> SNPObject:
         variants_chrom=np.array(["1"] + ["X"] * 6),
         variants_cm=np.arange(7, dtype=float),
         variants_id=np.array([f"v{i}" for i in range(7)]),
-        variants_pos=np.arange(1, 8),
+        variants_pos=np.arange(3_000_000, 3_000_007),
     )
 
 
@@ -50,7 +50,7 @@ def _write_sex_check_vcf(path: Path) -> None:
     for index in range(snpobj.n_snps):
         sample_gt = "\t".join(gt_strings[int(value)] for value in gt[index])
         lines.append(
-            f"{snpobj.variants_chrom[index]}\t{index + 1}\tv{index}\tA\tG\t.\tPASS\t.\tGT\t{sample_gt}"
+            f"{snpobj.variants_chrom[index]}\t{snpobj.variants_pos[index]}\tv{index}\tA\tG\t.\tPASS\t.\tGT\t{sample_gt}"
         )
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -121,6 +121,33 @@ def test_run_sex_check_uses_snputils_bcf_reader(tmp_path: Path) -> None:
     assert results["inferred_sex"].tolist() == ["male", "female"]
     assert results["status"].tolist() == ["match", "match"]
     assert results["n_called"].tolist() == [6, 6]
+
+
+def test_vcf_sex_check_preserves_ploidy_and_filters_sites_before_counting(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.vcf"
+    path.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts0\ts1\n"
+        "X\t2781479\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\t0/1\n"
+        "X\t2781480\t.\tA\tG\t.\t.\t.\tGT\t0\t1/1\n"
+        "23\t154931043\t.\tc\tt\t.\tPASS\t.\tGT:DP\t1:9\t0/0:9\n"
+        "23\t154931044\t.\tc\tt\t.\tPASS\t.\tGT\t0/1\t0/1\n"
+        "chrX\t3000000\t.\tA\tC,G\t.\tPASS\t.\tGT\t2/2\t0/1\n"
+        "chrX\t3000001\t.\tA\tG\t.\tq10\t.\tGT\t0/.\t1|0\n"
+        "chrX\t3000002\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\t1/0\n"
+        "chrX\t3000003\t.\tA\tG\t.\tPASS\t.\tGT\t.\t./1\n",
+        encoding="utf-8",
+    )
+    unfiltered = run_sex_check(path)
+    assert unfiltered["n_called"].tolist() == [3, 4]
+    np.testing.assert_allclose(unfiltered["genotype_2_frequency"], [2 / 3, 0])
+    np.testing.assert_allclose(unfiltered["genotype_1_frequency"], [1 / 3, 1 / 2])
+
+    output = tmp_path / "filtered.tsv"
+    assert main(["sex-check", "--snp-path", str(path), "--results-path", str(output), "--pass-only"]) == 0
+    filtered = pd.read_csv(output, sep="\t")
+    assert filtered["n_called"].tolist() == [3, 3]
+    np.testing.assert_allclose(filtered["genotype_1_frequency"], [1 / 3, 1 / 3])
 
 
 def test_read_reported_sex_accepts_common_headers_and_rejects_duplicates(tmp_path: Path) -> None:

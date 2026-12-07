@@ -1,6 +1,6 @@
 """Reference-free genetic sex checking from chromosome-X zygosity distributions.
 
-The inference model is the degree-6 distilled polynomial published with Zigo:
+Zigo uses the ratio of homozygous-alternate to heterozygous calls. See
 Molina-Sedano, Mas Montserrat, and Ioannidis (2026),
 https://doi.org/10.64898/2026.03.15.711924.
 """
@@ -8,7 +8,6 @@ https://doi.org/10.64898/2026.03.15.711924.
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from importlib import resources
@@ -21,7 +20,9 @@ from snputils.snp.genobj import SNPObject
 
 
 _DEFAULT_X_CHROMOSOMES = ("X", "chrX", "23")
-_POLY_TOKEN_RE = re.compile(r"x(\d+)(?:\^(\d+))?")
+_NONPAR_START = 2_781_480
+_NONPAR_END = 154_931_043
+_SNP_ALLELES = tuple("ACGTacgt") + tuple(base.encode() for base in "ACGTacgt")
 
 
 def _normalize_chromosome(value: Any) -> str:
@@ -74,140 +75,93 @@ def _x_variant_mask(
     return mask
 
 
-def _zygosity_distribution(genotypes: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Return normalized Zigo features and callable genotype counts per sample."""
+def _zigo_variant_mask(
+    snpobj: SNPObject,
+    n_variants: int,
+    *,
+    x_chromosomes: Union[str, Sequence[Union[str, int]]] = _DEFAULT_X_CHROMOSOMES,
+    assume_x: bool = False,
+    pass_only: bool = False,
+) -> np.ndarray:
+    keep = _x_variant_mask(snpobj, n_variants, x_chromosomes=x_chromosomes, assume_x=assume_x)
+    for field in ("variants_pos", "variants_ref", "variants_alt"):
+        values = getattr(snpobj, field)
+        if values is None or np.size(values) == 0:
+            continue  # Metadata-free SNPObjects can supply preselected sites.
+        values = np.asarray(values)
+        if values.shape != (n_variants,):
+            raise ValueError(f"`{field}` must be aligned with the genotype variant axis.")
+        if field == "variants_pos":
+            positions = pd.to_numeric(values, errors="coerce")
+            keep &= (positions >= _NONPAR_START) & (positions <= _NONPAR_END)
+        else:
+            keep &= pd.Series(values, copy=False).isin(_SNP_ALLELES).to_numpy()
+    if pass_only:
+        filters = np.asarray(snpobj.variants_filter_pass)
+        if filters.shape != (n_variants,):
+            raise ValueError("`pass_only=True` requires variant-aligned FILTER metadata.")
+        keep &= filters if filters.dtype.kind == "b" else np.isin(filters, ("PASS", "."))
+    if not np.any(keep):
+        raise ValueError("No biallelic SNPs remain in the non-PAR region of chromosome X.")
+    return keep
+
+
+def _zygosity_distribution(
+    genotypes: np.ndarray, ploidy: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Count genotype classes after orienting each multi-sample site to its major allele."""
     gt = np.asarray(genotypes)
-    if gt.ndim not in (2, 3):
-        raise ValueError("Sex checking requires a 2D dosage or 3D allele-call genotype array.")
-    if gt.ndim == 3 and gt.shape[2] != 2:
-        raise ValueError("Three-dimensional genotype arrays must have a final allele axis of length 2.")
-
-    try:
-        finite = np.isfinite(gt)
-    except TypeError as exc:
-        raise ValueError("Sex checking requires numeric hard-call genotypes.") from exc
-
-    n_samples = gt.shape[1]
-    counts = np.zeros((n_samples, 3), dtype=np.float64)
+    if gt.dtype.kind not in "biuf":
+        raise ValueError("Sex checking requires numeric hard-call genotypes.")
 
     if gt.ndim == 2:
-        valid = finite & ((gt == 0) | (gt == 1) | (gt == 2))
-        for genotype_class in range(3):
-            counts[:, genotype_class] = np.sum(
-                valid & (gt == genotype_class), axis=0, dtype=np.int64
-            )
+        copies = 2 if ploidy is None else ploidy
+        valid = ((gt == 0) | (gt == 1) | (gt == 2)) & (gt <= copies)
+        valid &= (copies == 1) | (copies == 2)
+        alt = np.where(valid, gt, 0).astype(np.int8)
+        ref = np.where(valid, copies - alt, 0)
+    elif gt.ndim == 3 and gt.shape[2] == 2:
+        ref = (gt == 0).sum(axis=2, dtype=np.int8)
+        alt = (gt == 1).sum(axis=2, dtype=np.int8)
+        # A single called allele paired with missing padding encodes a haploid.
+        missing = (gt < 0) | np.isnan(gt)
+        copies = ref + alt
+        valid = (copies > 0) & (copies + missing.sum(axis=2, dtype=np.int8) == 2)
+        ref[~valid] = 0
+        alt[~valid] = 0
     else:
-        valid_alleles = finite & ((gt == 0) | (gt == 1))
-        invalid_nonmissing = finite & (gt >= 0) & ~valid_alleles
-        first_valid = valid_alleles[:, :, 0]
-        second_valid = valid_alleles[:, :, 1]
-        both_called = first_valid & second_valid
-        one_called = (first_valid ^ second_valid) & ~np.any(invalid_nonmissing, axis=2)
+        raise ValueError("Sex checking requires 2D dosages or allele pairs with shape (variants, samples, 2).")
 
-        dosage = np.where(valid_alleles, gt, 0).sum(axis=2)
-        counts[:, 0] = np.sum(
-            (both_called & (dosage == 0)) | (one_called & (dosage == 0)),
-            axis=0,
-            dtype=np.int64,
-        )
-        counts[:, 1] = np.sum(
-            (both_called & (dosage == 1)) | (one_called & (dosage == 1)),
-            axis=0,
-            dtype=np.int64,
-        )
-        counts[:, 2] = np.sum(
-            both_called & (dosage == 2), axis=0, dtype=np.int64
-        )
+    if gt.shape[1] > 1:
+        # Count one allele per haploid and two per diploid. Ties keep REF.
+        flip = (alt.sum(axis=1) > ref.sum(axis=1))[:, None]
+        ref, alt = np.where(flip, alt, ref), np.where(flip, ref, alt)
 
-    n_called = counts.sum(axis=1).astype(np.int64, copy=False)
-    frequencies = np.zeros_like(counts)
-    np.divide(
-        counts,
-        n_called[:, None],
-        out=frequencies,
-        where=n_called[:, None] > 0,
-    )
-
-    # Zigo makes the features invariant to reference/alternate allele orientation,
-    # except when genotype-0 calls are absent in a single-sample callset.
-    haploid_encoded = frequencies[:, 2] == 0
-    swap_01 = haploid_encoded & (frequencies[:, 1] > frequencies[:, 0])
-    if np.any(swap_01):
-        old_0 = frequencies[swap_01, 0].copy()
-        frequencies[swap_01, 0] = frequencies[swap_01, 1]
-        frequencies[swap_01, 1] = old_0
-
-    swap_02 = (
-        ~haploid_encoded
-        & (frequencies[:, 2] > frequencies[:, 0])
-        & (frequencies[:, 0] != 0)
-    )
-    if np.any(swap_02):
-        old_0 = frequencies[swap_02, 0].copy()
-        frequencies[swap_02, 0] = frequencies[swap_02, 2]
-        frequencies[swap_02, 2] = old_0
-
-    return frequencies, n_called
-
-
-def _feature_exponents(feature_names: Sequence[str]) -> np.ndarray:
-    exponents = np.zeros((len(feature_names), 3), dtype=np.int8)
-    for row, feature_name in enumerate(feature_names):
-        name = str(feature_name).strip()
-        if name == "1":
-            continue
-        for token in name.split():
-            match = _POLY_TOKEN_RE.fullmatch(token)
-            if match is None:
-                raise ValueError(f"Unrecognized Zigo polynomial feature token: {token!r}.")
-            index = int(match.group(1))
-            if index >= 3:
-                raise ValueError(f"Zigo polynomial feature index out of range: x{index}.")
-            exponents[row, index] += int(match.group(2) or 1)
-    return exponents
+    counts = np.column_stack((
+        (valid & (alt == 0)).sum(axis=0),
+        ((ref > 0) & (alt > 0)).sum(axis=0),
+        (valid & (ref == 0)).sum(axis=0),
+    ))
+    n_called = counts.sum(axis=1)
+    return counts / np.maximum(n_called[:, None], 1), n_called
 
 
 @lru_cache(maxsize=1)
-def _load_zigo_model() -> Tuple[float, np.ndarray, np.ndarray]:
-    model_resource = resources.files("snputils.snp").joinpath("models", "zigo.json")
-    with model_resource.open("r", encoding="utf-8") as handle:
-        model = json.load(handle)
-
-    required = {"intercept", "coefs", "feature_names"}
-    if not required.issubset(model):
-        raise ValueError("The bundled Zigo model is missing required polynomial parameters.")
-
-    coefficients = np.asarray(model["coefs"], dtype=np.float64)
-    feature_names = list(model["feature_names"])
-    if coefficients.ndim != 1 or coefficients.shape[0] != len(feature_names):
-        raise ValueError("The bundled Zigo model has inconsistent coefficients and features.")
-    return float(model["intercept"]), coefficients, _feature_exponents(feature_names)
+def _zigo_intercept() -> float:
+    model = resources.files("snputils.snp").joinpath("models", "zigo_ratio.json")
+    with model.open("r", encoding="utf-8") as handle:
+        return float(json.load(handle)["intercept"])
 
 
 def _predict_zigo(frequencies: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    intercept, coefficients, exponents = _load_zigo_model()
-    x = np.asarray(frequencies, dtype=np.float64)
-    if x.ndim != 2 or x.shape[1] != 3:
+    frequencies = np.asarray(frequencies, dtype=np.float64)
+    if frequencies.ndim != 2 or frequencies.shape[1] != 3:
         raise ValueError("Zigo inference requires a feature matrix with shape (n_samples, 3).")
-
-    basis = np.prod(
-        np.power(x[:, None, :], exponents[None, :, :], dtype=np.float64),
-        axis=2,
-    )
-    logits = intercept + basis @ coefficients
-
-    probabilities_male = np.empty(logits.shape[0], dtype=np.float64)
-    nonnegative = logits >= 0
-    probabilities_male[nonnegative] = 1.0 / (1.0 + np.exp(-logits[nonnegative]))
-    exp_logits = np.exp(logits[~nonnegative])
-    probabilities_male[~nonnegative] = exp_logits / (1.0 + exp_logits)
-    probabilities_male = np.clip(probabilities_male, 1e-6, 1.0 - 1e-6)
-
-    # Preserve Zigo's exact behavior for the all-genotype-2 simplex vertex.
-    all_genotype_2 = (x[:, 0] == 0) & (x[:, 1] == 0) & (x[:, 2] > 0)
-    probabilities_male[all_genotype_2] = 1.0
-    probabilities_female = 1.0 - probabilities_male
-    return probabilities_male, probabilities_female
+    het, hom_alt = frequencies[:, 1], frequencies[:, 2]
+    ratio = np.divide(hom_alt, het, out=np.zeros_like(het), where=het > 0)
+    p_male = np.clip(1.0 / (1.0 + np.exp(-(ratio + _zigo_intercept()))), 1e-6, 1.0 - 1e-6)
+    p_male[het == 0] = 1.0
+    return p_male, 1.0 - p_male
 
 
 def _normalize_reported_sex(value: Any) -> Optional[str]:
@@ -257,14 +211,19 @@ def sex_check(
     x_chromosomes: Union[str, Sequence[Union[str, int]]] = _DEFAULT_X_CHROMOSOMES,
     assume_x: bool = False,
     low_information_threshold: int = 500,
+    pass_only: bool = False,
 ) -> pd.DataFrame:
     """Infer genetic sex from chromosome-X zygosity distributions using Zigo.
 
     The function consumes hard-call genotypes already represented by a
-    :class:`~snputils.SNPObject`; file parsing remains the responsibility of
-    snputils readers. Chromosome-X variants are selected automatically from
-    ``variants_chrom``. The three model features are the normalized frequencies
-    of genotype classes 0, 1, and 2 after Zigo's allele-orientation normalization.
+    :class:`~snputils.SNPObject`. Chromosome-X variants are selected from
+    ``variants_chrom``. The report contains the normalized frequencies
+    of homozygous-reference, heterozygous, and homozygous-alternate calls.
+    Sites with position and allele metadata are filtered to biallelic A/C/G/T
+    SNPs at X:2,781,480-154,931,043 (inclusive). When those fields are omitted,
+    supply sites already selected by those criteria. For multiple samples,
+    each site's major allele serves as reference, with ties retaining REF.
+    Haploid dosages require ``calldata_ploidy`` to distinguish them from diploids.
 
     Args:
         snpobj:
@@ -284,6 +243,9 @@ def sex_check(
             Callable genotype count below which a non-empty sample is marked
             ``low_information``. The prediction is retained. Set to 0 to disable
             this flag.
+        pass_only:
+            Select true entries in a boolean ``variants_filter_pass`` array, or
+            PASS and "." entries when raw FILTER strings are available.
 
     Returns:
         A sample-level DataFrame containing reported and inferred sex, comparison
@@ -295,7 +257,7 @@ def sex_check(
         ValueError: If hard calls or chromosome-X variants are unavailable.
 
     Notes:
-        This integrates the distilled model from *Sex checking by zygosity
+        This integrates the Zigo ratio model for *Sex checking by zygosity
         distributions* (Molina-Sedano et al., 2026),
         https://doi.org/10.64898/2026.03.15.711924. The model was not designed to
         diagnose sex-chromosome aneuploidies.
@@ -321,13 +283,19 @@ def sex_check(
     if genotypes.ndim not in (2, 3):
         raise ValueError("Sex checking requires a 2D dosage or 3D allele-call genotype array.")
     n_variants, n_samples = genotypes.shape[:2]
-    x_mask = _x_variant_mask(
+    x_mask = _zigo_variant_mask(
         snpobj,
         n_variants,
         x_chromosomes=x_chromosomes,
         assume_x=assume_x,
+        pass_only=pass_only,
     )
-    frequencies, n_called = _zygosity_distribution(genotypes[x_mask])
+    ploidy = snpobj.calldata_ploidy
+    if not x_mask.all():
+        genotypes = genotypes[x_mask]
+        if ploidy is not None:
+            ploidy = ploidy[x_mask]
+    frequencies, n_called = _zygosity_distribution(genotypes, ploidy)
     probabilities_male, probabilities_female = _predict_zigo(frequencies)
 
     no_data = n_called == 0

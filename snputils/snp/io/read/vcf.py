@@ -1,4 +1,5 @@
 import inspect
+from itertools import compress
 import logging
 from typing import Optional, List, Any, Union, Iterable, Iterator, Tuple, Dict, Sequence
 from pathlib import Path
@@ -30,6 +31,15 @@ log = logging.getLogger(__name__)
 
 
 _POLARS_CSV_HAS_N_THREADS = "n_threads" in inspect.signature(pl.read_csv).parameters
+
+
+# Preserve the distinction between haploid GT, half-missing diploid GT and
+# diploid heterozygotes, which is lost when an unphased VCF is read as dosage.
+_VCF_ALLELE_PAIRS = {
+    b"0": (0, -1), b"1": (1, -1),
+    b"0/0": (0, 0), b"0|0": (0, 0), b"1/1": (1, 1), b"1|1": (1, 1),
+    b"0/1": (0, 1), b"0|1": (0, 1), b"1/0": (1, 0), b"1|0": (1, 0),
+}
 
 
 _UNPHASED_VCF_PHASED_ERROR = (
@@ -662,6 +672,25 @@ def _fixed_diploid_gt_row(samples: bytes, n_samples: int) -> bool:
     return separators.count(b"|") + separators.count(b"/") == n_samples
 
 
+def _complete_biallelic_pairs(sample_bytes: bytes, fmt: bytes, delimiter: bytes, n_samples: int) -> np.ndarray:
+    if fmt == b"GT" and delimiter == b"\t" and _fixed_diploid_gt_row(sample_bytes, n_samples):
+        raw = np.frombuffer(sample_bytes, dtype=np.uint8)
+        pairs = np.column_stack((_GT_BYTE_TO_ALLELE[raw[0::4]], _GT_BYTE_TO_ALLELE[raw[2::4]]))
+        pairs[((pairs < 0) | (pairs > 1)).any(axis=1)] = -1
+        return pairs
+    calls = sample_bytes.split(delimiter)
+    if len(calls) != n_samples:
+        raise ValueError("VCF record does not have the expected number of samples.")
+    if fmt != b"GT":
+        gt_index = _format_gt_index(fmt)
+        calls = [_sample_gt_token(field, gt_index) for field in calls]
+    # VCF 4.4 permits a phase indicator before the first allele.
+    return np.asarray([
+        _VCF_ALLELE_PAIRS.get(gt[1:] if gt[:1] in (b"/", b"|") else gt, (-1, -1))
+        for gt in calls
+    ], dtype=np.int8)
+
+
 def _parse_gt_sample_bytes(
     sample_bytes: bytes,
     *,
@@ -954,6 +983,29 @@ class VCFReader(SNPBaseReader):
 
     def __init__(self, filename: Union[str, pathlib.Path]):
         super().__init__(filename)
+
+    def _read_genotype_pairs(self, variant_mask: np.ndarray, *, pass_only: bool) -> SNPObject:
+        """Read complete biallelic calls regardless of phase, keeping haploid padding."""
+        columns, sep = _get_vcf_col_names_and_sep(str(self.filename))
+        samples = columns[9:]
+        delimiter = sep.encode()
+        pairs = np.empty((np.count_nonzero(variant_mask), len(samples), 2), dtype=np.int8)
+        count = 0
+        with _open_vcf_binary(self.filename) as handle:
+            skip = (b"#", b"CHROM" + delimiter, b"\n", b"\r")
+            records = (line for line in handle if not line.startswith(skip))
+            for line in compress(records, variant_mask):
+                fields = line.rstrip(b"\r\n").split(delimiter, 9)
+                if pass_only and fields[6] not in (b"PASS", b"."):
+                    continue
+                if samples:
+                    if len(fields) != 10:
+                        raise ValueError("VCF record is missing sample genotype columns.")
+                    pairs[count] = _complete_biallelic_pairs(fields[9], fields[8], delimiter, len(samples))
+                count += 1
+        if not count:
+            raise ValueError("No biallelic non-PAR chromosome-X SNPs remain after FILTER selection.")
+        return SNPObject(genotypes=pairs[:count], samples=np.asarray(samples))
 
     def _make_snpobject(
         self,

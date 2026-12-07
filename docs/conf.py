@@ -99,8 +99,12 @@ intersphinx_mapping = {
     "sklearn": ("https://scikit-learn.org/stable/", None),
 }
 
-# Oxford Academic returns HTTP 403 to CI when this DOI redirects there.
-linkcheck_ignore = [r"^https://doi\.org/10\.1093/molbev/msag291$"]
+linkcheck_ignore = [
+    # Oxford Academic returns HTTP 403 to CI when this DOI redirects there.
+    r"^https://doi\.org/10\.1093/molbev/msag291$",
+    # bioRxiv returns HTTP 403 to CI when this DOI redirects there.
+    r"^https://doi\.org/10\.64898/2026\.03\.15\.711924$",
+]
 
 templates_path = ["_templates"]
 html_theme = "furo"

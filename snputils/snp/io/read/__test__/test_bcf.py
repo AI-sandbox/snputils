@@ -260,6 +260,13 @@ def test_python_gt_decoders_treat_int8_vector_end_as_missing():
     np.testing.assert_array_equal(batched, expected)
 
 
+def test_complete_bcf_calls_distinguish_haploid_padding_from_partial_diploids():
+    # GTs are 1, 1/., ./1, and 0/1 respectively.
+    gt_values = bytes([4, 0x81, 4, 0, 0, 4, 2, 4])
+    pairs = _decode_gt_array(gt_values, 0, 4, 2, 1, complete_calls_only=True)
+    np.testing.assert_array_equal(pairs, [[1, -1], [-1, -1], [-1, -1], [0, 1]])
+
+
 def test_c_decode_gt_treats_int8_vector_end_as_missing():
     _bcf = pytest.importorskip("snputils.snp.io.read._bcf")
     gt_values = bytes([2, 0x81, 4, 3])

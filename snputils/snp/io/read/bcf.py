@@ -829,6 +829,7 @@ def _decode_gt_array(
     *,
     require_phase: bool = False,
     phase_sample_idxs: Optional[np.ndarray] = None,
+    complete_calls_only: bool = False,
 ) -> np.ndarray:
     if type_size not in _INT_UNSIGNED_DTYPES:
         raise ValueError(f"Unsupported GT integer width in BCF FORMAT/GT: {type_size}")
@@ -848,6 +849,11 @@ def _decode_gt_array(
         return padded
     if n_vals != 2:
         raise ValueError("BCFReader currently supports haploid or diploid GT fields only.")
+    if complete_calls_only:
+        # A vector end pads a haploid GT. A missing allele in a diploid GT
+        # makes the entire call missing for zygosity counting.
+        partial = (raw[:, 1] != _INT_VECTOR_END[type_size]) & (decoded < 0).any(axis=1)
+        decoded[partial] = -1
     if require_phase:
         phase_raw = raw if phase_sample_idxs is None else raw[phase_sample_idxs]
         phase_decoded = decoded if phase_sample_idxs is None else decoded[phase_sample_idxs]
@@ -1853,6 +1859,16 @@ class BCFReader(SNPBaseReader):
             variants_filter_pass=variants_filter_pass,
         )
 
+    def _read_genotype_pairs(self, variant_idxs: np.ndarray) -> SNPObject:
+        """Read complete calls at selected sites regardless of phase, keeping haploid padding."""
+        data, body_offset, header = _load_bcf_data(str(self.filename))
+        samples = np.asarray(header.samples, dtype=object)
+        return self._read_filtered(
+            data, body_offset, header, samples, np.arange(len(samples)), ["GT", "IID"],
+            None, None, variant_idxs, return_dosage=False, detect_non_diploid=False,
+            complete_calls_only=True,
+        )
+
     def _read_filtered(
         self,
         data: bytes,
@@ -1866,6 +1882,7 @@ class BCFReader(SNPBaseReader):
         variant_idxs: Optional[Sequence[int]],
         return_dosage: bool,
         detect_non_diploid: bool,
+        complete_calls_only: bool = False,
     ) -> SNPObject:
         """Read with variant filtering - uses the original per-record approach."""
         n_records, selected_offsets, requested_offsets = _resolve_variant_request(
@@ -2093,8 +2110,9 @@ class BCFReader(SNPBaseReader):
                         n_samples,
                         n_vals,
                         type_size,
-                        require_phase=not return_dosage,
+                        require_phase=not (return_dosage or complete_calls_only),
                         phase_sample_idxs=sample_index_array,
+                        complete_calls_only=complete_calls_only,
                     )
                     gt = gt[sample_index_array]
                     if return_dosage:

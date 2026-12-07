@@ -176,10 +176,12 @@ class PGENWriter:
                 variant_ct=num_variants,
                 hardcall_phase_present=True,
             ) as writer:
-                for variant_index in range(num_variants):
-                    writer.append_alleles(
-                        flat_genotypes[variant_index], all_phased=True
-                    )
+                append_batch = getattr(writer, "append_alleles_batch", None)
+                if append_batch is not None and flat_genotypes.flags.c_contiguous and num_alleles == 2:
+                    append_batch(flat_genotypes, all_phased=True)
+                else:
+                    for variant_genotypes in flat_genotypes:
+                        writer.append_alleles(variant_genotypes, all_phased=True)
         else:
             genotypes = phased_to_hardcalls(
                 self.__snpobj.genotypes,

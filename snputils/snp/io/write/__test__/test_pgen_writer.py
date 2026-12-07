@@ -49,3 +49,24 @@ def test_pgen_writer_roundtrips_pvar_info_and_psam_metadata(tmp_path):
     np.testing.assert_array_equal(observed.variants_qual, np.array(["50", "."]))
     np.testing.assert_array_equal(observed.variants_filter_pass, snpobj.variants_filter_pass)
     np.testing.assert_array_equal(observed.variants_info, np.array(["AC=1;AF=0.25", "."]))
+
+
+def test_pgen_writer_roundtrips_phased_integer_alleles(tmp_path):
+    prefix = tmp_path / "phased"
+    genotypes = np.array([[[1, 0], [0, 1]], [[-7, -7], [1, 1]], [[0, 1], [1, 0]]], dtype=np.int16)
+    snpobj = SNPObject(
+        genotypes=genotypes.copy(),
+        samples=np.array(["s1", "s2"]),
+        variants_ref=np.array(["A", "C", "G"]),
+        variants_alt=np.array(["G", "T", "A"]),
+        variants_chrom=np.array(["1", "1", "1"]),
+        variants_id=np.array(["v1", "v2", "v3"]),
+        variants_pos=np.array([10, 20, 30]),
+    )
+
+    PGENWriter(snpobj, str(prefix)).write()
+
+    observed = PGENReader(prefix).read(genotype_mode="phased")
+    expected = np.where(genotypes < 0, -9, genotypes)
+    np.testing.assert_array_equal(observed.genotypes, expected)
+    np.testing.assert_array_equal(snpobj.genotypes, genotypes)

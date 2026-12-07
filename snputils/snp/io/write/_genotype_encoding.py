@@ -106,6 +106,20 @@ def phased_to_flat_alleles(
     if gt.ndim != 3:
         raise ValueError("`genotypes` must be a 3D array to write phased alleles.")
 
+    num_variants, num_samples, num_alleles = gt.shape
+    native_alleles = (
+        (gt.dtype.kind == "i" and gt.dtype.itemsize <= 4)
+        or (gt.dtype.kind in "bu" and gt.dtype.itemsize <= 2)
+    )
+    if native_alleles and (
+        not rename_missing_values
+        or (isinstance(before, (int, float, np.integer, np.floating)) and float(before) < 0)
+    ):
+        alleles = gt.astype(np.int32, copy=rename_missing_values)
+        if rename_missing_values:
+            alleles[alleles < 0] = _native_missing_code(after)
+        return alleles.reshape(num_variants, num_samples * num_alleles)
+
     numeric = validate_hardcall_values(gt)
 
     if rename_missing_values:
@@ -116,5 +130,4 @@ def phased_to_flat_alleles(
             raise ValueError("Non-finite hard calls require missing-value renaming.")
         alleles = numeric.astype(np.int32)
 
-    num_variants, num_samples, num_alleles = alleles.shape
     return alleles.reshape(num_variants, num_samples * num_alleles)

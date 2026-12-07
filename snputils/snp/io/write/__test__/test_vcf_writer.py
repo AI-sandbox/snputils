@@ -232,3 +232,100 @@ def test_vcf_writer_checks_only_alleles_emitted_at_each_record(tmp_path):
         VCFWriter(snpobj, path).write(after=2, chrom_partition=True)
     assert not (tmp_path / "mixed_1.vcf").exists()
     assert not (tmp_path / "mixed_2.vcf").exists()
+
+
+@pytest.mark.parametrize("phased", [True, False])
+def test_vcf_writer_parallel_bgzf_multidigit_big_endian_and_float32_metadata(tmp_path, phased):
+    import errno
+    import gzip
+    from pathlib import Path
+    from snputils.snp.io.write import _vcf
+
+    rng = np.random.default_rng(2026)
+    n_variants, n_samples = 180, 220
+    gt = rng.integers(0, 2, size=(n_variants, n_samples, 2), dtype=np.int16)
+    gt[rng.random((n_variants, n_samples)) < 0.04] = -1
+    alt_12 = ",".join(["G", "T", "C", "AA", "AC", "AG", "AT", "CA", "CC", "CG", "CT", "GA"])
+    gt[5, :4] = np.array([[0, 12], [-1, 10], [11, -1], [-1, -1]], dtype=np.int16)
+
+    alts = np.array(["G", "T", "C", "A"], dtype=object)[rng.integers(0, 4, size=n_variants)]
+    alts[5] = alt_12
+    snpobj = SNPObject(
+        genotypes=gt,
+        samples=np.array([f"S{i:04d}" for i in range(n_samples)], dtype=object),
+        variants_chrom=np.array(["1"] * 90 + ["2"] * 90, dtype=object),
+        variants_pos=np.arange(100, 100 + n_variants * 10, 10, dtype=np.int64),
+        variants_id=np.array([f"rs{i}" for i in range(n_variants)], dtype=object),
+        variants_ref=np.full(n_variants, "A", dtype=object),
+        variants_alt=alts,
+    )
+    snpobj_be = SNPObject(
+        genotypes=gt.astype(">i2"),
+        samples=snpobj.samples,
+        variants_chrom=snpobj.variants_chrom,
+        variants_pos=snpobj.variants_pos,
+        variants_id=snpobj.variants_id,
+        variants_ref=snpobj.variants_ref,
+        variants_alt=snpobj.variants_alt,
+    )
+
+    vcf_native = tmp_path / "native.vcf"
+    vcf_be = tmp_path / "big_endian.vcf"
+    gz_1 = tmp_path / "native_1.vcf.gz"
+    gz_4 = tmp_path / "native_4.vcf.gz"
+    VCFWriter(snpobj, vcf_native, phased=phased, n_jobs=1).write()
+    VCFWriter(snpobj_be, vcf_be, phased=phased, n_jobs=1).write()
+    VCFWriter(snpobj, gz_1, phased=phased, n_jobs=1).write()
+    VCFWriter(snpobj_be, gz_4, phased=phased, n_jobs=4).write()
+
+    raw_bytes = vcf_native.read_bytes()
+    assert len(raw_bytes) > 140_000
+    assert vcf_be.read_bytes() == raw_bytes
+    assert gz_1.read_bytes() == gz_4.read_bytes()
+    assert gzip.decompress(gz_4.read_bytes()) == raw_bytes
+    sep = "|" if phased else "/"
+    data_lines = [x for x in raw_bytes.decode("utf-8").splitlines() if not x.startswith("#")]
+    assert data_lines[5].split("\t")[9:13] == [f"0{sep}12", f".{sep}10", f"11{sep}.", f".{sep}."]
+
+    # Direct C big-endian buffer & float32 metadata formatting check
+    gt_direct_be = np.ascontiguousarray(np.array([[[0, 2], [-1, 1]]], dtype=">i4"))
+    pref = b"1\t100\trs1\tA\tG,T\t.\tPASS\t.\tGT\t"
+    _vcf.write_vcf_records(
+        str(tmp_path / "direct_be.vcf"),
+        b"##fileformat=VCFv4.1\n",
+        pref,
+        np.array([0, len(pref)], dtype=np.int64),
+        gt_direct_be,
+        1 if phased else 0,
+        0,
+        1,
+    )
+    assert (tmp_path / "direct_be.vcf").read_text().splitlines()[-1].endswith(f"0{sep}2\t.{sep}1")
+
+    snp_f32 = SNPObject(
+        genotypes=np.array([[[0, 1]]], dtype=">i2"),
+        samples=np.array(["S1"]),
+        variants_chrom=np.array([1.1], dtype=np.float32),
+        variants_pos=np.array([10.5], dtype=np.float32),
+        variants_id=np.array([2.2], dtype=np.float32),
+        variants_ref=np.array([3.3], dtype=np.float32),
+        variants_alt=np.array([4.4], dtype=np.float32),
+    )
+    f32_path = tmp_path / "f32_meta.vcf"
+    VCFWriter(snp_f32, f32_path, phased=phased).write()
+    assert f32_path.read_text().splitlines()[-1].split("\t")[:5] == ["1.1", "10.5", "2.2", "3.3", "4.4"]
+
+    if Path("/dev/full").exists():
+        big_pref = b"1\t100\trs1\tA\tG\t.\tPASS\t.\tGT\t" * 180
+        with pytest.raises(OSError) as exc_info:
+            _vcf.write_vcf_records(
+                "/dev/full",
+                b"##fileformat=VCFv4.1\n",
+                big_pref,
+                np.arange(0, 181 * 26, 26, dtype=np.int64),
+                gt,
+                1 if phased else 0,
+                1,
+                4,
+            )
+        assert exc_info.value.errno == errno.ENOSPC

@@ -1,41 +1,46 @@
-import logging
-import gzip
-import struct
 from copy import copy
+import logging
+import os
 from pathlib import Path
-from typing import Iterable, Iterator, Optional, Sequence, Union
+from typing import Optional, Sequence, Union
 
 import numpy as np
 
 from snputils.snp.genobj import SNPObject
+from snputils.snp.io.write import _vcf
 
 log = logging.getLogger(__name__)
 
 
-def _bgzf_block(data: Union[bytes, bytearray]) -> bytes:
-    member = gzip.compress(data, compresslevel=6, mtime=0)
-    # Replace the ten-byte gzip header. The BGZF extra field adds eight bytes,
-    # and BSIZE stores the size of the entire member minus one.
-    header = b"\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\xff"
-    extra = struct.pack("<H2sHH", 6, b"BC", 2, len(member) + 8 - 1)
-    return header + extra + member[10:]
+def _effective_n_jobs(n_jobs: Optional[int]) -> int:
+    if n_jobs is None:
+        try:
+            import joblib
+
+            _, backend_jobs = joblib.parallel.get_active_backend()
+            if backend_jobs is not None and int(backend_jobs) > 1:
+                return min(32, int(backend_jobs))
+        except Exception:
+            pass
+        return 1
+    n_jobs_int = int(n_jobs)
+    if n_jobs_int == 0:
+        return 1
+    if n_jobs_int > 0:
+        return min(32, n_jobs_int)
+    try:
+        avail = len(os.sched_getaffinity(0))
+    except AttributeError:
+        avail = os.cpu_count() or 1
+    return max(1, min(32, avail + 1 + n_jobs_int))
 
 
-def _write_bgzf_lines(file: Path, lines: Iterable[str]) -> None:
-    # Leave room for the gzip framing and worst-case deflate overhead.
-    block_size = 65280
-    pending = bytearray()
-    with file.open("wb") as out:
-        for line in lines:
-            pending.extend(line.encode("utf-8"))
-            if len(pending) >= block_size:
-                stop = len(pending) - len(pending) % block_size
-                for start in range(0, stop, block_size):
-                    out.write(_bgzf_block(pending[start:start + block_size]))
-                del pending[:stop]
-        if pending:
-            out.write(_bgzf_block(pending))
-        out.write(_bgzf_block(b""))
+def _as_item_list(values: Union[np.ndarray, Sequence[object]]) -> list:
+    if isinstance(values, np.ndarray):
+        if values.dtype.kind == "f" and values.dtype.itemsize < 8:
+            return list(values)
+        return values.tolist()
+    return list(values)
 
 
 def _decode_vcf_bytes(value: object) -> object:
@@ -58,36 +63,73 @@ def _vcf_allele_index(value: object, field: str = "GT") -> int:
 def _encode_vcf_genotypes(
     genotypes: np.ndarray, before: Union[int, float, str], replacement: Optional[int],
 ) -> np.ndarray:
+    if not genotypes.dtype.isnative and genotypes.dtype.kind in "biuf":
+        genotypes = genotypes.astype(genotypes.dtype.newbyteorder("="))
+
     if genotypes.dtype.kind == "S":
         genotypes = np.char.decode(genotypes, "ascii")
     elif genotypes.dtype == object:
         genotypes = np.frompyfunc(_decode_vcf_bytes, 1, 1)(genotypes)
     elif genotypes.dtype == np.bool_:
         genotypes = genotypes.astype(np.uint8)
+
+    native_integers = genotypes.dtype.kind in "iu"
+    if native_integers:
+        if genotypes.size == 0:
+            return genotypes
+        if replacement is None:
+            if genotypes.dtype.kind == "i" and int(genotypes.min()) < 0:
+                raise ValueError("VCF GT requires '.' or nonnegative integer allele indexes.")
+            return genotypes
+        if before == -1 and replacement == -1:
+            if genotypes.dtype.kind == "u":
+                return genotypes
+            min_val = int(genotypes.min())
+            if min_val >= -1:
+                return genotypes
+            if np.any((genotypes < -1) & (genotypes != -9)):
+                raise ValueError("VCF GT requires '.' or nonnegative integer allele indexes.")
+            return np.where(genotypes == -9, np.array(-1, dtype=genotypes.dtype), genotypes)
+
+        if isinstance(before, (float, np.floating)) and np.isnan(before):
+            if genotypes.dtype.kind == "i" and int(genotypes.min()) < 0:
+                raise ValueError("VCF GT requires '.' or nonnegative integer allele indexes.")
+            return genotypes
+
+        if before == -1 and genotypes.dtype.kind == "i" and int(genotypes.min()) < -1:
+            if np.any(genotypes == -9):
+                genotypes = np.where(genotypes == -9, -1, genotypes)
+
+        decoded_before = _decode_vcf_bytes(before)
+        missing = genotypes == decoded_before
+        if isinstance(missing, (bool, np.bool_)):
+            if genotypes.dtype.kind == "i" and (not missing) and int(genotypes.min()) < 0:
+                raise ValueError("VCF GT requires '.' or nonnegative integer allele indexes.")
+            if not missing:
+                return genotypes
+            return np.full(genotypes.shape, replacement, dtype=np.int64)
+
+        if genotypes.dtype.kind == "i" and int(genotypes.min()) < 0:
+            if np.any((genotypes < 0) & ~missing):
+                raise ValueError("VCF GT requires '.' or nonnegative integer allele indexes.")
+        if before == replacement or not np.any(missing):
+            return genotypes
+        out_dtype = np.result_type(genotypes.dtype, np.int16 if replacement < 0 else np.min_scalar_type(replacement))
+        return np.where(missing, replacement, genotypes.astype(out_dtype, copy=False))
+
     if replacement is None:
         missing = False
     elif isinstance(before, (float, np.floating)) and np.isnan(before):
         missing = np.not_equal(genotypes, genotypes)
     else:
-        # Phased PGEN reads use -9 for the same missing allele that VCF reads encode as -1.
         if before == -1 and genotypes.dtype.kind in "ifO" and np.any(genotypes == -9):
             genotypes = np.where(genotypes == -9, -1, genotypes)
         missing = genotypes == _decode_vcf_bytes(before)
 
-    native_integers = genotypes.dtype.kind in "iu"
-    if native_integers:
-        if np.any((genotypes < 0) & np.logical_not(missing)):
-            raise ValueError("VCF GT requires '.' or nonnegative integer allele indexes.")
-        # The default -1 missing marker already has the internal encoding for '.'.
-        if before == replacement or not np.any(missing):
-            return genotypes
-
-    # Decoding already created a private buffer for object arrays.
     indices = genotypes.astype(object, copy=False)
-    if not native_integers:
-        np.frompyfunc(_vcf_allele_index, 1, 1)(indices, where=np.logical_not(missing), out=indices)
+    np.frompyfunc(_vcf_allele_index, 1, 1)(indices, where=np.logical_not(missing), out=indices)
     indices[missing] = replacement
-    return indices
+    return np.asarray(indices, dtype=np.int64)
 
 
 def _vcf_alt_text(alt: object) -> str:
@@ -97,9 +139,10 @@ def _vcf_alt_text(alt: object) -> str:
 
 def _validate_vcf_allele_bounds(data: SNPObject) -> None:
     # An allele index is local to its record. Zero is REF and ALT entries start at one.
-    max_indices = data.genotypes.max(axis=(1, 2), initial=0)
+    max_indices = data.genotypes.max(axis=(1, 2), initial=0).tolist()
+    alts = _as_item_list(data.variants_alt)
     for i, max_index in enumerate(max_indices):
-        alt = _vcf_alt_text(data.variants_alt[i])
+        alt = _vcf_alt_text(alts[i])
         n_alt = 0 if alt == "." else alt.count(",") + 1
         if max_index > n_alt:
             raise ValueError(
@@ -117,13 +160,13 @@ def _normalize_info_values(
     elif data.variants_info is not None and len(np.asarray(data.variants_info)) == data.n_snps:
         values = np.asarray(data.variants_info, dtype=object)
     else:
-        values = np.full(data.n_snps, ".", dtype=object)
+        return np.full(data.n_snps, ".", dtype=object)
 
     if values.shape[0] != data.n_snps:
         raise ValueError("variants_info length must match the number of variants.")
 
     return np.asarray(
-        ["." if value is None or str(value) == "" else str(value) for value in values],
+        ["." if value is None or str(value) == "" else str(value) for value in values.tolist()],
         dtype=object,
     )
 
@@ -133,7 +176,7 @@ def _normalize_qual_values(data: SNPObject) -> np.ndarray:
     if values is None or len(np.asarray(values)) != data.n_snps:
         return np.full(data.n_snps, ".", dtype=object)
     out = []
-    for value in np.asarray(values, dtype=object):
+    for value in np.asarray(values, dtype=object).tolist():
         if value is None:
             out.append(".")
         elif isinstance(value, (float, np.floating)) and np.isnan(value):
@@ -154,7 +197,7 @@ def _normalize_filter_values(data: SNPObject) -> np.ndarray:
         return np.where(arr, "PASS", ".").astype(object)
 
     out = []
-    for value in np.asarray(values, dtype=object):
+    for value in np.asarray(values, dtype=object).tolist():
         if value is None:
             out.append(".")
         else:
@@ -165,61 +208,51 @@ def _normalize_filter_values(data: SNPObject) -> np.ndarray:
 
 class VCFWriter:
     """
-    A writer class for exporting SNP data from a `snputils.snp.genobj.SNPObject` 
-    into an `.vcf` file. Supports sampleless VCF writes (annotation-only) when 
+    A writer class for exporting SNP data from a `snputils.snp.genobj.SNPObject`
+    into an `.vcf` file. Supports sampleless VCF writes (annotation-only) when
     the input `SNPObject` has no samples.
     """
-    def __init__(self, snpobj: SNPObject, filename: str, n_jobs: int = -1, phased: bool = False):
+
+    def __init__(
+        self,
+        snpobj: SNPObject,
+        filename: Union[str, Path],
+        n_jobs: Optional[int] = -1,
+        phased: bool = False,
+    ):
         """
         Args:
             snpobj (SNPObject):
                 A SNPObject instance.
-            file (str or pathlib.Path): 
-                Path to the file where the data will be saved. It should end with `.vcf`. 
-                If the provided path does not have this extension, the `.vcf` extension will be appended.
-            n_jobs: 
-                Number of jobs to run in parallel. 
-                - `None`: use 1 job unless within a `joblib.parallel_backend` context.  
-                - `-1`: use all available processors.  
+            filename (str or pathlib.Path):
+                Path to the file where the data will be saved. It should end with `.vcf`
+                or `.vcf.gz`. If the provided path does not have a VCF extension, `.vcf`
+                will be appended.
+            n_jobs:
+                Number of BGZF compression threads when writing `.vcf.gz`.
+                - `None`: use 1 job unless within a `joblib.parallel_backend` context.
+                - `-1`: use all available processors.
                 - Any other integer: use the specified number of jobs.
-            phased: 
+            phased:
                 If True, genotype data is written in "first_allele|second_allele" format.
                 If False, genotype data is written in "first_allele/second_allele" format.
         """
-        del n_jobs
- 
         self.__snpobj = snpobj
         self.__filename = Path(filename)
         self.__phased = phased
- 
+        self.__n_jobs = n_jobs
+
     def write(
-            self,
-            chrom_partition: bool = False,
-            rename_missing_values: bool = True,
-            before: Union[int, float, str] = -1,
-            after: Union[int, float, str] = '.',
-            variants_info: Optional[Sequence[str]] = None,
-        ):
+        self,
+        chrom_partition: bool = False,
+        rename_missing_values: bool = True,
+        before: Union[int, float, str] = -1,
+        after: Union[int, float, str] = ".",
+        variants_info: Optional[Sequence[str]] = None,
+    ):
         """
         Writes the SNP data to VCF file(s). If writing a sampleless VCF,
         the genotypes array must be an empty array with a variant axis.
-
-        Args:
-            chrom_partition (bool, optional):
-                If True, individual VCF files are generated for each chromosome.
-                If False, a single VCF file containing data for all chromosomes is created. Defaults to False.
-            rename_missing_values (bool, optional):
-                If True, renames potential missing values in `snpobj.genotypes` before writing.
-                Defaults to True.
-            before (int, float, or str, default=-1):
-                The input missing allele marker. The default recognizes both numeric -1 and
-                the -9 returned by phased PGEN reads. Custom markers can include '.' or NaN.
-            after (int, float, or str, default='.'):
-                The value to write for `before`, either '.' or an allele index defined at each
-                record where the replacement is used.
-            variants_info (sequence of str, optional):
-                Per-variant INFO column values (e.g. ``["END=2000", "END=3000"]``). Length must match variant count.
-                When provided, a ##INFO header line for END is written if any value contains ``END=``.
         """
         replacement = _vcf_allele_index(after, "after") if rename_missing_values else None
         data = copy(self.__snpobj)
@@ -234,7 +267,7 @@ class VCFWriter:
 
         file = self.__filename
         if file.name.lower().endswith(".vcf.gz"):
-            extension = file.name[-len(".vcf.gz"):]
+            extension = file.name[-len(".vcf.gz") :]
         elif file.suffix.lower() in (".vcf", ".bcf"):
             extension = file.suffix
         else:
@@ -243,7 +276,7 @@ class VCFWriter:
 
         if chrom_partition:
             chroms = data.unique_chrom
-            prefix = file.name[:-len(extension)]
+            prefix = file.name[: -len(extension)]
 
             for chrom in chroms:
                 data_chrom = data.filter_variants(chrom=chrom, inplace=False)
@@ -252,7 +285,7 @@ class VCFWriter:
                     info_chrom = [variants_info[i] for i in np.where(mask)[0]]
                 else:
                     info_chrom = None
-                log.debug(f'Storing chromosome {chrom}')
+                log.debug(f"Storing chromosome {chrom}")
                 chrom_file = file.with_name(f"{prefix}_{chrom}{extension}")
                 self._write_chromosome_data(chrom_file, data_chrom, info_chrom)
         else:
@@ -261,66 +294,79 @@ class VCFWriter:
     def _write_chromosome_data(
         self, file: Path, data_chrom, variants_info: Optional[Sequence[str]] = None
     ):
-        """
-        Writes the SNP data for a specific chromosome to a VCF file.
-
-        Args:
-            file: The output path.
-            data_chrom: The SNPObject instance containing the data for the chromosome.
-            variants_info: Optional per-variant INFO strings; length must match variant count.
-        """
         info_values = _normalize_info_values(data_chrom, variants_info)
         qual_values = _normalize_qual_values(data_chrom)
         filter_values = _normalize_filter_values(data_chrom)
-        lines = self._vcf_lines(data_chrom, info_values, qual_values, filter_values)
-        if file.suffix.lower() == ".gz":
-            _write_bgzf_lines(file, lines)
-        else:
-            with file.open("w", encoding="utf-8") as out:
-                out.writelines(lines)
+        is_bgzf = file.suffix.lower() == ".gz"
+        threads = _effective_n_jobs(self.__n_jobs) if is_bgzf else 1
 
-    def _vcf_lines(self, data_chrom, info_values, qual_values, filter_values) -> Iterator[str]:
+        header_bytes, prefix_blob, prefix_offsets, gt_contig = self._prepare_native_payload(
+            data_chrom, info_values, qual_values, filter_values
+        )
+        _vcf.write_vcf_records(
+            str(file),
+            header_bytes,
+            prefix_blob,
+            prefix_offsets,
+            gt_contig,
+            1 if self.__phased else 0,
+            1 if is_bgzf else 0,
+            threads,
+        )
+
+    def _prepare_native_payload(self, data_chrom, info_values, qual_values, filter_values):
         genotypes = np.asarray(data_chrom.genotypes)
         n_windows = data_chrom.n_snps
         n_samples = data_chrom.n_samples
         has_samples = n_samples > 0
-        yield "##fileformat=VCFv4.1\n"
+
+        info_list = info_values.tolist()
+        header_parts = ["##fileformat=VCFv4.1\n"]
         if has_samples:
-            yield '##FORMAT=<ID=GT,Number=1,Type=String,Description="Phased Genotype">\n'
-        if any("END=" in s for s in info_values):
-            yield '##INFO=<ID=END,Number=1,Type=Integer,Description="End position of the segment">\n'
+            header_parts.append('##FORMAT=<ID=GT,Number=1,Type=String,Description="Phased Genotype">\n')
+        if any("END=" in s for s in info_list):
+            header_parts.append('##INFO=<ID=END,Number=1,Type=Integer,Description="End position of the segment">\n')
         for c in set(data_chrom.variants_chrom):
-            yield f"##contig=<ID={c}>\n"
-        cols = ["#CHROM","POS","ID","REF","ALT","QUAL","FILTER","INFO"]
+            header_parts.append(f"##contig=<ID={c}>\n")
+        cols = ["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO"]
         if has_samples:
             cols += ["FORMAT"] + list(data_chrom.samples)
-        yield "\t".join(cols) + "\n"
+        header_parts.append("\t".join(cols) + "\n")
+        header_bytes = "".join(header_parts).encode("utf-8")
 
-        sep = "|" if self.__phased else "/"
+        if n_windows == 0:
+            return header_bytes, b"", np.zeros(1, dtype=np.int64), None
+
+        chrom_list = _as_item_list(data_chrom.variants_chrom)
+        pos_list = _as_item_list(data_chrom.variants_pos)
+        id_list = _as_item_list(data_chrom.variants_id)
+        ref_list = _as_item_list(data_chrom.variants_ref)
+        alt_list = _as_item_list(data_chrom.variants_alt)
+        qual_list = qual_values.tolist()
+        filter_list = filter_values.tolist()
+
+        suffix_tail = "\tGT\t" if has_samples else "\n"
+        prefixes = []
         for i in range(n_windows):
-            chrom_val = data_chrom.variants_chrom[i]
-            pos = data_chrom.variants_pos[i]
-            vid = data_chrom.variants_id[i]
-            ref = data_chrom.variants_ref[i]
-            alt = _vcf_alt_text(data_chrom.variants_alt[i])
-            fields = [
-                str(chrom_val),
-                str(pos),
-                str(vid),
-                str(ref),
-                alt,
-                str(qual_values[i]),
-                str(filter_values[i]),
-                str(info_values[i]),
-            ]
-            if has_samples:
-                row = genotypes[i]
-                missing = row == -1
-                if np.any(missing):
-                    row = np.where(missing, ".", row)
-                sample_fields = [
-                    f"{row[s,0]}{sep}{row[s,1]}"
-                    for s in range(n_samples)
-                ]
-                fields.extend(["GT", *sample_fields])
-            yield "\t".join(fields) + "\n"
+            alt_txt = _vcf_alt_text(alt_list[i])
+            prefixes.append(
+                f"{chrom_list[i]!s}\t{pos_list[i]!s}\t{id_list[i]!s}\t{ref_list[i]!s}\t"
+                f"{alt_txt}\t{qual_list[i]}\t{filter_list[i]}\t{info_list[i]}{suffix_tail}".encode("utf-8")
+            )
+
+        offsets = np.empty(n_windows + 1, dtype=np.int64)
+        offsets[0] = 0
+        offsets[1:] = np.cumsum(np.fromiter((len(p) for p in prefixes), dtype=np.int64, count=n_windows))
+        prefix_blob = b"".join(prefixes)
+
+        if not has_samples:
+            gt_contig = None
+        else:
+            if genotypes.dtype == object:
+                genotypes = genotypes.astype(np.int64)
+            elif genotypes.dtype == np.bool_:
+                genotypes = genotypes.astype(np.uint8)
+            elif not genotypes.dtype.isnative:
+                genotypes = genotypes.astype(genotypes.dtype.newbyteorder("="))
+            gt_contig = np.ascontiguousarray(genotypes)
+        return header_bytes, prefix_blob, offsets, gt_contig

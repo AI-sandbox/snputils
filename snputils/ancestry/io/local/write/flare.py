@@ -1,25 +1,38 @@
-import gzip
 import logging
-import warnings
 from pathlib import Path
-from typing import List, Optional, TextIO, Union
+from typing import List, Optional, Union
+import warnings
 
 import numpy as np
 
 from .base import LAIBaseWriter
 from snputils.ancestry.genobj.local import LocalAncestryObject
 from snputils.snp.genobj.snpobj import SNPObject
+from snputils.snp.io.write import _vcf
+from snputils.snp.io.write.vcf import _as_item_list, _effective_n_jobs
 
 log = logging.getLogger(__name__)
 
 
-def _open_text(path: Path, mode: str = "wt") -> TextIO:
-    if path.name.endswith(".gz"):
-        return gzip.open(path, mode, encoding="utf-8")
-    if path.name.endswith(".zst"):
-        import zstandard as zstd
-        return zstd.open(path, mode, encoding="utf-8")
-    return open(path, mode, encoding="utf-8")
+def _to_native_int_array(values: np.ndarray) -> np.ndarray:
+    arr = np.asarray(values)
+    if arr.dtype == np.bool_:
+        return np.ascontiguousarray(arr, dtype=np.uint8)
+    if arr.dtype.kind in "iu":
+        if not arr.dtype.isnative:
+            arr = arr.astype(arr.dtype.newbyteorder("="))
+        return np.ascontiguousarray(arr)
+    if arr.dtype.kind == "f":
+        if arr.size > 0:
+            if not np.isfinite(arr).all():
+                if np.isnan(arr).any():
+                    raise ValueError("cannot convert float NaN to integer")
+                raise OverflowError("cannot convert float infinity to integer")
+            if float(arr.min()) < -9223372036854775808.0 or float(arr.max()) >= 9223372036854775808.0:
+                raise OverflowError("float value out of int64 range")
+        return np.ascontiguousarray(arr, dtype=np.int64)
+    flat = [int(v) for v in arr.reshape(-1).tolist()]
+    return np.ascontiguousarray(np.asarray(flat, dtype=np.int64).reshape(arr.shape))
 
 
 class FLAREWriter(LAIBaseWriter):
@@ -39,6 +52,7 @@ class FLAREWriter(LAIBaseWriter):
         *,
         snpobj: Optional[SNPObject] = None,
         genotype_file: Optional[Union[str, Path]] = None,
+        n_jobs: Optional[int] = -1,
     ) -> None:
         if snpobj is not None and genotype_file is not None:
             raise ValueError("Pass only one of `snpobj` or `genotype_file`.")
@@ -46,6 +60,7 @@ class FLAREWriter(LAIBaseWriter):
         self.__file = Path(file)
         self.__snpobj = snpobj
         self.__genotype_file = None if genotype_file is None else Path(genotype_file)
+        self.__n_jobs = n_jobs
 
     @property
     def laiobj(self) -> LocalAncestryObject:
@@ -84,7 +99,7 @@ class FLAREWriter(LAIBaseWriter):
             (".vcf",),
         )
         suffixes = tuple(s.lower() for s in self.file.suffixes)
-        if not any(suffixes[-len(valid):] == valid for valid in valid_suffixes if len(suffixes) >= len(valid)):
+        if not any(suffixes[-len(valid) :] == valid for valid in valid_suffixes if len(suffixes) >= len(valid)):
             self.file = self.file.with_name(self.file.name + ".anc.vcf.gz")
 
     def _resolve_snpobj(self) -> SNPObject:
@@ -188,11 +203,6 @@ class FLAREWriter(LAIBaseWriter):
             )
         return matched
 
-    def _format_gt(self, gt_pair: np.ndarray) -> str:
-        left = "." if int(gt_pair[0]) < 0 else str(int(gt_pair[0]))
-        right = "." if int(gt_pair[1]) < 0 else str(int(gt_pair[1]))
-        return f"{left}|{right}"
-
     def _format_filter(self, value: object) -> str:
         if isinstance(value, (bool, np.bool_)):
             return "PASS" if bool(value) else "."
@@ -225,7 +235,9 @@ class FLAREWriter(LAIBaseWriter):
         n_variants = int(np.asarray(snpobj.genotypes).shape[0])
 
         chromosomes = self._required_variant_array(snpobj, "variants_chrom", n_variants)[variant_indices]
-        positions = self._required_variant_array(snpobj, "variants_pos", n_variants)[variant_indices].astype(np.int64, copy=False)
+        positions = self._required_variant_array(snpobj, "variants_pos", n_variants)[variant_indices].astype(
+            np.int64, copy=False
+        )
         variant_ids = self._required_variant_array(snpobj, "variants_id", n_variants)[variant_indices]
         refs = self._required_variant_array(snpobj, "variants_ref", n_variants)[variant_indices]
         alts = self._required_variant_array(snpobj, "variants_alt", n_variants)[variant_indices]
@@ -234,43 +246,95 @@ class FLAREWriter(LAIBaseWriter):
         infos = self._optional_variant_array(snpobj, "variants_info", ".", n_variants)[variant_indices]
         genotypes = np.asarray(snpobj.genotypes)
 
+        identity_order = (
+            variant_indices.shape[0] == n_variants
+            and np.array_equal(variant_indices, np.arange(n_variants, dtype=np.int64))
+        )
+        gt_src = genotypes if identity_order else genotypes[variant_indices]
+        gt_aligned = _to_native_int_array(gt_src)
+        if gt_aligned.dtype.kind == "i" and gt_aligned.size > 0 and int(gt_aligned.min()) < -1:
+            gt_aligned = np.ascontiguousarray(np.where(gt_aligned < 0, -1, gt_aligned))
+
+        lai_contig = _to_native_int_array(self.laiobj.lai)
+
         ancestry_map = self.laiobj.ancestry_map
         if ancestry_map is None:
-            codes = sorted(int(code) for code in np.unique(self.laiobj.lai))
+            codes = sorted(int(code) for code in np.unique(lai_contig))
             ancestry_map = {str(code): f"ANC{code}" for code in codes}
 
         ancestry_items = sorted(((int(code), str(label)) for code, label in ancestry_map.items()), key=lambda x: x[0])
 
         log.info("Writing FLARE local ancestry VCF to '%s'...", self.file)
-        with _open_text(self.file, "wt") as handle:
-            handle.write("##fileformat=VCFv4.1\n")
-            handle.write('##source="snputils"\n')
-            handle.write('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n')
-            handle.write('##FORMAT=<ID=AN1,Number=1,Type=Integer,Description="Ancestry of first haplotype">\n')
-            handle.write('##FORMAT=<ID=AN2,Number=1,Type=Integer,Description="Ancestry of second haplotype">\n')
-            ancestry_line = ",".join(f"{label}={code}" for code, label in ancestry_items)
-            handle.write(f"##ANCESTRY=<{ancestry_line}>\n")
-            header = ["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT"] + samples
-            handle.write("\t".join(header) + "\n")
+        ancestry_line = ",".join(f"{label}={code}" for code, label in ancestry_items)
+        header_cols = ["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT"] + samples
+        header_bytes = (
+            "##fileformat=VCFv4.1\n"
+            '##source="snputils"\n'
+            '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+            '##FORMAT=<ID=AN1,Number=1,Type=Integer,Description="Ancestry of first haplotype">\n'
+            '##FORMAT=<ID=AN2,Number=1,Type=Integer,Description="Ancestry of second haplotype">\n'
+            f"##ANCESTRY=<{ancestry_line}>\n"
+            + "\t".join(header_cols)
+            + "\n"
+        ).encode("utf-8")
 
-            lai = np.asarray(self.laiobj.lai)
-            for row_idx in range(n_windows):
-                row = [
-                    str(chromosomes[row_idx]),
-                    str(int(positions[row_idx])),
-                    str(variant_ids[row_idx]),
-                    str(refs[row_idx]),
-                    str(alts[row_idx]),
-                    self._format_scalar(quals[row_idx]),
-                    self._format_filter(filters[row_idx]),
-                    self._format_scalar(infos[row_idx]),
-                    "GT:AN1:AN2",
-                ]
-                for sample_idx in range(len(samples)):
-                    an1 = int(lai[row_idx, 2 * sample_idx])
-                    an2 = int(lai[row_idx, 2 * sample_idx + 1])
-                    row.append(f"{self._format_gt(genotypes[variant_indices[row_idx], sample_idx])}:{an1}:{an2}")
-                handle.write("\t".join(row) + "\n")
+        chrom_list = _as_item_list(chromosomes)
+        pos_list = positions.tolist()
+        vid_list = _as_item_list(variant_ids)
+        ref_list = _as_item_list(refs)
+        alt_list = _as_item_list(alts)
+        qual_list = _as_item_list(quals)
+        flt_list = _as_item_list(filters)
+        info_list = _as_item_list(infos)
+
+        tail = "\tGT:AN1:AN2\t" if len(samples) > 0 else "\tGT:AN1:AN2\n"
+        prefixes = [
+            f"{chrom_list[i]!s}\t{int(pos_list[i])}\t{vid_list[i]!s}\t{ref_list[i]!s}\t{alt_list[i]!s}\t"
+            f"{self._format_scalar(qual_list[i])}\t{self._format_filter(flt_list[i])}\t"
+            f"{self._format_scalar(info_list[i])}{tail}".encode("utf-8")
+            for i in range(n_windows)
+        ]
+
+        offsets = np.empty(n_windows + 1, dtype=np.int64)
+        offsets[0] = 0
+        if n_windows > 0:
+            offsets[1:] = np.cumsum(np.fromiter((len(p) for p in prefixes), dtype=np.int64, count=n_windows))
+        prefix_blob = b"".join(prefixes)
+
+        fname_lower = self.file.name.lower()
+        is_gz = fname_lower.endswith(".gz")
+        is_zst = fname_lower.endswith(".zst")
+
+        if is_zst:
+            import zstandard as zstd
+
+            block_rows = max(1, min(512, (4 * 1024 * 1024) // max(1, len(samples) * 8)))
+            with zstd.open(self.file, "wb") as out:
+                out.write(header_bytes)
+                for start in range(0, n_windows, block_rows):
+                    stop = min(start + block_rows, n_windows)
+                    out.write(
+                        _vcf.encode_flare_chunk(
+                            prefix_blob,
+                            offsets,
+                            gt_aligned,
+                            lai_contig,
+                            start,
+                            stop,
+                        )
+                    )
+        else:
+            threads = _effective_n_jobs(self.__n_jobs) if is_gz else 1
+            _vcf.write_flare_vcf(
+                str(self.file),
+                header_bytes,
+                prefix_blob,
+                offsets,
+                gt_aligned,
+                lai_contig,
+                1 if is_gz else 0,
+                threads,
+            )
 
         log.info("Finished writing FLARE local ancestry VCF to '%s'.", self.file)
 

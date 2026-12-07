@@ -3592,18 +3592,17 @@ class SNPObject:
                 a1 = sub_f[:, :, 1]
                 called = np.isfinite(a0) & (a0 >= 0) & np.isfinite(a1) & (a1 >= 0)
                 if np.any(called):
-                    r0 = np.rint(a0)
-                    r1 = np.rint(a1)
-                    if not np.all((~called) | ((a0 == r0) & (a1 == r1) & (r0 <= 1.0) & (r1 <= 1.0))):
+                    exact = ((a0 == 0) | (a0 == 1)) & ((a1 == 0) | (a1 == 1))
+                    if not np.all(~called | exact):
                         ca = sub_f[called]
                         if not np.all(np.isclose(ca, 0) | np.isclose(ca, 1)):
                             raise ValueError(f"{context} requires biallelic hard calls encoded as 0/1 alleles.")
-                    hr = np.sum(called & (r0 == 0) & (r1 == 0), axis=1, dtype=np.int64)
-                    ha = np.sum(called & (r0 == 1) & (r1 == 1), axis=1, dtype=np.int64)
-                    n_called = np.sum(called, axis=1, dtype=np.int64)
-                    hom_ref[start:stop] = hr
-                    hom_alt[start:stop] = ha
-                    hets[start:stop] = n_called - hr - ha
+                    # Keep the original HWE counting semantics for accepted near-integer alleles.
+                    dosages = np.full(called.shape, np.nan)
+                    np.add(a0, a1, out=dosages, where=called)
+                    hom_ref[start:stop] = np.sum(dosages == 0, axis=1, dtype=np.int64)
+                    hets[start:stop] = np.sum(dosages == 1, axis=1, dtype=np.int64)
+                    hom_alt[start:stop] = np.sum(dosages == 2, axis=1, dtype=np.int64)
             else:
                 called = np.isfinite(sub_f) & (sub_f >= 0)
                 if np.any(called):

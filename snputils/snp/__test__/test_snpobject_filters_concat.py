@@ -2036,6 +2036,21 @@ def test_hwe_pvalue_vectorized_matches_scalar_exact_across_dtypes():
     np.testing.assert_allclose(snp_i8.hwe_pvalue(), expected, rtol=1e-12, atol=0.0, equal_nan=True)
 
 
+def test_filter_hwe_preserves_unrounded_phased_float_dosages():
+    exact = np.repeat([[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]], [16, 16, 32], axis=0)
+    near_integer = exact.copy()
+    near_integer[32:, 1] += 1e-6
+    snpobj = SNPObject(
+        genotypes=np.stack([near_integer, exact]),
+        variants_id=np.array(["near_integer", "exact"]),
+    )
+
+    pvalues = snpobj.hwe_pvalue()
+    assert pvalues[0] == pytest.approx(SNPObject._hwe_exact_pvalue(0, 16, 16), rel=1e-12, abs=0)
+    assert pvalues[1] == pytest.approx(1.0)
+    assert snpobj.filter_hwe().variants_id.tolist() == ["exact"]
+
+
 def test_hwe_pvalue_deep_tails_do_not_floor_at_1e_minus_12():
     # Exact 100-digit Decimal reference values:
     # (0, 500, 500)   -> 1.3196690976572097e-301

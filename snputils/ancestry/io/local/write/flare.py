@@ -8,7 +8,6 @@ import numpy as np
 from .base import LAIBaseWriter
 from snputils.ancestry.genobj.local import LocalAncestryObject
 from snputils.snp.genobj.snpobj import SNPObject
-from snputils.snp.io.write import _vcf
 from snputils.snp.io.write.vcf import _as_item_list, _effective_n_jobs
 
 log = logging.getLogger(__name__)
@@ -218,6 +217,8 @@ class FLAREWriter(LAIBaseWriter):
         return "." if text == "" or text.lower() == "nan" else text
 
     def write(self) -> None:
+        from snputils.snp.io.write import _vcf
+
         if self.laiobj.lai.ndim != 2 or self.laiobj.lai.shape[1] % 2 != 0:
             raise ValueError("LocalAncestryObject.lai must have shape (n_windows, 2 * n_samples).")
 

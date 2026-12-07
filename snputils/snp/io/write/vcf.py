@@ -7,7 +7,6 @@ from typing import Optional, Sequence, Union
 import numpy as np
 
 from snputils.snp.genobj import SNPObject
-from snputils.snp.io.write import _vcf
 
 log = logging.getLogger(__name__)
 
@@ -303,6 +302,8 @@ class VCFWriter:
     def _write_chromosome_data(
         self, file: Path, data_chrom, variants_info: Optional[Sequence[str]] = None
     ):
+        from snputils.snp.io.write import _vcf
+
         info_values = _normalize_info_values(data_chrom, variants_info)
         qual_values = _normalize_qual_values(data_chrom)
         filter_values = _normalize_filter_values(data_chrom)

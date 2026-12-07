@@ -97,6 +97,30 @@ def test_consumes_reader_once_and_checks_samples_across_chunks():
         ancestry_allele_freq_stream(iter(chunks), lai, ancestries=[0])
 
 
+def test_pgen_requires_phase_for_selected_heterozygotes_by_default(tmp_path):
+    import pgenlib
+    from snputils import PGENReader
+
+    prefix = tmp_path / "mixed_phase"
+    with pgenlib.PgenWriter(bytes(prefix.with_suffix(".pgen")), sample_ct=2, variant_ct=1,
+                            hardcall_phase_present=True) as writer:
+        writer.append_partially_phased(
+            np.array([1, 0, 0, 1], dtype=np.int32), np.array([True, False]),
+        )
+    prefix.with_suffix(".psam").write_text("#IID\na\nb\n")
+    prefix.with_suffix(".pvar").write_text("#CHROM\tPOS\tID\tREF\tALT\n1\t3\tv1\tA\tG\n")
+    reader = PGENReader(prefix)
+
+    with pytest.raises(ValueError, match="unphased heterozygous"):
+        ancestry_allele_freq_stream(reader, windows(), ancestries=[2, 1])
+
+    freq, counts = ancestry_allele_freq_stream(
+        reader, windows(), ancestries=[2, 1], sample_ids=["a"], return_counts=True,
+    )
+    np.testing.assert_array_equal(freq, [[1.0, 0.0]])
+    np.testing.assert_array_equal(counts, [[1, 1]])
+
+
 def test_invalid_alleles_checked_outside_windows_and_sample_mismatch():
     snp, lai = variants(), windows()
     snp.genotypes[0, 0, 0] = 2

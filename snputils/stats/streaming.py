@@ -516,10 +516,13 @@ def ancestry_allele_freq_stream(
     calls. A zero count gives a NaN
     frequency. Named genotype samples may be a reordered subset of the LAI
     samples. Additional keyword arguments are passed to the genotype reader.
+    PGENReader checks phase for selected heterozygous calls by default.
+    Set assume_uniform_phase=True only for PGEN inputs known to be fully phased.
     """
     from snputils.ancestry.genobj.local import LocalAncestryObject
     from snputils.ancestry.io.local.read import LAIReader
     from snputils.snp.genobj.snpobj import SNPObject
+    from snputils.snp.io.read.pgen import PGENReader
 
     if isinstance(ancestries, (bytes, str)):
         raise ValueError("Provide a sequence of ancestry codes.")
@@ -542,6 +545,8 @@ def ancestry_allele_freq_stream(
     if isinstance(data, SNPObject):
         chunks = _iter_snpobject_chunks(data, chunk_size)
     elif hasattr(data, "iter_read"):
+        if isinstance(data, PGENReader):
+            iter_kwargs.setdefault("assume_uniform_phase", False)
         chunks = data.iter_read(chunk_size=chunk_size, **iter_kwargs)
     else:
         chunks = iter(data)

@@ -1970,6 +1970,29 @@ class SNPObject:
 
         return pd.DataFrame(data)
 
+    @staticmethod
+    def _integer_diploid_dosages(
+        gt: np.ndarray,
+        sample_indexes: np.ndarray,
+        error_message: str,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Convert paired integer alleles to dosages with NaN for missing calls."""
+        if (
+            sample_indexes.size == gt.shape[1]
+            and np.array_equal(sample_indexes, np.arange(gt.shape[1]))
+        ):
+            subset = gt
+        else:
+            subset = gt[:, sample_indexes, :]
+        left, right = subset[:, :, 0], subset[:, :, 1]
+        called = (left >= 0) & (right >= 0)
+        # Validate only complete genotypes, as in the general dosage path.
+        if subset.max(initial=0) > 1 and np.any(called & ((left > 1) | (right > 1))):
+            raise ValueError(error_message)
+        dosage = np.full(called.shape, np.nan, dtype=float)
+        np.add(left, right, out=dosage, dtype=float, where=called)
+        return dosage, called
+
     def _hard_call_dosages(
         self,
         samples: Optional[Union[str, Sequence[str], np.ndarray]] = None,
@@ -1983,6 +2006,11 @@ class SNPObject:
         gt = np.asarray(self.genotypes)
         if gt.ndim not in (2, 3):
             raise ValueError("'genotypes' must be a 2D or 3D array.")
+
+        if gt.ndim == 3 and gt.shape[2] == 2 and gt.dtype.kind in "biu":
+            return self._integer_diploid_dosages(
+                gt, sample_indexes, f"{context} requires biallelic hard calls encoded as 0/1 alleles."
+            )
 
         try:
             gt = gt.astype(float, copy=False)
@@ -2039,6 +2067,12 @@ class SNPObject:
         gt = np.asarray(self.genotypes)
         if gt.ndim not in (2, 3):
             raise ValueError("'genotypes' must be a 2D or 3D array.")
+
+        if gt.ndim == 3 and gt.shape[2] == 2 and gt.dtype.kind in "biu":
+            dosage, _ = self._integer_diploid_dosages(
+                gt, sample_indexes, f"{context} requires biallelic allele calls encoded as 0/1."
+            )
+            return dosage
 
         try:
             gt = gt.astype(float, copy=False)

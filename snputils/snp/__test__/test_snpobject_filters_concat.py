@@ -1197,6 +1197,39 @@ def test_sample_heterozygosity_from_3d_calls_treats_partial_missing_as_missing()
     np.testing.assert_allclose(heterozygosity, np.array([0.5, 1.0, 0.0, np.nan]), equal_nan=True)
 
 
+@pytest.mark.parametrize("dtype", [np.int8, np.uint64, np.bool_])
+@pytest.mark.parametrize("samples", [None, [2, 0, 3]])
+def test_phased_integer_dosage_qc_matches_float_path(dtype, samples):
+    genotypes = np.array(
+        [
+            [[0, 0], [0, 1], [1, 0], [1, 1]],
+            [[1, 1], [0, 0], [0, 1], [0, 0]],
+            [[0, 1], [1, 1], [0, 0], [1, 0]],
+        ],
+        dtype=dtype,
+    )
+    if np.issubdtype(dtype, np.signedinteger):
+        genotypes[1, 1] = [2, -1]
+        genotypes[2, 3] = [-9, -9]
+    genotypes = genotypes[:, ::-1, :]
+    integer = SNPObject(genotypes=genotypes)
+    floating = SNPObject(genotypes=genotypes.astype(float))
+
+    np.testing.assert_array_equal(integer.sample_heterozygosity(samples), floating.sample_heterozygosity(samples))
+    np.testing.assert_allclose(
+        integer.sample_inbreeding_coefficient(samples),
+        floating.sample_inbreeding_coefficient(samples),
+        rtol=1e-12,
+        atol=1e-14,
+    )
+    np.testing.assert_allclose(
+        integer.relatedness(samples=samples),
+        floating.relatedness(samples=samples),
+        rtol=1e-12,
+        atol=1e-14,
+    )
+
+
 def test_flag_heterozygosity_outliers_returns_sample_qc_report():
     snpobj = SNPObject(
         genotypes=np.array(

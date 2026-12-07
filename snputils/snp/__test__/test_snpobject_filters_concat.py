@@ -196,6 +196,14 @@ def test_call_rate_from_2d_dosages_treats_negative_and_nan_as_missing():
     )
 
 
+def test_call_rate_from_integer_alleles_requires_both_calls():
+    genotypes = np.array([[[0, 1], [-9, 1]], [[0, -1], [1, 1]], [[0, 0], [1, 0]]], dtype=np.int8)
+    snpobj = SNPObject(genotypes=genotypes)
+
+    np.testing.assert_array_equal(snpobj.variant_call_rate(), [0.5, 0.5, 1.0])
+    np.testing.assert_array_equal(snpobj.sample_call_rate(), [2.0 / 3.0, 2.0 / 3.0])
+
+
 def test_call_rate_filters_keep_entities_at_or_above_threshold():
     snpobj = _call_rate_snpobj()
     snpobj.sample_metadata = pd.DataFrame(

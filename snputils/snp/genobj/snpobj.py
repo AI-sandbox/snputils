@@ -1189,11 +1189,13 @@ class SNPObject:
             raise ValueError("'genotypes' must be a 2D or 3D array.")
 
         try:
-            called_entries = np.isfinite(gt) & (gt >= 0)
+            called_entries = gt >= 0 if gt.dtype.kind in "biu" else np.isfinite(gt) & (gt >= 0)
         except TypeError as exc:
             raise ValueError("'genotypes' must contain numeric values.") from exc
 
         if gt.ndim == 3:
+            if gt.shape[2] == 2:
+                return called_entries[..., 0] & called_entries[..., 1]
             return np.all(called_entries, axis=2)
         return called_entries
 

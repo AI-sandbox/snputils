@@ -32,6 +32,7 @@ from ._association import (
     _odds_ratio_batch,
     _open_tsv_for_write,
     _prepare_fwl,
+    _prepare_logistic_covar_state,
     _read_sample_list,
     _resolve_output_path,
 )
@@ -732,6 +733,7 @@ def run_admixture_mapping(
     syy_total = 0.0
     case_idx: Optional[np.ndarray] = None
     n_cases_const: Optional[int] = None
+    logistic_cov_state = None
     if trait_is_quantitative:
         y_f64 = y_aligned.astype(np.float64, copy=False)
         if covariates_present:
@@ -748,6 +750,7 @@ def run_admixture_mapping(
         y_binary = y_aligned.astype(np.int64, copy=False)
         if covariates_present:
             covar_f64 = covar_aligned.astype(np.float64, copy=False)
+            logistic_cov_state = _prepare_logistic_covar_state(y_binary, covar_f64)
         else:
             case_idx = np.flatnonzero(y_binary != 0)
             n_cases_const = int(case_idx.size)
@@ -984,6 +987,7 @@ def run_admixture_mapping(
                                     dosage_batch,
                                     y_binary,
                                     covar_f64,
+                                    precomputed=logistic_cov_state,
                                 )
                                 obs_ct_arr = np.full(n_windows_in_chunk, obs_ct, dtype=np.int64)
                             else:

@@ -541,12 +541,280 @@ def _fit_firth_logistic_with_covariates(
     )
 
 
+@dataclass
+class _LogisticCovarPrecomputed:
+    c1: np.ndarray
+    c1_t: np.ndarray
+    c1_quad: np.ndarray
+    tri_u: np.ndarray
+    tri_v: np.ndarray
+    cov1_indices: np.ndarray
+    covar_full_rank: bool
+    null_ok: bool
+    b_null: np.ndarray
+    w0: Optional[np.ndarray]
+    r0: Optional[np.ndarray]
+    icc_inv: Optional[np.ndarray]
+    v0: Optional[np.ndarray]
+
+
+_LOGISTIC_MAX_ABS_BETA = 15.0
+_LOGISTIC_MAX_ABS_PARAM = 35.0
+_LOGISTIC_MIN_INFO_RCOND = 1e-7
+_LOGISTIC_MIN_INFO_EIG = 1e-8
+_LOGISTIC_MAX_SE = 10.0
+
+
+def _expit_into(eta: np.ndarray, out: np.ndarray) -> np.ndarray:
+    np.clip(eta, -35.0, 35.0, out=out)
+    np.negative(out, out=out)
+    np.exp(out, out=out)
+    out += 1.0
+    np.divide(1.0, out, out=out)
+    return out
+
+
+def _prepare_logistic_covar_state(
+    y_binary: np.ndarray,
+    covar_matrix: np.ndarray,
+) -> _LogisticCovarPrecomputed:
+    n_samples = int(covar_matrix.shape[0])
+    n_covar = int(covar_matrix.shape[1])
+    k1 = 1 + n_covar
+
+    y = y_binary.astype(np.float64, copy=False)
+    covar = covar_matrix.astype(np.float64, copy=False)
+    tri_u, tri_v = np.triu_indices(k1)
+    cov1_indices = np.array([0] + list(range(2, 2 + n_covar)), dtype=np.int64)
+    b_null = np.zeros(k1, dtype=np.float64)
+
+    if n_samples == 0 or not np.all(np.isfinite(covar)):
+        c1_empty = np.ones((max(n_samples, 0), k1), dtype=np.float64)
+        return _LogisticCovarPrecomputed(
+            c1=c1_empty,
+            c1_t=np.ascontiguousarray(c1_empty.T),
+            c1_quad=np.zeros((max(n_samples, 0), tri_u.size), dtype=np.float64),
+            tri_u=tri_u,
+            tri_v=tri_v,
+            cov1_indices=cov1_indices,
+            covar_full_rank=False,
+            null_ok=False,
+            b_null=b_null,
+            w0=None,
+            r0=None,
+            icc_inv=None,
+            v0=None,
+        )
+
+    # Orthonormalize centered covariates so [1, Z] has unit variance and O(1) conditioning
+    # without altering span([1, covar]) or the SNP coefficient / standard error.
+    covar_full_rank = True
+    if n_covar > 0:
+        if n_samples <= k1:
+            covar_full_rank = False
+            c1 = np.ascontiguousarray(
+                np.column_stack([np.ones(n_samples, dtype=np.float64), covar])
+            )
+        else:
+            cov_c = covar - np.mean(covar, axis=0, keepdims=True)
+            cov_c -= np.mean(cov_c, axis=0, keepdims=True)
+            col_norms = np.linalg.norm(cov_c, axis=0)
+            if np.any(col_norms <= 0.0):
+                covar_full_rank = False
+                c1 = np.ascontiguousarray(
+                    np.column_stack([np.ones(n_samples, dtype=np.float64), covar])
+                )
+            else:
+                cov_scaled = cov_c / col_norms[None, :]
+                q_cov, r_cov = np.linalg.qr(cov_scaled, mode="reduced")
+                diag_r = np.abs(np.diag(r_cov))
+                if diag_r.size != n_covar or float(np.min(diag_r)) <= 1e-10:
+                    covar_full_rank = False
+                    c1 = np.ascontiguousarray(
+                        np.column_stack([np.ones(n_samples, dtype=np.float64), covar])
+                    )
+                else:
+                    q_cov = q_cov - np.mean(q_cov, axis=0, keepdims=True)
+                    z_cov = q_cov * math.sqrt(float(n_samples))
+                    c1 = np.ascontiguousarray(
+                        np.column_stack([np.ones(n_samples, dtype=np.float64), z_cov])
+                    )
+    else:
+        c1 = np.ones((n_samples, 1), dtype=np.float64)
+
+    c1_t = np.ascontiguousarray(c1.T)
+    c1_quad = np.ascontiguousarray(c1[:, tri_u] * c1[:, tri_v])
+
+    n_cases = int(np.sum(y_binary))
+    if (not covar_full_rank) or n_samples <= (2 + n_covar) or n_cases <= 0 or n_cases >= n_samples:
+        return _LogisticCovarPrecomputed(
+            c1=c1,
+            c1_t=c1_t,
+            c1_quad=c1_quad,
+            tri_u=tri_u,
+            tri_v=tri_v,
+            cov1_indices=cov1_indices,
+            covar_full_rank=covar_full_rank,
+            null_ok=False,
+            b_null=b_null,
+            w0=None,
+            r0=None,
+            icc_inv=None,
+            v0=None,
+        )
+
+    b_null[0] = _logit(float(np.mean(y)))
+    null_conv = False
+    for _ in range(50):
+        eta0 = c1 @ b_null
+        mu0 = _expit(eta0)
+        w0 = mu0 * (1.0 - mu0)
+        r0 = y - mu0
+        score0 = c1_t @ r0
+        info0 = c1_t @ (c1 * w0[:, None])
+        try:
+            d0 = np.linalg.solve(info0, score0)
+        except np.linalg.LinAlgError:
+            null_conv = False
+            break
+        if not np.all(np.isfinite(d0)):
+            null_conv = False
+            break
+        max_abs = float(np.max(np.abs(d0)))
+        if max_abs > 5.0:
+            d0 = d0 * (5.0 / max_abs)
+            max_abs = 5.0
+        b_null = b_null + d0
+        if max_abs < 1e-11:
+            null_conv = True
+            break
+
+    if (not null_conv) or float(np.max(np.abs(b_null))) > _LOGISTIC_MAX_ABS_PARAM:
+        return _LogisticCovarPrecomputed(
+            c1=c1,
+            c1_t=c1_t,
+            c1_quad=c1_quad,
+            tri_u=tri_u,
+            tri_v=tri_v,
+            cov1_indices=cov1_indices,
+            covar_full_rank=covar_full_rank,
+            null_ok=False,
+            b_null=b_null,
+            w0=None,
+            r0=None,
+            icc_inv=None,
+            v0=None,
+        )
+
+    eta0 = c1 @ b_null
+    mu0 = _expit(eta0)
+    w0 = mu0 * (1.0 - mu0)
+    r0 = y - mu0
+    s_c = c1_t @ r0
+    info_cc = c1_t @ (c1 * w0[:, None])
+    eig_cc = np.linalg.eigvalsh(info_cc)
+    if (
+        not np.all(np.isfinite(eig_cc))
+        or float(eig_cc[0]) <= _LOGISTIC_MIN_INFO_EIG
+        or float(eig_cc[0]) < _LOGISTIC_MIN_INFO_RCOND * float(eig_cc[-1])
+    ):
+        return _LogisticCovarPrecomputed(
+            c1=c1,
+            c1_t=c1_t,
+            c1_quad=c1_quad,
+            tri_u=tri_u,
+            tri_v=tri_v,
+            cov1_indices=cov1_indices,
+            covar_full_rank=covar_full_rank,
+            null_ok=False,
+            b_null=b_null,
+            w0=None,
+            r0=None,
+            icc_inv=None,
+            v0=None,
+        )
+    try:
+        icc_inv = np.linalg.inv(info_cc)
+    except np.linalg.LinAlgError:
+        return _LogisticCovarPrecomputed(
+            c1=c1,
+            c1_t=c1_t,
+            c1_quad=c1_quad,
+            tri_u=tri_u,
+            tri_v=tri_v,
+            cov1_indices=cov1_indices,
+            covar_full_rank=covar_full_rank,
+            null_ok=False,
+            b_null=b_null,
+            w0=None,
+            r0=None,
+            icc_inv=None,
+            v0=None,
+        )
+    if not np.all(np.isfinite(icc_inv)):
+        return _LogisticCovarPrecomputed(
+            c1=c1,
+            c1_t=c1_t,
+            c1_quad=c1_quad,
+            tri_u=tri_u,
+            tri_v=tri_v,
+            cov1_indices=cov1_indices,
+            covar_full_rank=covar_full_rank,
+            null_ok=False,
+            b_null=b_null,
+            w0=None,
+            r0=None,
+            icc_inv=None,
+            v0=None,
+        )
+    v0 = icc_inv @ s_c
+    return _LogisticCovarPrecomputed(
+        c1=c1,
+        c1_t=c1_t,
+        c1_quad=c1_quad,
+        tri_u=tri_u,
+        tri_v=tri_v,
+        cov1_indices=cov1_indices,
+        covar_full_rank=covar_full_rank,
+        null_ok=True,
+        b_null=b_null,
+        w0=w0,
+        r0=r0,
+        icc_inv=icc_inv,
+        v0=v0,
+    )
+
+
+def _assemble_logistic_info(
+    w: np.ndarray,
+    wg: np.ndarray,
+    g_rows: np.ndarray,
+    state: _LogisticCovarPrecomputed,
+    p: int,
+    i_gg_pre: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    m_rows = w.shape[0]
+    info = np.empty((m_rows, p, p), dtype=np.float64)
+    quad_vals = w @ state.c1_quad
+    idx_u = state.cov1_indices[state.tri_u]
+    idx_v = state.cov1_indices[state.tri_v]
+    info[:, idx_u, idx_v] = quad_vals
+    info[:, idx_v, idx_u] = quad_vals
+
+    i_gc = wg @ state.c1
+    info[:, 1, state.cov1_indices] = i_gc
+    info[:, state.cov1_indices, 1] = i_gc
+    info[:, 1, 1] = i_gg_pre if i_gg_pre is not None else np.einsum("ij,ij->i", wg, g_rows)
+    return info
+
+
 def _fit_logistic_batch_with_covariates(
     dosage_batch: np.ndarray,
     y_binary: np.ndarray,
     covar_matrix: np.ndarray,
     max_iter: int = 50,
     tol: float = 1e-8,
+    precomputed: Optional[_LogisticCovarPrecomputed] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     W, n_samples = dosage_batch.shape
     n_covar = int(covar_matrix.shape[1])
@@ -563,76 +831,161 @@ def _fit_logistic_batch_with_covariates(
         errcode_out[:] = "NO_OBS"
         return beta_out, se_out, z_out, p_out, test_out, errcode_out
 
-    y = y_binary.astype(np.float64, copy=False)
+    y = np.ascontiguousarray(y_binary, dtype=np.float64)
     n_cases = int(np.sum(y_binary))
     if n_cases <= 0 or n_cases >= n_samples:
         errcode_out[:] = "NO_CASE_CTRL"
         return beta_out, se_out, z_out, p_out, test_out, errcode_out
 
-    g = dosage_batch.astype(np.float64, copy=False)
-    g_centered = g - np.mean(g, axis=1, keepdims=True)
-    g_var = np.sum(g_centered * g_centered, axis=1)
-    no_var = g_var <= 0.0
+    g = np.ascontiguousarray(dosage_batch, dtype=np.float64)
+    g_mean = np.mean(g, axis=1)
+    g_sq = np.einsum("ij,ij->i", g, g)
+    g_var = g_sq - n_samples * (g_mean * g_mean)
+    no_var = g_var <= 1e-12
+    if np.any(no_var):
+        for r_i in np.flatnonzero(no_var).tolist():
+            if not np.all(g[r_i] == g[r_i, 0]):
+                no_var[r_i] = False
     errcode_out[no_var] = "NO_VARIATION"
     fit_idx = np.where(~no_var)[0]
     if fit_idx.size == 0:
         return beta_out, se_out, z_out, p_out, test_out, errcode_out
 
     covar = covar_matrix.astype(np.float64, copy=False)
-    covar_t = covar.T
-    beta = np.zeros((W, p), dtype=np.float64)
-    beta[:, 0] = _logit(float(np.mean(y)))
-    converged = np.zeros(W, dtype=bool)
+    state = precomputed if precomputed is not None else _prepare_logistic_covar_state(y_binary, covar)
 
-    for _ in range(max_iter):
-        active = fit_idx[~converged[fit_idx]]
-        if active.size == 0:
+    if not state.covar_full_rank:
+        for idx in fit_idx.tolist():
+            firth = _fit_firth_logistic_with_covariates(g[idx], y_binary, covar)
+            if firth is not None:
+                beta_out[idx] = firth.beta
+                se_out[idx] = firth.se
+                z_out[idx] = firth.z
+                p_out[idx] = firth.p
+                test_out[idx] = "FIRTH"
+                errcode_out[idx] = "."
+            else:
+                test_out[idx] = "FIRTH"
+                errcode_out[idx] = "NONCONVERGENCE"
+        return beta_out, se_out, z_out, p_out, test_out, errcode_out
+
+    step_tol = min(float(tol), 1e-10)
+    beta = np.zeros((W, p), dtype=np.float64)
+    converged = np.zeros(W, dtype=bool)
+    aborted = np.zeros(W, dtype=bool)
+
+    max_fit = fit_idx.size
+    mu_buf = np.empty((max_fit, n_samples), dtype=np.float64)
+    w_buf = np.empty((max_fit, n_samples), dtype=np.float64)
+    r_buf = np.empty((max_fit, n_samples), dtype=np.float64)
+    wg_buf = np.empty((max_fit, n_samples), dtype=np.float64)
+    sg_buf = np.empty(max_fit, dtype=np.float64)
+    igg_buf = np.empty(max_fit, dtype=np.float64)
+    score_buf = np.empty((max_fit, p), dtype=np.float64)
+
+    start_iter = 0
+    if (
+        state.null_ok
+        and state.w0 is not None
+        and state.r0 is not None
+        and state.icc_inv is not None
+        and state.v0 is not None
+    ):
+        beta[:, 0] = state.b_null[0]
+        if n_covar > 0:
+            beta[:, 2:] = state.b_null[1:][None, :]
+
+        # Iteration-0 Schur-complement Newton step from the covariate-only null MLE
+        g_f = g if max_fit == W else g[fit_idx]
+        s_g = g_f @ state.r0
+        wg0 = wg_buf[:max_fit]
+        np.multiply(g_f, state.w0[None, :], out=wg0)
+        i_gc = wg0 @ state.c1
+        i_gg = np.einsum("ij,ij->i", wg0, g_f)
+        u_mat = i_gc @ state.icc_inv
+        schur = i_gg - np.einsum("ij,ij->i", u_mat, i_gc)
+
+        good0 = np.isfinite(schur) & (schur > _LOGISTIC_MIN_INFO_EIG)
+        bad0 = ~good0
+        if np.any(bad0):
+            aborted[fit_idx[bad0]] = True
+        if np.any(good0):
+            good_rows = np.flatnonzero(good0)
+            active0 = fit_idx[good_rows]
+            schur_g = schur[good_rows]
+            i_gc_g = i_gc[good_rows]
+            u_mat_g = u_mat[good_rows]
+
+            d_snp = (s_g[good_rows] - (i_gc_g @ state.v0)) / schur_g
+            d_cov1 = state.v0[None, :] - d_snp[:, None] * u_mat_g
+
+            delta0 = np.empty((good_rows.size, p), dtype=np.float64)
+            delta0[:, 0] = d_cov1[:, 0]
+            delta0[:, 1] = d_snp
+            if n_covar > 0:
+                delta0[:, 2:] = d_cov1[:, 1:]
+
+            finite0 = np.all(np.isfinite(delta0), axis=1)
+            if np.any(~finite0):
+                aborted[active0[~finite0]] = True
+            if np.any(finite0):
+                act_ok = active0[finite0]
+                del_ok = delta0[finite0]
+                max_abs0 = np.max(np.abs(del_ok), axis=1)
+                scale0 = np.minimum(1.0, 5.0 / np.maximum(max_abs0, 1e-12))
+                del_ok = del_ok * scale0[:, None]
+                beta[act_ok] += del_ok
+                step_max0 = np.max(np.abs(del_ok), axis=1)
+                converged[act_ok[step_max0 < step_tol]] = True
+        start_iter = 1
+    else:
+        beta[:, 0] = _logit(float(np.mean(y)))
+
+    for _ in range(start_iter, max_iter):
+        active = fit_idx[(~converged[fit_idx]) & (~aborted[fit_idx])]
+        n_act = active.size
+        if n_act == 0:
             break
 
-        g_a = g[active]
-        b_a = beta[active]
+        g_a = g if n_act == W else g[active]
+        b_a = beta if n_act == W else beta[active]
 
-        eta = b_a[:, 0][:, None] + b_a[:, 1][:, None] * g_a
-        if n_covar > 0:
-            eta = eta + (b_a[:, 2:] @ covar_t)
-        mu = _expit(eta)
-        w = mu * (1.0 - mu)
-        r = y[None, :] - mu
+        b_cov1 = b_a[:, state.cov1_indices]
+        eta = b_cov1 @ state.c1_t
+        w = w_buf[:n_act]
+        r = r_buf[:n_act]
+        wg = wg_buf[:n_act]
+        s_g_iter = sg_buf[:n_act]
+        i_gg_iter = igg_buf[:n_act]
+        score = score_buf[:n_act]
 
-        score = np.zeros((active.size, p), dtype=np.float64)
-        score[:, 0] = np.sum(r, axis=1)
-        score[:, 1] = np.sum(r * g_a, axis=1)
-        if n_covar > 0:
-            score[:, 2:] = r @ covar
+        np.multiply(b_a[:, 1:2], g_a, out=wg)
+        eta += wg
+        mu = _expit_into(eta, mu_buf[:n_act])
+        np.subtract(1.0, mu, out=w)
+        w *= mu
+        np.subtract(y[None, :], mu, out=r)
+        np.multiply(w, g_a, out=wg)
+        np.einsum("ij,ij->i", r, g_a, out=s_g_iter)
+        np.einsum("ij,ij->i", wg, g_a, out=i_gg_iter)
 
-        info = np.zeros((active.size, p, p), dtype=np.float64)
-        wg = w * g_a
-        info[:, 0, 0] = np.sum(w, axis=1)
-        info[:, 0, 1] = np.sum(wg, axis=1)
-        info[:, 1, 0] = info[:, 0, 1]
-        info[:, 1, 1] = np.sum(wg * g_a, axis=1)
-        if n_covar > 0:
-            i0c = w @ covar
-            i1c = wg @ covar
-            icc = np.einsum("wn,nk,nj->wkj", w, covar, covar, optimize=True)
-            info[:, 0, 2:] = i0c
-            info[:, 2:, 0] = i0c
-            info[:, 1, 2:] = i1c
-            info[:, 2:, 1] = i1c
-            info[:, 2:, 2:] = icc
+        score[:, state.cov1_indices] = r @ state.c1
+        score[:, 1] = s_g_iter
+        info = _assemble_logistic_info(w, wg, g_a, state, p, i_gg_pre=i_gg_iter)
 
-        delta = np.full((active.size, p), np.nan, dtype=np.float64)
+        delta = np.full((n_act, p), np.nan, dtype=np.float64)
         try:
-            solved = np.linalg.solve(info, score[..., None])[..., 0]
-            delta[:] = solved
+            delta[:] = np.linalg.solve(info, score[..., None])[..., 0]
         except np.linalg.LinAlgError:
-            for j in range(active.size):
+            for j in range(n_act):
                 try:
                     delta[j] = np.linalg.solve(info[j], score[j])
                 except np.linalg.LinAlgError:
                     continue
 
         finite = np.all(np.isfinite(delta), axis=1)
+        if np.any(~finite):
+            aborted[active[~finite]] = True
         if not np.any(finite):
             break
 
@@ -643,64 +996,106 @@ def _fit_logistic_batch_with_covariates(
         delta_good = delta_good * scale[:, None]
         beta[active_good] += delta_good
 
-        just_converged = np.max(np.abs(delta_good), axis=1) < tol
-        converged[active_good[just_converged]] = True
+        # Early-exit diverging separation trajectories so they go straight to Firth
+        diverged = (
+            (np.abs(beta[active_good, 1]) > (_LOGISTIC_MAX_ABS_BETA + 5.0))
+            | (np.max(np.abs(beta[active_good]), axis=1) > (_LOGISTIC_MAX_ABS_PARAM + 5.0))
+        )
+        if np.any(diverged):
+            aborted[active_good[diverged]] = True
 
-    conv_idx = fit_idx[converged[fit_idx]]
-    fallback_idx: List[int] = fit_idx[~converged[fit_idx]].tolist()
+        step_max = np.max(np.abs(delta_good), axis=1)
+        just_converged = (~diverged) & (step_max < step_tol)
+        if np.any(just_converged):
+            converged[active_good[just_converged]] = True
+
+    conv_idx = fit_idx[converged[fit_idx] & (~aborted[fit_idx])]
+    fallback_idx: List[int] = fit_idx[(~converged[fit_idx]) | aborted[fit_idx]].tolist()
 
     if conv_idx.size > 0:
-        g_c = g[conv_idx]
-        b_c = beta[conv_idx]
-        eta = b_c[:, 0][:, None] + b_c[:, 1][:, None] * g_c
-        if n_covar > 0:
-            eta = eta + (b_c[:, 2:] @ covar_t)
-        mu = _expit(eta)
-        w = mu * (1.0 - mu)
-        wg = w * g_c
+        b_conv = beta[conv_idx]
+        bounded = (
+            np.all(np.isfinite(b_conv), axis=1)
+            & (np.abs(b_conv[:, 1]) <= _LOGISTIC_MAX_ABS_BETA)
+            & (np.max(np.abs(b_conv), axis=1) <= _LOGISTIC_MAX_ABS_PARAM)
+        )
+        if np.any(~bounded):
+            fallback_idx.extend(conv_idx[~bounded].tolist())
 
-        info = np.zeros((conv_idx.size, p, p), dtype=np.float64)
-        info[:, 0, 0] = np.sum(w, axis=1)
-        info[:, 0, 1] = np.sum(wg, axis=1)
-        info[:, 1, 0] = info[:, 0, 1]
-        info[:, 1, 1] = np.sum(wg * g_c, axis=1)
-        if n_covar > 0:
-            i0c = w @ covar
-            i1c = wg @ covar
-            icc = np.einsum("wn,nk,nj->wkj", w, covar, covar, optimize=True)
-            info[:, 0, 2:] = i0c
-            info[:, 2:, 0] = i0c
-            info[:, 1, 2:] = i1c
-            info[:, 2:, 1] = i1c
-            info[:, 2:, 2:] = icc
+        cand_idx = conv_idx[bounded]
+        if cand_idx.size > 0:
+            # Evaluate Fisher information, conditioning, score residual, and SE at the final BETA
+            n_c = cand_idx.size
+            g_c = g[cand_idx]
+            b_c = beta[cand_idx]
+            eta = b_c[:, state.cov1_indices] @ state.c1_t
+            w = w_buf[:n_c]
+            r = r_buf[:n_c]
+            wg = wg_buf[:n_c]
+            s_g_post = sg_buf[:n_c]
+            i_gg_post = igg_buf[:n_c]
 
-        inv_info = np.full_like(info, np.nan)
-        try:
-            inv_solved = np.linalg.inv(info)
-            inv_info[:] = inv_solved
-        except np.linalg.LinAlgError:
-            for j in range(conv_idx.size):
+            np.multiply(b_c[:, 1:2], g_c, out=wg)
+            eta += wg
+            mu = _expit_into(eta, mu_buf[:n_c])
+            np.subtract(1.0, mu, out=w)
+            w *= mu
+            np.subtract(y[None, :], mu, out=r)
+            np.multiply(w, g_c, out=wg)
+            np.einsum("ij,ij->i", r, g_c, out=s_g_post)
+            np.einsum("ij,ij->i", wg, g_c, out=i_gg_post)
+
+            info_final = _assemble_logistic_info(w, wg, g_c, state, p, i_gg_pre=i_gg_post)
+            eigvals = np.linalg.eigvalsh(info_final)
+            cond_ok = (
+                np.all(np.isfinite(eigvals), axis=1)
+                & (eigvals[:, 0] > _LOGISTIC_MIN_INFO_EIG)
+                & (eigvals[:, 0] >= _LOGISTIC_MIN_INFO_RCOND * eigvals[:, -1])
+            )
+
+            rhs_post = np.zeros((n_c, p, 2), dtype=np.float64)
+            rhs_post[:, state.cov1_indices, 0] = r @ state.c1
+            rhs_post[:, 1, 0] = s_g_post
+            rhs_post[:, 1, 1] = 1.0
+
+            se2_final = np.full(n_c, np.nan, dtype=np.float64)
+            rem_step = np.full(n_c, np.inf, dtype=np.float64)
+            well_rows = np.flatnonzero(cond_ok)
+            if well_rows.size > 0:
                 try:
-                    inv_info[j] = np.linalg.inv(info[j])
+                    sol_post = np.linalg.solve(info_final[well_rows], rhs_post[well_rows])
+                    rem_step[well_rows] = np.max(np.abs(sol_post[:, :, 0]), axis=1)
+                    se2_final[well_rows] = sol_post[:, 1, 1]
                 except np.linalg.LinAlgError:
-                    continue
+                    for rw in well_rows.tolist():
+                        try:
+                            sol_rw = np.linalg.solve(info_final[rw], rhs_post[rw])
+                            rem_step[rw] = float(np.max(np.abs(sol_rw[:, 0])))
+                            se2_final[rw] = float(sol_rw[1, 1])
+                        except np.linalg.LinAlgError:
+                            continue
 
-        se2 = inv_info[:, 1, 1]
-        valid = np.isfinite(se2) & (se2 > 0.0)
-        if np.any(valid):
-            good_idx = conv_idx[valid]
-            se_vals = np.sqrt(se2[valid])
-            beta_vals = beta[good_idx, 1]
-            z_vals = beta_vals / se_vals
-            p_vals = 2.0 * stats.norm.sf(np.abs(z_vals))
-            p_vals[~np.isfinite(p_vals)] = np.nan
-            beta_out[good_idx] = beta_vals
-            se_out[good_idx] = se_vals
-            z_out[good_idx] = z_vals
-            p_out[good_idx] = p_vals
+            valid = (
+                cond_ok
+                & (rem_step <= max(float(tol) * 100.0, 1e-6))
+                & np.isfinite(se2_final)
+                & (se2_final > 0.0)
+                & (se2_final <= (_LOGISTIC_MAX_SE * _LOGISTIC_MAX_SE))
+            )
+            if np.any(valid):
+                good_idx = cand_idx[valid]
+                se_vals = np.sqrt(se2_final[valid])
+                beta_vals = beta[good_idx, 1]
+                z_vals = beta_vals / se_vals
+                p_vals = 2.0 * stats.norm.sf(np.abs(z_vals))
+                p_vals[~np.isfinite(p_vals)] = np.nan
+                beta_out[good_idx] = beta_vals
+                se_out[good_idx] = se_vals
+                z_out[good_idx] = z_vals
+                p_out[good_idx] = p_vals
 
-        invalid_conv = conv_idx[~valid]
-        fallback_idx.extend(invalid_conv.tolist())
+            if np.any(~valid):
+                fallback_idx.extend(cand_idx[~valid].tolist())
 
     seen_fallback: Set[int] = set()
     for idx in fallback_idx:
@@ -720,7 +1115,6 @@ def _fit_logistic_batch_with_covariates(
             errcode_out[idx] = "NONCONVERGENCE"
 
     return beta_out, se_out, z_out, p_out, test_out, errcode_out
-
 
 
 def _odds_ratio_batch(beta: np.ndarray) -> np.ndarray:

@@ -34,6 +34,7 @@ from ._association import (
     _odds_ratio_batch,
     _open_tsv_for_write,
     _prepare_fwl,
+    _prepare_logistic_covar_state,
     _read_sample_list,
     _resolve_output_path,
 )
@@ -790,6 +791,7 @@ def run_gwas(
     y_centered: Optional[np.ndarray] = None
     syy_total = 0.0
     case_idx: Optional[np.ndarray] = None
+    logistic_cov_state = None
     if trait_is_quantitative:
         y_f64 = y_aligned.astype(np.float64, copy=False)
         if covariates_present:
@@ -806,6 +808,7 @@ def run_gwas(
         y_binary = y_aligned.astype(np.int64, copy=False)
         if covariates_present:
             covar_f64 = covar_aligned.astype(np.float64, copy=False)
+            logistic_cov_state = _prepare_logistic_covar_state(y_binary, covar_f64)
         else:
             case_idx = np.flatnonzero(y_binary != 0)
 
@@ -943,6 +946,7 @@ def run_gwas(
                             dosage_batch,
                             y_binary,
                             covar_f64,
+                            precomputed=logistic_cov_state,
                         )
                     else:
                         n_counts_batch, c_counts_batch = _compute_group_counts_batch(

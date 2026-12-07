@@ -1208,3 +1208,152 @@ def test_run_gwas_preserves_int64_chrom_dtype_and_large_mean_linear_precision(tm
     )
     assert res_mix["#CHROM"].dtype == object
 
+
+def test_run_gwas_logistic_with_covariates_large_effect_and_firth_fallback(tmp_path: Path):
+    rng = np.random.default_rng(9104)
+    n_samples, n_variants = 240, 18
+    sample_ids = [f"S{i:04d}" for i in range(n_samples)]
+    covar = rng.normal(size=(n_samples, 3)).astype(np.float64)
+    dosage = rng.integers(0, 3, size=(n_variants, n_samples), dtype=np.uint8)
+    dosage[0, :] = 0  # monomorphic -> NO_VARIATION
+
+    # Generate binary trait with strong effect on variant 1 so |delta0| > 0.5 exercises damped path
+    linpred = -0.3 + 0.6 * covar[:, 0] - 0.4 * covar[:, 1] + 1.8 * dosage[1].astype(np.float64)
+    y_bin = (rng.random(n_samples) < expit(linpred)).astype(np.int8)
+    # Quasi-complete separation on variant 2 -> FIRTH fallback
+    dosage[2, :] = 0
+    dosage[2, np.flatnonzero(y_bin == 1)[:4]] = 1
+
+    snpobj = _make_snpobj_from_dosage(
+        sample_ids=sample_ids,
+        dosage=dosage,
+        chromosomes=["1"] * n_variants,
+        positions=list(range(100, 100 + n_variants * 10, 10)),
+        variant_ids=[f"rs{i}" for i in range(n_variants)],
+        refs=["A"] * n_variants,
+        alts=["G"] * n_variants,
+    )
+    phe_obj = PhenotypeObject(samples=sample_ids, values=y_bin, phenotype_name="bin", quantitative=False)
+    cov_obj = CovariateObject(samples=sample_ids, covariate_names=["C1", "C2", "C3"], values=covar)
+
+    out_tsv = tmp_path / "log_cov.tsv.gz"
+    res = run_gwas(
+        phe_path=phe_obj,
+        snp_path=snpobj,
+        results_path=out_tsv,
+        covar=cov_obj,
+        batch_size=7,
+        ci=0.95,
+        adjust=True,
+    )
+    from_disk = pd.read_csv(out_tsv, sep="\t")
+    assert res.loc[0, "ERRCODE"] == "NO_VARIATION"
+    assert np.isnan(float(res.loc[0, "BETA"]))
+    assert res.loc[2, "TEST"] == "FIRTH"
+    assert np.isfinite(float(res.loc[2, "BETA"]))
+
+    # Check standard converged variants (including strong-effect variant 1) against BFGS MLE
+    x_cov = np.column_stack([np.ones(n_samples), np.zeros(n_samples), covar])
+    for vidx in [1, 3, 7, 12]:
+        assert res.loc[vidx, "TEST"] == "ADD"
+        x_v = x_cov.copy()
+        x_v[:, 1] = dosage[vidx].astype(np.float64)
+        y_f = y_bin.astype(np.float64)
+        opt = minimize(
+            lambda b: float(np.sum(np.logaddexp(0.0, x_v @ b) - y_f * (x_v @ b))),
+            np.zeros(x_v.shape[1]),
+            jac=lambda b: x_v.T @ (expit(x_v @ b) - y_f),
+            hess=lambda b: x_v.T @ (x_v * (expit(x_v @ b) * expit(-x_v @ b))[:, None]),
+            method="Newton-CG",
+            options={"xtol": 1e-11, "maxiter": 200},
+        )
+        assert opt.success
+        mu = expit(x_v @ opt.x)
+        se_ref = float(np.sqrt(np.linalg.inv(x_v.T @ (x_v * (mu * (1.0 - mu))[:, None]))[1, 1]))
+        np.testing.assert_allclose(float(res.loc[vidx, "BETA"]), float(opt.x[1]), rtol=1e-7, atol=1e-9)
+        np.testing.assert_allclose(float(res.loc[vidx, "LOG(OR)_SE"]), se_ref, rtol=1e-7, atol=1e-9)
+
+    for col in ("BETA", "OR", "LOG(OR)_SE", "Z_STAT", "P", "BONF", "FDR_BH"):
+        np.testing.assert_allclose(
+            pd.to_numeric(res[col], errors="coerce").to_numpy(),
+            pd.to_numeric(from_disk[col], errors="coerce").to_numpy(),
+            rtol=1e-12,
+            atol=1e-14,
+            equal_nan=True,
+        )
+
+
+def test_run_gwas_logistic_covar_rare_imbalanced_and_batch_size_invariance(tmp_path: Path):
+    rng = np.random.default_rng(7)
+    n_samples, n_variants = 400, 90
+    sample_ids = [f"S{i:04d}" for i in range(n_samples)]
+    # Mix large-offset unstandardized covariates with strong high-leverage predictors on an imbalanced trait
+    covar = np.column_stack(
+        [
+            1e4 + rng.standard_normal(n_samples),
+            rng.standard_normal(n_samples),
+            rng.standard_normal(n_samples),
+        ]
+    )
+    linpred = -2.8 + 8.0 * covar[:, 1] - 5.0 * covar[:, 2]
+    y_bin = (rng.random(n_samples) < expit(np.clip(linpred, -30.0, 30.0))).astype(np.int8)
+
+    dosage = rng.binomial(2, rng.uniform(0.002, 0.025, size=(n_variants, 1)), size=(n_variants, n_samples)).astype(
+        np.uint8
+    )
+    dosage[0, :] = 0  # monomorphic
+
+    snpobj = _make_snpobj_from_dosage(
+        sample_ids=sample_ids,
+        dosage=dosage,
+        chromosomes=["1"] * n_variants,
+        positions=list(range(1000, 1000 + 10 * n_variants, 10)),
+        variant_ids=[f"rs{i}" for i in range(n_variants)],
+        refs=["A"] * n_variants,
+        alts=["G"] * n_variants,
+    )
+    phe_obj = PhenotypeObject(samples=sample_ids, values=y_bin, phenotype_name="bin", quantitative=False)
+    cov_obj = CovariateObject(samples=sample_ids, covariate_names=["OFFSET", "C1", "C2"], values=covar)
+
+    res_full = run_gwas(
+        phe_path=phe_obj,
+        snp_path=snpobj,
+        results_path=tmp_path / "bs_full.tsv.gz",
+        covar=cov_obj,
+        batch_size=256,
+    )
+    res_bs7 = run_gwas(
+        phe_path=phe_obj,
+        snp_path=snpobj,
+        results_path=tmp_path / "bs_7.tsv.gz",
+        covar=cov_obj,
+        batch_size=7,
+    )
+    res_bs1 = run_gwas(
+        phe_path=phe_obj,
+        snp_path=snpobj,
+        results_path=tmp_path / "bs_1.tsv.gz",
+        covar=cov_obj,
+        batch_size=1,
+    )
+
+    assert res_full["#CHROM"].dtype == np.int64
+    add_rows = res_full[(res_full["TEST"] == "ADD") & (res_full["ERRCODE"] == ".")]
+    assert len(add_rows) > 0
+    assert (res_full["TEST"] == "FIRTH").sum() > 0
+    # Standard logistic must never claim convergence with runaway |BETA| or singular SE
+    assert np.all(np.abs(add_rows["BETA"].to_numpy(dtype=np.float64)) <= 15.0)
+    assert np.all(add_rows["LOG(OR)_SE"].to_numpy(dtype=np.float64) <= 10.0)
+
+    num_cols = ["BETA", "OR", "LOG(OR)_SE", "Z_STAT", "P"]
+    for other in (res_bs7, res_bs1):
+        assert other["#CHROM"].dtype == np.int64
+        pd.testing.assert_series_equal(res_full["TEST"], other["TEST"], check_names=False)
+        pd.testing.assert_series_equal(res_full["ERRCODE"], other["ERRCODE"], check_names=False)
+        np.testing.assert_allclose(
+            res_full[num_cols].to_numpy(dtype=np.float64),
+            other[num_cols].to_numpy(dtype=np.float64),
+            rtol=1e-10,
+            atol=1e-12,
+            equal_nan=True,
+        )

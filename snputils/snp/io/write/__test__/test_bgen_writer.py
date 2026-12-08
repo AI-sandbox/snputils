@@ -467,3 +467,26 @@ def test_bgen_reader_rejects_unphased_probabilities_in_phased_mode(tmp_path):
 
     with pytest.raises(ValueError, match="requires phased probabilities"):
         BGENReader(path).read(genotype_mode="phased")
+
+
+def test_mixed_ploidy_bgen_dosages_use_observed_chromosome_counts(tmp_path):
+    from snputils.stats import allele_freq_stream
+
+    # One ALT haploid, one ALT/ALT diploid, and one uncalled sample.
+    source = SNPObject(
+        samples=np.array(["haploid", "diploid", "uncalled"]), variants_pos=np.array([1]),
+        variants_chrom=np.array(["X"]), variants_ref=np.array(["A"]), variants_alt=np.array(["G"]),
+        calldata_gp=np.array([[[0, 1, np.nan], [0, 0, 1], [np.nan, np.nan, np.nan]]], dtype=np.float32),
+    )
+    path = tmp_path / "mixed.bgen"
+    BGENWriter(source, path).write()
+    reader = BGENReader(path)
+    probabilities = reader.read()
+    np.testing.assert_allclose(probabilities.dosage("REF"), [[0, 0, np.nan]], equal_nan=True)
+    for obj in (reader.read(genotype_mode="dosage"), probabilities.to_dosage()):
+        for freq, called in (obj.allele_freq(return_counts=True), allele_freq_stream(obj, return_counts=True)):
+            np.testing.assert_array_equal(called, [3])
+            np.testing.assert_array_equal(freq, [1.0])
+        np.testing.assert_array_equal(obj.maf(), [0])
+        np.testing.assert_allclose(obj.dosage(0), [[0, 0, np.nan]], equal_nan=True)
+        np.testing.assert_array_equal(obj.allele_counts(), [3])

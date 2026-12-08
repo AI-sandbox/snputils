@@ -1464,3 +1464,57 @@ def test_run_gwas_logistic_covar_rare_imbalanced_and_batch_size_invariance(tmp_p
             atol=1e-12,
             equal_nan=True,
         )
+
+
+@pytest.mark.parametrize("duplicate_variable", [False, True])
+def test_quantitative_gwas_uses_effective_covariate_rank(tmp_path, duplicate_variable):
+    g = np.resize([0, 1], 40)
+    g[0] = 2
+    y = -g + 0.1 * np.sin(np.arange(len(g)))
+    y[0] = 15
+    names = np.array([f"s{i}" for i in range(len(g))])
+    batch = np.r_[np.ones(len(g)), 2]
+    # The second batch disappears at the phenotype/genotype intersection.
+    cov = batch[:, None]
+    reference = stats.linregress(g, y)
+    expected = [reference.slope, reference.stderr, reference.pvalue]
+    if duplicate_variable:
+        age = np.arange(len(batch))
+        cov = np.column_stack([batch, age, 2 * age + 10])
+        design = np.column_stack([np.ones(len(g)), age[:-1], g])
+        beta = np.linalg.lstsq(design, y, rcond=None)[0]
+        df = len(g) - 3
+        se = np.sqrt(np.sum((y - design @ beta) ** 2) / df * np.linalg.inv(design.T @ design)[-1, -1])
+        expected = [beta[-1], se, 2 * stats.t.sf(abs(beta[-1] / se), df)]
+    cov_obj = CovariateObject(samples=[*names, "extra"], values=cov,
+                              covariate_names=[f"c{i}" for i in range(cov.shape[1])])
+    row = run_gwas(PhenotypeObject(names, y, quantitative=True), SNPObject(samples=names, genotypes=g[None, :]),
+                   covar=cov_obj, results_path=tmp_path / "rank.tsv").iloc[0]
+    assert row.ERRCODE == "."
+    np.testing.assert_allclose([row.BETA, row.SE, row.P], expected, rtol=1e-10)
+
+
+@pytest.mark.parametrize("control, case", [(1, 2), (0, 1)])
+def test_binary_gwas_excludes_missing_code_before_trait_inference(tmp_path, control, case):
+    g = np.repeat([0, 1, 2], 100)
+    y = np.repeat([control, case, control, case, control, case, -9], [80, 20, 50, 50, 10, 40, 50])
+    names = np.array([f"s{i}" for i in range(len(y))])
+    obj = SNPObject(samples=names, genotypes=g[None, :])
+    path = tmp_path / "traits.phe"
+    pd.DataFrame({"IID": names, "trait": y}).to_csv(path, sep="\t", index=False)
+    row = run_gwas(path, obj, phe_id="trait", results_path=tmp_path / "binary.tsv").iloc[0]
+    assert row.TEST == "ADD" and row.OBS_CT == 250
+    assert row.OR == pytest.approx(4.0)
+    forced = run_gwas(path, obj, phe_id="trait", quantitative=True, results_path=tmp_path / "linear.tsv").iloc[0]
+    assert forced.TEST == "LINEAR" and forced.OBS_CT == 300
+    assert forced.BETA == pytest.approx(stats.linregress(g, y).slope)
+
+
+def test_quantitative_gwas_rejects_genotype_in_covariate_span(tmp_path):
+    g = np.resize([0, 1, 2], 40)
+    samples = np.array([f"s{i}" for i in range(len(g))])
+    phe = PhenotypeObject(samples, np.sin(np.arange(len(g))), quantitative=True)
+    cov = CovariateObject(samples=samples, values=np.column_stack([g, g]), covariate_names=["c1", "c2"])
+    row = run_gwas(phe, SNPObject(genotypes=g[None, :], samples=samples), covar=cov,
+                   results_path=tmp_path / "collinear.tsv").iloc[0]
+    assert row.ERRCODE == "NO_VARIATION" and np.isnan(row.BETA) and np.isnan(row.P)

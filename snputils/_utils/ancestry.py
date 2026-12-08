@@ -59,3 +59,48 @@ def known_lai_values(lai: np.ndarray) -> np.ndarray:
     if np.issubdtype(values.dtype, np.unsignedinteger):
         return values
     return values[known_lai_mask(values)]
+
+
+def identifier_strings(identifiers, label):
+    """Normalize byte and text identifiers without turning nulls into names."""
+    import pandas as pd
+
+    if np.ma.is_masked(identifiers) or any(value is np.ma.masked or pd.isna(value) for value in identifiers):
+        raise ValueError(f"Provide nonmissing {label} identifiers.")
+    names = tuple(value.decode() if isinstance(value, bytes) else str(value) for value in identifiers)
+    if any(name.strip() in {"", "."} for name in names):
+        raise ValueError(f"Provide nonmissing {label} identifiers.")
+    return names
+
+
+def align_lai_columns(lai, haplotypes, lai_names, samples):
+    """Select and order ancestry columns by genotype sample and phase."""
+    lai = np.asanyarray(lai)
+    if haplotypes is None:
+        if lai_names is None and samples is None:
+            return lai
+        if lai_names is None:
+            raise ValueError("LAI sample identifiers are required for named genotype samples.")
+        lai_names = identifier_strings(lai_names, "LAI sample")
+        # With sample identifiers alone, columns follow diploid phase order.
+        haplotypes = [f"{name}.{phase}" for name in lai_names for phase in (0, 1)]
+    else:
+        haplotypes = identifier_strings(haplotypes, "LAI haplotype")
+    if samples is None:
+        raise ValueError("Genotype sample identifiers are required for named ancestry columns.")
+    samples = identifier_strings(samples, "sample")
+    if len(samples) != len(set(samples)):
+        raise ValueError("Genotype sample identifiers must be unique.")
+    expected = [f"{name}.{phase}" for name in samples for phase in (0, 1)]
+    if len(haplotypes) != lai.shape[1]:
+        raise ValueError("Haplotype identifiers do not match the ancestry columns.")
+    if np.array_equal(haplotypes, expected):
+        return lai
+    by_haplotype = {name: i for i, name in enumerate(haplotypes)}
+    if len(by_haplotype) != len(haplotypes):
+        raise ValueError("LAI haplotype identifiers must be unique.")
+    try:
+        order = [by_haplotype[name] for name in expected]
+    except KeyError as exc:
+        raise ValueError(f"Missing ancestry for sample haplotype {exc.args[0]!r}.") from exc
+    return lai[:, order]

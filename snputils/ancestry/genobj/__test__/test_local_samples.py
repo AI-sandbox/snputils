@@ -115,3 +115,16 @@ def test_convert_to_snp_level_honors_falsey_single_value_overrides():
     np.testing.assert_array_equal(converted.variants_filter_pass, np.array([False]))
     np.testing.assert_array_equal(converted.variants_qual, np.array([0.0]))
     np.testing.assert_array_equal(converted.calldata_lai, np.array([[[0, 1]]]))
+
+
+def test_convert_named_genotypes_selects_samples_and_orders_each_phase():
+    lai = LocalAncestryObject(
+        haplotypes=["B.1", "A.0", "B.0", "A.1"], lai=np.array([[3, 1, 2, 0]]),
+        chromosomes=np.array(["1"]), physical_pos=np.array([[1, 10]]),
+    )
+    snp = SNPObject(samples=np.array(["B"]), genotypes=np.zeros((1, 1, 2)),
+                    variants_chrom=np.array(["1"]), variants_pos=np.array([2]))
+    np.testing.assert_array_equal(lai.convert_to_snp_level(snp).calldata_lai, [[[2, 3]]])
+    snp.samples = np.array(["C"])
+    with np.testing.assert_raises_regex(ValueError, "Missing ancestry"):
+        lai.convert_to_snp_level(snp)

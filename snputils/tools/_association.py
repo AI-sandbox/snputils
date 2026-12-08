@@ -266,19 +266,25 @@ def _prepare_fwl(y: np.ndarray, covar_matrix: np.ndarray) -> Tuple[np.ndarray, n
     if y.shape[0] != n_samples:
         raise ValueError("Phenotype and covariate sample counts do not match.")
 
-    intercept = np.ones((n_samples, 1), dtype=np.float64)
-    c_aug = np.concatenate([intercept, covar_matrix.astype(np.float64, copy=False)], axis=1)
-    q, _ = np.linalg.qr(c_aug, mode="reduced")
-    y_f64 = y.astype(np.float64, copy=False)
-    y_resid = y_f64 - q @ (q.T @ y_f64)
-    return y_resid, q
+    # Center first so a redundant intercept or a constant cohort covariate
+    # contributes no direction. Scale columns before testing numerical rank.
+    centered = covar_matrix.astype(np.float64) - covar_matrix[0]
+    centered -= centered.mean(axis=0)
+    scales = np.linalg.norm(centered, axis=0)
+    variable = scales > 0
+    u, singular, _ = np.linalg.svd(centered[:, variable] / scales[variable], full_matrices=False)
+    tolerance = singular.max(initial=0) * max(centered.shape) * np.finfo(float).eps
+    intercept = np.full((n_samples, 1), 1 / np.sqrt(n_samples))
+    q = np.column_stack((intercept, u[:, singular > tolerance]))
+    y_centered = y.astype(np.float64) - y[0]
+    y_centered -= y_centered.mean()
+    return y_centered - q @ (q.T @ y_centered), q
 
 
 def _fit_linear_batch_with_covariates(
     dosage_batch: np.ndarray,
     y_resid: np.ndarray,
     q: np.ndarray,
-    n_covar: int,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     W, n_samples = dosage_batch.shape
 
@@ -288,7 +294,7 @@ def _fit_linear_batch_with_covariates(
     p_out = np.full(W, np.nan, dtype=np.float64)
     errcode_out = np.full(W, ".", dtype=object)
 
-    df = float(n_samples - (2 + int(n_covar)))
+    df = float(n_samples - q.shape[1] - 1)
     if df <= 0.0:
         errcode_out[:] = "NO_OBS"
         return beta_out, se_out, t_out, p_out, errcode_out
@@ -297,8 +303,13 @@ def _fit_linear_batch_with_covariates(
     projected = dosage_f64 @ q
     dosage_sq_sum = np.einsum("ij,ij->i", dosage_f64, dosage_f64)
     sxx = dosage_sq_sum - np.einsum("ij,ij->i", projected, projected)
-    sxx = np.maximum(sxx, 0.0)
-    no_var = sxx <= 0.0
+    # Near dependence, subtracting projected sums of squares loses precision.
+    # Form the residual directly for these variants and reject unidentifiable effects.
+    roundoff = max(q.shape) * np.finfo(float).eps
+    for i in np.flatnonzero(sxx <= roundoff * dosage_sq_sum):
+        residual = dosage_f64[i] - q @ projected[i]
+        sxx[i] = residual @ residual
+    no_var = sxx <= roundoff**2 * dosage_sq_sum
     errcode_out[no_var] = "NO_VARIATION"
 
     can_fit = ~no_var

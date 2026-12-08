@@ -178,14 +178,10 @@ class MSPReader(LAIBaseReader):
             hap_indices[1::2] = 2 * sample_indices + 1
             hap_col_indices = (first_lai_col_indx + hap_indices).astype(np.int64).tolist()
 
+        selected_haplotypes = [header[i] for i in hap_col_indices]
         n_selected_haps = len(hap_col_indices)
         n_total_haps = len(metadata.haplotypes)
-        all_haps_selected = (
-            n_selected_haps == n_total_haps
-            and n_selected_haps > 0
-            and hap_col_indices[0] == first_lai_col_indx
-            and hap_col_indices[-1] == (len(header) - 1)
-        )
+        all_haps_selected = hap_col_indices == list(range(first_lai_col_indx, len(header)))
 
         # Pre-compute relative indices for the sample-subset path so the
         # inner loop can use np.fromstring (C-level) + numpy fancy indexing
@@ -254,6 +250,7 @@ class MSPReader(LAIBaseReader):
                         "window_indexes": window_indexes,
                         "chromosomes": chromosomes_chunk,
                         "physical_pos": physical_pos_chunk,
+                        "haplotypes": selected_haplotypes,
                         "lai": lai_chunk,
                     }
 
@@ -276,6 +273,7 @@ class MSPReader(LAIBaseReader):
                     if physical_pos_chunk is not None
                     else None
                 ),
+                "haplotypes": selected_haplotypes,
                 "lai": lai_chunk[:row_in_chunk],
             }
 

@@ -134,6 +134,7 @@ class FLAREReader(LAIBaseReader):
             raise ValueError("chunk_size must be >= 1.")
 
         selected_samples = self._sample_indices_to_columns(len(metadata.samples), sample_indices)
+        selected_haplotypes = [metadata.haplotypes[2 * i + phase] for i in selected_samples for phase in (0, 1)]
         n_selected_haps = int(selected_samples.size * 2)
 
         row_in_chunk = 0
@@ -187,6 +188,7 @@ class FLAREReader(LAIBaseReader):
                         "window_indexes": np.arange(window_start, window_start + row_in_chunk, dtype=np.int64),
                         "chromosomes": chromosomes_chunk,
                         "physical_pos": physical_pos_chunk,
+                        "haplotypes": selected_haplotypes,
                         "lai": lai_chunk,
                     }
                     window_start += row_in_chunk
@@ -200,6 +202,7 @@ class FLAREReader(LAIBaseReader):
                 "window_indexes": np.arange(window_start, window_start + row_in_chunk, dtype=np.int64),
                 "chromosomes": chromosomes_chunk[:row_in_chunk],
                 "physical_pos": physical_pos_chunk[:row_in_chunk],
+                "haplotypes": selected_haplotypes,
                 "lai": lai_chunk[:row_in_chunk],
             }
 

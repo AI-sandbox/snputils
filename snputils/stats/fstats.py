@@ -189,64 +189,32 @@ def _weighted_jackknife_ratio_from_block_sums(
     num_block_sums: np.ndarray,
     den_block_sums: np.ndarray,
     block_lengths: np.ndarray,
-    *,
-    denominator_est_threshold: float = 1e-6,
 ) -> BlockJackknifeResult:
-    """
-    Compute a weighted delete-one block jackknife for a ratio of block means.
-    """
-    num_block_sums = np.asarray(num_block_sums, dtype=float)
-    den_block_sums = np.asarray(den_block_sums, dtype=float)
-    block_lengths = np.asarray(block_lengths, dtype=float)
+    """Ratio of sums with a weighted delete-one-block jackknife standard error."""
+    valid = np.isfinite(num_block_sums) & np.isfinite(den_block_sums) & (block_lengths > 0)
+    num = np.asarray(num_block_sums, dtype=float)[valid]
+    den = np.asarray(den_block_sums, dtype=float)[valid]
+    weights = np.asarray(block_lengths, dtype=float)[valid]
+    n_blocks = len(weights)
+    n_snps = int(weights.sum())
+    total_den = den.sum()
+    if total_den == 0:
+        return BlockJackknifeResult(np.nan, np.nan, np.nan, np.nan, n_blocks, n_snps)
 
-    with np.errstate(divide="ignore", invalid="ignore"):
-        num_blocks = num_block_sums / block_lengths
-        den_blocks = den_block_sums / block_lengths
+    total_num = num.sum()
+    est = total_num / total_den
+    remaining_den = total_den - den
+    if n_blocks < 2 or np.any(remaining_den == 0):
+        return BlockJackknifeResult(est, np.nan, np.nan, np.nan, n_blocks, n_snps)
 
-    valid = (
-        np.isfinite(num_blocks)
-        & np.isfinite(den_blocks)
-        & np.isfinite(block_lengths)
-        & (block_lengths > 0)
-        & (np.abs(den_blocks) >= denominator_est_threshold)
-    )
-    if not np.any(valid):
-        return BlockJackknifeResult(float("nan"), float("nan"), float("nan"), float("nan"), 0, 0)
-
-    num_b = num_blocks[valid]
-    den_b = den_blocks[valid]
-    weights = block_lengths[valid]
-    n_snps = int(np.sum(weights))
-    nb = int(weights.size)
-
-    weight_sum = float(np.sum(weights))
-    tot_num = float(np.sum(num_b * weights) / weight_sum)
-    tot_den = float(np.sum(den_b * weights) / weight_sum)
-    if tot_den == 0:
-        return BlockJackknifeResult(float("nan"), float("nan"), float("nan"), float("nan"), nb, n_snps)
-
-    tot = tot_num / tot_den
-    rel = weights / weight_sum
-    with np.errstate(divide="ignore", invalid="ignore"):
-        loo_num = (tot_num - num_b * rel) / (1.0 - rel)
-        loo_den = (tot_den - den_b * rel) / (1.0 - rel)
-        loo_ratio = loo_num / loo_den
-
-    finite = np.isfinite(loo_ratio)
-    if not np.any(finite):
-        return BlockJackknifeResult(tot, 0.0, float("nan"), float("nan"), nb, n_snps)
-
-    loo_ratio = loo_ratio[finite]
-    weights = weights[finite]
-    nb2 = int(weights.size)
-    weight_sum = float(np.sum(weights))
-    est = float(np.mean(tot - loo_ratio) * nb2 + np.sum(loo_ratio * weights) / weight_sum)
-    h = weight_sum / weights
-    tau = h * tot - (h - 1.0) * loo_ratio
-    se = float(np.sqrt(np.mean((tau - est) ** 2 / (h - 1.0))))
-    z = float(est / se) if se > 0 else float("nan")
-    p = float(math.erfc(abs(z) / math.sqrt(2))) if np.isfinite(z) else float("nan")
-    return BlockJackknifeResult(est, se, z, p, nb2, n_snps)
+    loo = (total_num - num) / remaining_den
+    h = n_snps / weights
+    pseudo = h * est - (h - 1) * loo
+    center = np.average(pseudo, weights=weights)
+    se = float(np.sqrt(np.mean((pseudo - center) ** 2 / (h - 1))))
+    z = est / se if se > 0 else np.nan
+    p = math.erfc(abs(z) / math.sqrt(2)) if np.isfinite(z) else np.nan
+    return BlockJackknifeResult(est, se, z, p, n_blocks, n_snps)
 
 
 def _aggregate_to_pop_allele_freq(
@@ -266,11 +234,8 @@ def _aggregate_to_pop_allele_freq(
         if snpobj is not None and getattr(snpobj, "calldata_lai", None) is not None:
             calldata_lai = snpobj.calldata_lai
         elif laiobj is not None:
-            try:
-                converted_lai = laiobj.convert_to_snp_level(snpobject=snpobj, lai_format="3D")
-                calldata_lai = getattr(converted_lai, "calldata_lai", None)
-            except Exception:
-                calldata_lai = None
+            converted_lai = laiobj.convert_to_snp_level(snpobject=snpobj, lai_format="3D")
+            calldata_lai = converted_lai.calldata_lai
 
         if calldata_lai is None:
             raise ValueError(
@@ -281,6 +246,7 @@ def _aggregate_to_pop_allele_freq(
     afs, counts, pops = aggregate_pop_allele_freq(
         genotypes=genotypes,
         sample_labels=sample_labels,
+        calldata_ploidy=None if snpobj is None else snpobj.calldata_ploidy,
         alternate_alleles=None if snpobj is None else snpobj.variants_alt,
         ancestry=ancestry,
         calldata_lai=calldata_lai,
@@ -391,6 +357,8 @@ def _prepare_weir_cockerham_inputs(
         raise ValueError("method='weir_cockerham' does not support infinite genotype values.")
 
     missing = np.isnan(genotypes) | (genotypes < 0)
+    if data.calldata_ploidy is not None and np.any(data.calldata_ploidy[~missing] != 2):
+        raise ValueError("method='weir_cockerham' requires diploid genotypes.")
     present_values = genotypes[~missing]
     if genotypes.ndim == 3:
         if present_values.size and not np.all(np.isin(present_values, (0, 1))):
@@ -1231,7 +1199,9 @@ def f4_ratio(
     pseudohaploid: Union[bool, int] = False,
 ) -> pd.DataFrame:
     """
-    Compute f4-ratio statistics as ratio of two f4-statistics with block-jackknife SE.
+    Compute the ratio of full-data f4 sums over jointly observed sites.
+    The weighted block jackknife estimates the standard error. A zero denominator
+    after removing any block leaves the standard error undefined.
 
     Args:
         num: Sequence of quadruples (a, b, c, d) for numerator f4(a, b; c, d)

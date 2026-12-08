@@ -1,5 +1,6 @@
 from __future__ import annotations
 from collections.abc import Mapping
+from decimal import Decimal, InvalidOperation
 import logging
 import operator
 from pathlib import Path
@@ -30,6 +31,51 @@ def _is_missing_variant_id(value: Any) -> bool:
     if isinstance(value, (float, np.floating)) and np.isnan(value):
         return True
     return str(value).strip() in {"", "."}
+
+
+def _flipped_variant_info(info, dropped):
+    """Reorient standard biallelic fields, preserving their original cohort."""
+    if isinstance(info, bytes):
+        info = info.decode()
+    if isinstance(info, Mapping):
+        fields = dict(info)
+    elif info is None or str(info) in {"", "."}:
+        return info
+    else:
+        fields = {}
+        for item in str(info).split(";"):
+            key, sep, value = item.partition("=")
+            fields[key] = value if sep else None
+
+    result = {}
+    for key, value in fields.items():
+        if key in {"AN", "DP", "NS", "DB", "H2", "H3", "1000G", "R2", "DR2"}:
+            result[key] = value
+        elif key in {"AC", "AF"}:
+            if isinstance(value, str) and value == ".":
+                result[key] = "."
+                continue
+            try:
+                if key == "AC":
+                    count, total = int(value), int(fields["AN"])
+                    if 0 <= count <= total:
+                        result[key] = total - count
+                        continue
+                else:
+                    frequency = Decimal(str(value))
+                    if frequency.is_finite() and 0 <= frequency <= 1:
+                        result[key] = str(1 - frequency)
+                        continue
+            except (TypeError, ValueError, KeyError, InvalidOperation):
+                pass
+            dropped.add(key)
+        else:
+            # SNPObject has no INFO header schema to reorient custom annotations.
+            dropped.add(key)
+
+    if isinstance(info, Mapping):
+        return result
+    return ";".join(key if value is None else f"{key}={value}" for key, value in result.items()) or "."
 
 
 def _paired_common_indices(
@@ -912,29 +958,36 @@ class SNPObject:
         rejected because a single dosage value cannot identify the counted ALT allele.
 
         Args:
-            allele: Allele to dosage. Currently only ``"ALT"`` or ``1`` is
-                supported for BGEN probability data.
+            allele: Count ALT (1) or REF (0). Missing calls retain their missing value.
 
         Returns:
             A float32 dosage matrix.
         """
+        selector = allele.upper() if isinstance(allele, str) else allele
+        if selector not in ("REF", "ALT", 0, 1):
+            raise ValueError("allele must be REF, ALT, 0, or 1.")
+        reference = selector in ("REF", 0)
         if self.calldata_gp is not None:
-            return self._bgen_alt_dosage(allele=allele)
+            dosage, ploidy = self._bgen_alt_dosage(with_ploidy=reference)
+        else:
+            if self.genotypes is None:
+                raise ValueError("SNPObject requires either `calldata_gp` or `genotypes` to compute dosage.")
+            gt = np.asarray(self.genotypes)
+            if gt.ndim not in (2, 3):
+                raise ValueError("`genotypes` must be a 2D dosage or 3D allele-call array.")
+            validate_biallelic_hard_calls(
+                gt if gt.ndim == 3 else np.empty(0, dtype=np.int8), alternate_alleles=self.variants_alt
+            )
+            if gt.ndim == 2:
+                dosage = gt.astype(np.float32, copy=True)
+            else:
+                dosage = sum_diploid_genotypes(gt.astype(np.uint8) if gt.dtype == bool else gt,
+                                              dtype=np.float32, missing_value=-1.0)
+            ploidy = self.calldata_ploidy
 
-        if self.genotypes is None:
-            raise ValueError("SNPObject requires either `calldata_gp` or `genotypes` to compute dosage.")
-
-        gt = np.asarray(self.genotypes)
-        validate_biallelic_hard_calls(
-            np.empty(0, dtype=np.int8),
-            alternate_alleles=self.variants_alt,
-        )
-        if gt.ndim == 2:
-            return gt.astype(np.float32, copy=True)
-        if gt.ndim == 3:
-            validate_biallelic_hard_calls(gt)
-            return sum_diploid_genotypes(gt, dtype=np.float32, missing_value=-1.0)
-        raise ValueError("`genotypes` must be a 2D dosage array or 3D allele-call array.")
+        if reference:
+            np.subtract(2 if ploidy is None else ploidy, dosage, out=dosage, where=dosage >= 0)
+        return dosage
 
     def to_dosage(self, inplace: bool = False) -> Optional['SNPObject']:
         """
@@ -948,22 +1001,14 @@ class SNPObject:
             inplace: If True, modifies ``self`` and returns None. If False,
                 returns a copy with ``genotypes`` set to dosages.
         """
-        dosage = self.dosage()
-        if inplace:
-            self.genotypes = dosage
-            return None
+        target = self if inplace else self.copy()
+        if self.calldata_gp is None:
+            target.genotypes = self.dosage()
+        else:
+            target.genotypes, target.calldata_ploidy = self._bgen_alt_dosage(with_ploidy=True)
+        return None if inplace else target
 
-        snpobj = self.copy()
-        snpobj.genotypes = dosage
-        return snpobj
-
-    def _bgen_alt_dosage(self, allele: Union[str, int] = "ALT") -> np.ndarray:
-        if isinstance(allele, str):
-            if allele.upper() != "ALT":
-                raise NotImplementedError("Only ALT allele dosage is currently supported for BGEN probabilities.")
-        elif int(allele) != 1:
-            raise NotImplementedError("Only allele index 1 (ALT) dosage is currently supported for BGEN probabilities.")
-
+    def _bgen_alt_dosage(self, *, with_ploidy: bool) -> Tuple[np.ndarray, Optional[np.ndarray]]:
         if self.calldata_gp is None:
             raise ValueError("Genotype probability data `calldata_gp` is None.")
 
@@ -983,6 +1028,7 @@ class SNPObject:
 
         n_snps, n_samples, n_probabilities = gp.shape
         dosage = np.empty((n_snps, n_samples), dtype=np.float32)
+        ploidy = None
         weights = np.arange(n_probabilities, dtype=np.float32)
         probability_target = 64_000_000
         chunk_size = max(1, min(n_snps, probability_target // max(1, n_samples * n_probabilities)))
@@ -1013,6 +1059,10 @@ class SNPObject:
                         if np.any(phased):
                             block_dosage[phased] = block[phased, :, 1] + block[phased, :, 3]
                         dosage[start:stop] = block_dosage
+                        if with_ploidy:
+                            if ploidy is None:
+                                ploidy = np.full(dosage.shape, 2, dtype=np.uint8)
+                            ploidy[start:stop] = np.where(phased[:, None], 2, 3)
                     continue
 
             finite = np.isfinite(block)
@@ -1025,13 +1075,14 @@ class SNPObject:
                 )
 
             block_dosage = np.nansum(block * weights, axis=2, dtype=np.float32)
-            if n_probabilities % 2 == 0:
-                phased = np.zeros(block.shape[0], dtype=bool)
+            phased = np.zeros(block.shape[0], dtype=bool)
+            if n_probabilities >= 2:
                 observed = widths > 0
                 even_widths = np.all((widths % 2 == 0) | ~observed, axis=1)
                 even_indices = np.flatnonzero(even_widths)
                 if even_indices.size:
-                    pairs = block[even_indices].reshape(
+                    paired_width = 2 * (n_probabilities // 2)
+                    pairs = block[even_indices, :, :paired_width].reshape(
                         even_indices.size,
                         n_samples,
                         n_probabilities // 2,
@@ -1047,7 +1098,14 @@ class SNPObject:
                     block_dosage[phased] = np.nansum(block[phased, :, 1::2], axis=2, dtype=np.float32)
             block_dosage[widths == 0] = np.nan
             dosage[start:stop] = block_dosage
-        return dosage
+            if with_ploidy:
+                copies = np.where(phased[:, None], widths // 2, widths - 1)
+                copies[widths == 0] = 2
+                if np.any(copies != 2):
+                    if ploidy is None:
+                        ploidy = np.full(dosage.shape, 2, dtype=np.uint8)
+                    ploidy[start:stop] = copies
+        return dosage, ploidy
 
     @staticmethod
     def _bgen_biallelic_rows_look_phased(probabilities: np.ndarray, widths: np.ndarray) -> bool:
@@ -1117,11 +1175,8 @@ class SNPObject:
             if self.calldata_lai is not None:
                 calldata_lai = self.calldata_lai
             elif laiobj is not None:
-                try:
-                    converted_lai = laiobj.convert_to_snp_level(snpobject=self, lai_format="3D")
-                    calldata_lai = getattr(converted_lai, "calldata_lai", None)
-                except Exception:
-                    calldata_lai = None
+                converted_lai = laiobj.convert_to_snp_level(snpobject=self, lai_format="3D")
+                calldata_lai = converted_lai.calldata_lai
 
             if calldata_lai is None:
                 raise ValueError(
@@ -1132,6 +1187,7 @@ class SNPObject:
         afs, counts, pops = aggregate_pop_allele_freq(
             genotypes=gt,
             sample_labels=labels,
+            calldata_ploidy=self.calldata_ploidy,
             alternate_alleles=self.variants_alt,
             ancestry=ancestry,
             calldata_lai=calldata_lai,
@@ -6047,6 +6103,9 @@ class SNPObject:
         allele indexes as `1 - allele`, while preserving missing values.
         Biallelic genotype probabilities are reordered to count the new ALT.
         Dosage flips use recorded per-call ploidy when available, or infer it from probabilities.
+        On flipped rows AF becomes 1 - AF and AC becomes AN - AC. Standard
+        allele-independent fields are retained. A warning identifies INFO tags
+        omitted because their orientation cannot be recovered from the stored INFO.
 
         Args:
             snpobj (SNPObject):
@@ -6154,6 +6213,18 @@ class SNPObject:
             called = np.isfinite(flipped_gt) & (flipped_gt >= 0)
             flipped_gt[called] = (total - flipped_gt)[called]
 
+        info = self.variants_info
+        if info is not None and len(info):
+            info = np.array(info, dtype=object, copy=True)
+            dropped = set()
+            for idx in flip_idx_query:
+                info[idx] = _flipped_variant_info(info[idx], dropped)
+            if dropped:
+                warnings.warn(
+                    "Removed INFO fields from flipped rows with unknown or unavailable allele mapping: "
+                    + ", ".join(sorted(dropped)), stacklevel=2,
+                )
+
         corrected = self if inplace else self.copy()
         # VCF reads can store single-base alleles in fixed-width string arrays.
         # Widen each column before assigning a longer insertion or deletion allele.
@@ -6164,6 +6235,8 @@ class SNPObject:
             labels = labels.astype(dtype, copy=not labels.flags.writeable)
             labels[flip_idx_query] = replacements
             corrected[field] = labels
+        if info is not None and len(info):
+            corrected.variants_info = info
         if flipped_gp is not None:
             corrected.calldata_gp[flip_idx_query] = flipped_gp
         if flipped_gt is not None:

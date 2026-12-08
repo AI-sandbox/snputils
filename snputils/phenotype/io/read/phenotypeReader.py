@@ -41,6 +41,9 @@ class PhenotypeReader(PhenotypeBaseReader):
       - Must include `IID` (optionally preceded by `FID`)
       - Must include one or more phenotype columns after `IID`
       - If multiple phenotype columns are present, select one explicitly
+      - For binary traits, -9 marks a missing phenotype. Automatic detection
+        recognizes this code when the other values use a supported binary encoding.
+        Explicit quantitative mode preserves numeric measurements of -9.
     """
 
     def __init__(self, file: Union[str, Path]) -> None:
@@ -147,6 +150,14 @@ class PhenotypeReader(PhenotypeBaseReader):
                 f"Phenotype column '{target_col}' contains non-numeric or missing values: "
                 f"{bad_examples}"
             )
+
+        observed = values != -9
+        if not observed.all() and quantitative is not True:
+            levels = set(values[observed])
+            if quantitative is False or levels <= {0, 1} or levels <= {1, 2}:
+                iid_series = iid_series[observed]
+                values = values[observed]
+                quantitative = False
 
         phenotype_name = str(target_col).lstrip("#")
         return PhenotypeObject(

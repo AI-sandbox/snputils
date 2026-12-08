@@ -396,6 +396,7 @@ class LANCReader(LAIBaseReader):
             if np.any(selected_samples < 0) or np.any(selected_samples >= n_samples):
                 raise ValueError("sample_indices contain out-of-bounds sample indexes.")
 
+        selected_haplotypes = [metadata.haplotypes[2 * i + phase] for i in selected_samples for phase in (0, 1)]
         n_selected_haps = int(selected_samples.size * 2)
         for start in range(0, metadata.n_windows, int(chunk_size)):
             stop = min(start + int(chunk_size), metadata.n_windows)
@@ -436,6 +437,7 @@ class LANCReader(LAIBaseReader):
                     if metadata.physical_pos is not None
                     else None
                 ),
+                "haplotypes": selected_haplotypes,
                 "lai": lai_chunk,
             }
 

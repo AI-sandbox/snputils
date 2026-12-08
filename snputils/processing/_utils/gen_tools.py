@@ -224,7 +224,7 @@ def process_laiobj(laiobj, snpobj):
                 f"LAI must already be at SNP-level (one entry per SNP)."
             )
         logging.info("LAI already at SNP-level; skipping convert_to_snp_level")
-        return laiobj.lai
+        return laiobj._lai_for_samples(snpobj.samples)
 
     start_time = time.time()
     ancestry_matrix = laiobj.convert_to_snp_level(snpobj, lai_format='2D').calldata_lai

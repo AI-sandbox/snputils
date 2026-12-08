@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+from itertools import chain
 from os import PathLike
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
-from snputils._utils.ancestry import canonical_chromosome, known_lai_mask
-from snputils._utils.allele_freq import _ancestry_mask, _validate_allele_freq_genotypes, aggregate_pop_allele_freq
-from snputils.snp.genobj.snpobj import _is_missing_variant_id
+from snputils._utils.ancestry import align_lai_columns, canonical_chromosome, identifier_strings, known_lai_mask
+from snputils._utils.allele_freq import (
+    _ancestry_mask, _observed_heterozygotes, _pseudohaploid_scan_length,
+    _validate_allele_freq_genotypes, aggregate_pop_allele_freq,
+)
 
 
 def _slice_variant_axis(arr: Any, start: int, stop: int) -> Any:
@@ -41,6 +44,7 @@ def _iter_snpobject_chunks(snpobj: Any, chunk_size: int) -> Iterator[Any]:
             variants_id=_slice_variant_axis(snpobj.variants_id, start, stop),
             variants_pos=_slice_variant_axis(snpobj.variants_pos, start, stop),
             variants_qual=_slice_variant_axis(snpobj.variants_qual, start, stop),
+            calldata_ploidy=_slice_variant_axis(snpobj.calldata_ploidy, start, stop),
             calldata_lai=_slice_variant_axis(snpobj.calldata_lai, start, stop),
             ancestry_map=snpobj.ancestry_map,
         )
@@ -75,6 +79,7 @@ class _IterWindowsLAIMapper:
         self._last_snp_chrom: Optional[str] = None
         self._last_snp_pos: Optional[int] = None
 
+        self._samples = None
         self._n_samples_lai: Optional[int] = None
 
     def _load_next_window_chunk(self) -> bool:
@@ -117,6 +122,8 @@ class _IterWindowsLAIMapper:
                     "LAI `iter_windows` chunks must provide `physical_pos` with shape (n_windows, 2)."
                 )
 
+            if self._samples is not None:
+                lai = align_lai_columns(lai, chunk.get("haplotypes"), chunk.get("samples"), self._samples)
             n_samples_lai = lai.shape[1] // 2
             if self._n_samples_lai is None:
                 self._n_samples_lai = n_samples_lai
@@ -192,12 +199,14 @@ class _IterWindowsLAIMapper:
         variants_chrom: np.ndarray,
         variants_pos: np.ndarray,
         n_samples_expected: int,
+        samples,
     ) -> np.ndarray:
         variants_chrom = np.asarray(variants_chrom)
         variants_pos = np.asarray(variants_pos)
         if variants_chrom.ndim != 1 or variants_pos.ndim != 1 or variants_chrom.shape[0] != variants_pos.shape[0]:
             raise ValueError("`variants_chrom` and `variants_pos` must be 1D arrays with matching length.")
 
+        self._samples = samples
         if self._n_samples_lai is None:
             _ = self._current_window()
         if self._n_samples_lai is None:
@@ -282,6 +291,52 @@ def _coerce_lai_source(
     )
 
 
+def _frequency_chunks_with_lai(chunks, ancestry, lai_object, lai_window_mapper):
+    """Resolve ancestry and verify the sample axis before scanning or counting."""
+    first = True
+    for chunk in chunks:
+        if chunk is None or getattr(chunk, "genotypes", None) is None:
+            continue
+        gt = np.asarray(chunk.genotypes)
+        if gt.ndim not in (2, 3):
+            raise ValueError("'genotypes' must be 2D or 3D array")
+        n_samples = gt.shape[1]
+        sample_ids = None if getattr(chunk, "samples", None) is None else tuple(chunk.samples)
+        if first:
+            expected_count, expected_ids = n_samples, sample_ids
+            first = False
+        elif n_samples != expected_count or sample_ids != expected_ids:
+            raise ValueError("Genotype samples must be aligned across chunks.")
+
+        calldata_lai = getattr(chunk, "calldata_lai", None)
+        if ancestry is not None and calldata_lai is None:
+            if lai_window_mapper is not None:
+                variants_chrom = getattr(chunk, "variants_chrom", None)
+                variants_pos = getattr(chunk, "variants_pos", None)
+                if variants_chrom is None or variants_pos is None:
+                    raise ValueError(
+                        "Ancestry-specific masking with a streaming LAI reader requires "
+                        "`variants_chrom` and `variants_pos` on SNP chunks."
+                    )
+                calldata_lai = lai_window_mapper.map_chunk(
+                    variants_chrom=variants_chrom,
+                    variants_pos=variants_pos,
+                    n_samples_expected=n_samples,
+                    samples=sample_ids,
+                )
+            elif lai_object is not None:
+                converted_lai = lai_object.convert_to_snp_level(snpobject=chunk, lai_format="3D")
+                calldata_lai = converted_lai.calldata_lai
+
+        if ancestry is not None and calldata_lai is None:
+            raise ValueError(
+                "Ancestry-specific masking requires SNP-level LAI "
+                "(provide `calldata_lai` on the chunks or pass `laiobj`)."
+            )
+
+        yield gt, getattr(chunk, "variants_alt", None), getattr(chunk, "calldata_ploidy", None), calldata_lai
+
+
 def allele_freq_stream(
     data: Any,
     *,
@@ -348,8 +403,6 @@ def allele_freq_stream(
     else:
         chunk_iter = iter(data)
 
-    force_diploid_2d = iter_kwargs.get("genotype_mode", "phased") == "dosage"
-
     lai_object = None
     lai_window_mapper: Optional[_IterWindowsLAIMapper] = None
     if ancestry is not None and laiobj is not None:
@@ -359,72 +412,47 @@ def allele_freq_stream(
             lai_iter_kwargs=lai_iter_kwargs,
         )
 
-    labels = None
-    n_samples_ref = None
+    prepared = _frequency_chunks_with_lai(chunk_iter, ancestry, lai_object, lai_window_mapper)
+    # Keep only the detection prefix buffered, including for one-shot readers.
+    pseudo_samples = None
+    if pseudohaploid is not False:
+        remaining = _pseudohaploid_scan_length(pseudohaploid)
+        prefix = []
+        for arrays in prepared:
+            gt, _, ploidy, lai = arrays
+            observed = _observed_heterozygotes(
+                gt[:remaining], None if ploidy is None else ploidy[:remaining],
+                ancestry, None if lai is None else lai[:remaining],
+            )
+            if pseudo_samples is None:
+                pseudo_samples = ~observed
+            else:
+                pseudo_samples &= ~observed
+            remaining -= len(gt)
+            if remaining <= 0:
+                prefix.append(arrays)
+                break
+            # A reader can refill its buffers on the next iteration.
+            prefix.append(tuple(None if arr is None else np.copy(arr) for arr in arrays))
+        prepared = chain(prefix, prepared)
+        del prefix
+
+    labels = sample_labels
     pops_ref: Optional[List[Any]] = None
     afs_parts: List[np.ndarray] = []
     counts_parts: List[np.ndarray] = []
 
-    for chunk in chunk_iter:
-        if chunk is None or getattr(chunk, "genotypes", None) is None:
-            continue
-
-        gt_chunk = np.asarray(chunk.genotypes)
-        if gt_chunk.ndim not in (2, 3):
-            raise ValueError("'genotypes' must be 2D or 3D array")
-
-        n_samples = gt_chunk.shape[1]
-        if n_samples_ref is None:
-            n_samples_ref = n_samples
-            if sample_labels is None:
-                labels = np.repeat("__all__", n_samples_ref)
-            else:
-                labels = np.asarray(sample_labels)
-                if labels.ndim != 1:
-                    labels = labels.ravel()
-                if labels.shape[0] != n_samples_ref:
-                    raise ValueError(
-                        "'sample_labels' must have length equal to the number of samples in `genotypes`."
-                    )
-        elif n_samples != n_samples_ref:
-            raise ValueError("All chunks must have the same number of samples.")
-
-        calldata_lai = getattr(chunk, "calldata_lai", None)
-        if ancestry is not None and calldata_lai is None:
-            if lai_window_mapper is not None:
-                variants_chrom = getattr(chunk, "variants_chrom", None)
-                variants_pos = getattr(chunk, "variants_pos", None)
-                if variants_chrom is None or variants_pos is None:
-                    raise ValueError(
-                        "Ancestry-specific masking with a streaming LAI reader requires "
-                        "`variants_chrom` and `variants_pos` on SNP chunks."
-                    )
-                calldata_lai = lai_window_mapper.map_chunk(
-                    variants_chrom=variants_chrom,
-                    variants_pos=variants_pos,
-                    n_samples_expected=n_samples,
-                )
-            elif lai_object is not None:
-                try:
-                    converted_lai = lai_object.convert_to_snp_level(snpobject=chunk, lai_format="3D")
-                    calldata_lai = getattr(converted_lai, "calldata_lai", None)
-                except Exception:
-                    calldata_lai = None
-
-        if ancestry is not None and calldata_lai is None:
-            raise ValueError(
-                "Ancestry-specific masking requires SNP-level LAI "
-                "(provide `calldata_lai` on the chunks or pass `laiobj`)."
-            )
-
+    for gt_chunk, alts, ploidy, calldata_lai in prepared:
+        if labels is None:
+            labels = np.repeat("__all__", gt_chunk.shape[1])
         afs_chunk, counts_chunk, pops = aggregate_pop_allele_freq(
             genotypes=gt_chunk,
             sample_labels=labels,
-            alternate_alleles=getattr(chunk, "variants_alt", None),
+            alternate_alleles=alts,
             ancestry=ancestry,
             calldata_lai=calldata_lai,
-            pseudohaploid=pseudohaploid,
-            force_diploid_2d=force_diploid_2d,
+            calldata_ploidy=ploidy,
+            pseudohaploid_samples=pseudo_samples,
         )
 
         if pops_ref is None:
@@ -461,46 +489,6 @@ def allele_freq_stream(
     if return_counts:
         return freq_out, count_out
     return freq_out
-
-
-def _require_nonmissing_identifiers(identifiers, label):
-    if np.ma.is_masked(identifiers) or any(
-        name is np.ma.masked or _is_missing_variant_id(name) for name in identifiers
-    ):
-        raise ValueError(f"Provide nonmissing {label} identifiers.")
-
-
-def _align_window_samples(laiobj, samples):
-    lai = np.asanyarray(laiobj.lai)
-    haplotypes = laiobj.haplotypes
-    if haplotypes is None:
-        lai_names = laiobj.samples
-        if lai_names is None and samples is None:
-            return lai
-        if lai_names is None:
-            raise ValueError("LAI sample identifiers are required for named genotype samples.")
-        _require_nonmissing_identifiers(lai_names, "LAI sample")
-        # With sample identifiers alone, columns follow diploid phase order.
-        haplotypes = [f"{name}.{phase}" for name in lai_names for phase in (0, 1)]
-    else:
-        _require_nonmissing_identifiers(haplotypes, "LAI haplotype")
-    if samples is None:
-        raise ValueError("Genotype sample identifiers are required for named ancestry columns.")
-    if len(samples) != len(set(samples)):
-        raise ValueError("Genotype sample identifiers must be unique.")
-    expected = [f"{name}.{phase}" for name in samples for phase in (0, 1)]
-    if len(haplotypes) != lai.shape[1]:
-        raise ValueError("Haplotype identifiers do not match the ancestry columns.")
-    if np.array_equal(haplotypes, expected):
-        return lai
-    by_haplotype = {name: i for i, name in enumerate(haplotypes)}
-    if len(by_haplotype) != len(haplotypes):
-        raise ValueError("LAI haplotype identifiers must be unique.")
-    try:
-        order = [by_haplotype[name] for name in expected]
-    except KeyError as exc:
-        raise ValueError(f"Missing ancestry for sample haplotype {exc.args[0]!r}.") from exc
-    return lai[:, order]
 
 
 def ancestry_allele_freq_stream(
@@ -580,11 +568,10 @@ def ancestry_allele_freq_stream(
         if samples is not None:
             if np.shape(samples) != (gt.shape[1],):
                 raise ValueError("Sample identifiers must match the genotype sample axis.")
-            _require_nonmissing_identifiers(samples, "sample")
-            samples = tuple(samples)
+            samples = identifier_strings(samples, "sample")
         if aligned_lai is None:
             first_samples = samples
-            aligned_lai = _align_window_samples(laiobj, samples)
+            aligned_lai = align_lai_columns(laiobj.lai, laiobj.haplotypes, laiobj.samples, samples)
         if samples != first_samples or aligned_lai.shape[1] != 2 * gt.shape[1]:
             raise ValueError("Genotype samples must be aligned across chunks.")
         windows = laiobj._snp_window_indices(chunk.variants_chrom, chunk.variants_pos, window_groups)

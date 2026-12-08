@@ -877,7 +877,6 @@ def run_gwas(
                             dosage_batch,
                             y_resid,
                             q_fwl,
-                            n_covar=n_covar,
                         )
                         df_linear = float(obs_ct - (2 + n_covar))
                     else:

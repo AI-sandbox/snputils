@@ -66,11 +66,13 @@ def test_ancestry_pseudohaploid_detection_uses_selected_haplotypes():
     lai = np.array([[[1, 0], [1, 0]], [[1, 1], [1, 1]], [[1, 1], [1, 0]]])
     # In the first variant only sample 0 has a selected alternate allele.
     # Sample 1 is classified as pseudohaploid, so its second variant contributes one reference.
-    freq, counts = SNPObject(genotypes=gt, calldata_lai=lai).allele_freq(
-        ancestry=1, pseudohaploid=1, return_counts=True
-    )
-    np.testing.assert_array_equal(counts, [2, 3, 2])
-    np.testing.assert_array_equal(freq, [0.5, 2 / 3, 0.5])
+    from snputils.stats import allele_freq_stream
+
+    obj = SNPObject(genotypes=gt, calldata_lai=lai)
+    for freq, counts in (obj.allele_freq(ancestry=1, pseudohaploid=1, return_counts=True),
+                         allele_freq_stream(obj, ancestry=1, pseudohaploid=1, return_counts=True, chunk_size=1)):
+        np.testing.assert_array_equal(counts, [2, 3, 2])
+        np.testing.assert_array_equal(freq, [0.5, 2 / 3, 0.5])
 
 
 def test_ancestry_frequency_with_more_than_65535_matching_haplotypes():

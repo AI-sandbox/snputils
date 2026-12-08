@@ -39,43 +39,49 @@ def _dot_by_chunks(
     return out
 
 
+def _pseudohaploid_scan_length(option):
+    if option is True:
+        return 1000
+    if not isinstance(option, (int, np.integer)) or option < 1:
+        raise ValueError("pseudohaploid must be False, True, or a positive SNP count.")
+    return int(option)
+
+
+def _observed_heterozygotes(genotypes, ploidy=None, ancestry=None, calldata_lai=None):
+    """Detect a single observed ALT among the selected haplotypes, as in eager scans."""
+    gt = np.asarray(genotypes)
+    if gt.dtype.kind not in "biuf":
+        gt = gt.astype(float)
+    if gt.ndim not in (2, 3):
+        raise ValueError("'genotypes' must be 2D or 3D array")
+    if gt.ndim == 3:
+        alt = gt == 1
+        if ancestry is not None:
+            lai = _normalize_lai_for_mask(calldata_lai, n_snps=gt.shape[0], n_samples=gt.shape[1])
+            alt &= _ancestry_mask(lai, ancestry)
+        het = alt.sum(axis=2) == 1
+    else:
+        het = gt == 1
+        if ploidy is not None:
+            het &= ploidy == 2
+    return np.any(het, axis=0)
+
+
 def _aggregate_2d_integer_genotypes(
     gt: np.ndarray,
     pop_indices: np.ndarray,
     pops: np.ndarray,
-    *,
-    pseudohaploid: Union[bool, int] = False,
-    force_diploid: bool = False,
+    pseudohaploid_samples: Optional[np.ndarray],
 ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
-    """
-    Fast path for 2D integer dosage/haploid calls.
-
-    The generic path below converts the whole genotype matrix to float and
-    builds per-sample count matrices. For large complete PLINK dosages this is
-    unnecessarily expensive; a population membership matrix lets BLAS aggregate
-    all populations in one pass.
-    """
+    """Aggregate integer diploid dosages with optional pseudo-haploid weights."""
     n_snps, n_samples = gt.shape
     n_pops = pops.size
-    min_val = gt.min(initial=0)
-    max_val = gt.max(initial=0)
-    has_missing = min_val < 0
-
-    if max_val <= 1 and not force_diploid:
-        ploidy_per_sample = np.ones(n_samples, dtype=float)
-        alt_weights = None
-    else:
-        ploidy_per_sample = np.full(n_samples, 2.0, dtype=float)
-        alt_weights = None
-        if pseudohaploid is not False:
-            n_test = 1000 if pseudohaploid is True else int(pseudohaploid)
-            n_check = min(n_snps, n_test)
-            g_check = gt[:n_check, :]
-            is_pseudohaploid = np.sum(g_check == 1, axis=0) == 0
-            if np.any(is_pseudohaploid):
-                ploidy_per_sample[is_pseudohaploid] = 1.0
-                alt_weights = np.ones(n_samples, dtype=float)
-                alt_weights[is_pseudohaploid] = 0.5
+    has_missing = gt.min(initial=0) < 0
+    ploidy_per_sample = np.full(n_samples, 2.0)
+    alt_weights = None
+    if pseudohaploid_samples is not None:
+        ploidy_per_sample[pseudohaploid_samples] = 1.0
+        alt_weights = ploidy_per_sample / 2.0
 
     alt_membership = _membership_matrix(pop_indices, n_pops, alt_weights)
     alt_sum = _dot_by_chunks(gt, alt_membership, missing_is_negative=has_missing)
@@ -182,7 +188,7 @@ def _ancestry_mask(lai: np.ndarray, ancestry: Union[str, int]) -> np.ndarray:
     return lai.astype(str, copy=False) == str(ancestry)
 
 
-def _validate_allele_freq_genotypes(gt: np.ndarray, alternate_alleles: Optional[np.ndarray]) -> np.ndarray:
+def _validate_allele_freq_genotypes(gt: np.ndarray, alternate_alleles: Optional[np.ndarray], ploidy=None) -> np.ndarray:
     """Validate biallelic genotypes and return their numeric representation."""
     if gt.ndim not in (2, 3):
         raise ValueError("'genotypes' must be 2D or 3D array")
@@ -214,6 +220,9 @@ def _validate_allele_freq_genotypes(gt: np.ndarray, alternate_alleles: Optional[
             invalid_calls = np.any(called & (numeric_gt != 0) & (numeric_gt != 1))
         if invalid_calls:
             raise ValueError("Allele-frequency statistics currently support only biallelic allele calls.")
+    elif ploidy is not None:
+        if ploidy.shape != gt.shape or np.any(numeric_gt > ploidy):
+            raise ValueError("Dosages must be compatible with the per-call ploidy.")
     elif np.any(numeric_gt > 2):
         raise ValueError("Allele-frequency statistics currently support only biallelic dosages between 0 and 2.")
     return numeric_gt
@@ -227,7 +236,8 @@ def aggregate_pop_allele_freq(
     ancestry: Optional[Union[str, int]] = None,
     calldata_lai: Optional[np.ndarray] = None,
     pseudohaploid: Union[bool, int] = False,
-    force_diploid_2d: bool = True,
+    calldata_ploidy: Optional[np.ndarray] = None,
+    pseudohaploid_samples: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, List[Any]]:
     """
     Aggregate sample-level genotypes into per-population allele frequencies.
@@ -242,7 +252,7 @@ def aggregate_pop_allele_freq(
         pops: list of population labels in column order
     """
     gt = np.asarray(genotypes)
-    _validate_allele_freq_genotypes(gt, alternate_alleles)
+    _validate_allele_freq_genotypes(gt, alternate_alleles, calldata_ploidy)
     phased_integer = gt.ndim == 3 and gt.dtype.kind in "iu"
 
     n_snps = gt.shape[0]
@@ -266,20 +276,25 @@ def aggregate_pop_allele_freq(
         lai = _normalize_lai_for_mask(calldata_lai, n_snps=n_snps, n_samples=n_samples)
         mask = _ancestry_mask(lai, ancestry)
 
-    if phased_integer and gt.shape[2] == 2 and pseudohaploid is False:
+    if pseudohaploid is not False:
+        n = _pseudohaploid_scan_length(pseudohaploid)
+        ploidy = None if calldata_ploidy is None else calldata_ploidy[:n]
+        lai_prefix = None if calldata_lai is None else calldata_lai[:n]
+        pseudohaploid_samples = ~_observed_heterozygotes(gt[:n], ploidy, ancestry, lai_prefix)
+
+    if phased_integer and gt.shape[2] == 2 and pseudohaploid_samples is None:
         return _aggregate_phased_integer_genotypes(gt, pop_indices, pops, ancestry_mask=mask)
 
     if mask is not None:
         gt = gt.astype(float, copy=True)
         gt[~mask] = np.nan
 
-    if ancestry is None and gt.ndim == 2 and np.issubdtype(gt.dtype, np.integer):
+    if calldata_ploidy is None and gt.ndim == 2 and np.issubdtype(gt.dtype, np.integer):
         return _aggregate_2d_integer_genotypes(
             gt,
             pop_indices,
             pops,
-            pseudohaploid=pseudohaploid,
-            force_diploid=force_diploid_2d,
+            pseudohaploid_samples,
         )
 
     # Compute alt allele counts and haplotype counts per SNP and sample
@@ -290,41 +305,16 @@ def aggregate_pop_allele_freq(
         alt_counts_per_sample = np.nansum(g, axis=2)
         hap_count_per_sample = 2 - np.sum(np.isnan(g), axis=2)
 
-        if pseudohaploid is not False:
-            n_test = 1000 if pseudohaploid is True else int(pseudohaploid)
-            n_check = min(n_snps, n_test)
-            g_check = alt_counts_per_sample[:n_check, :]
-            # Sample is pseudohaploid if it has no heterozygote calls (alt count == 1)
-            is_pseudohaploid = np.nansum(g_check == 1.0, axis=0) == 0
-            mask = is_pseudohaploid[np.newaxis, :] & (hap_count_per_sample == 2.0)
-            hap_count_per_sample[mask] = 1.0
-            alt_counts_per_sample[mask] /= 2.0
     else:
-        # (n_snps, n_samples)
-        g = gt.astype(float)
-        g[g < 0] = np.nan
-        all_nan = np.all(np.isnan(g))
-        max_val = np.nan if all_nan else np.nanmax(g)
-        if all_nan:
-            hap_count_per_sample = np.zeros_like(g)
-            alt_counts_per_sample = np.zeros_like(g)
-        elif max_val <= 1 and not force_diploid_2d:
-            # Haploid-style 2D calls
-            hap_count_per_sample = np.where(np.isnan(g), 0.0, 1.0)
-            alt_counts_per_sample = np.where(np.isnan(g), 0.0, g)
-        else:
-            # Diploid dosage-style 2D calls
-            hap_count_per_sample = np.where(np.isnan(g), 0.0, 2.0)
-            alt_counts_per_sample = np.where(np.isnan(g), 0.0, g)
+        g = gt.astype(float, copy=False)
+        called = np.isfinite(g) & (g >= 0)
+        hap_count_per_sample = np.where(called, 2 if calldata_ploidy is None else calldata_ploidy, 0)
+        alt_counts_per_sample = np.where(called, g, 0.0)
 
-            if pseudohaploid is not False:
-                n_test = 1000 if pseudohaploid is True else int(pseudohaploid)
-                n_check = min(n_snps, n_test)
-                g_check = g[:n_check, :]
-                is_pseudohaploid = np.nansum(g_check == 1.0, axis=0) == 0
-                mask = is_pseudohaploid[np.newaxis, :] & (hap_count_per_sample == 2.0)
-                hap_count_per_sample[mask] = 1.0
-                alt_counts_per_sample[mask] /= 2.0
+    if pseudohaploid_samples is not None:
+        downweight = pseudohaploid_samples[None, :] & (hap_count_per_sample == 2)
+        hap_count_per_sample[downweight] = 1
+        alt_counts_per_sample[downweight] /= 2
 
     afs = np.zeros((n_snps, n_pops), dtype=float)
     counts = np.zeros((n_snps, n_pops), dtype=float)

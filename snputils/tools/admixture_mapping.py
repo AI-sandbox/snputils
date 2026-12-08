@@ -486,7 +486,7 @@ def _fit_linear_with_covariates_complete_cases(
     masks, inverse = np.unique(called, axis=0, return_inverse=True)
     for group_index, sample_mask in enumerate(masks):
         window_indexes = np.flatnonzero(inverse == group_index)
-        if int(np.sum(sample_mask)) <= 2 + covar_matrix.shape[1]:
+        if np.count_nonzero(sample_mask) <= 2:
             continue
         y_subset = y[sample_mask]
         covar_subset = covar_matrix[sample_mask]
@@ -495,7 +495,6 @@ def _fit_linear_with_covariates_complete_cases(
             dosage_batch[window_indexes][:, sample_mask],
             y_resid,
             q,
-            n_covar=covar_matrix.shape[1],
         )
         beta[window_indexes], se[window_indexes], t_stat[window_indexes], p[window_indexes], errcode[window_indexes] = fitted
     return beta, se, t_stat, p, errcode, obs_ct
@@ -819,7 +818,6 @@ def run_admixture_mapping(
                                     dosage_batch,
                                     y_resid,
                                     q_fwl,
-                                    n_covar=n_covar,
                                 )
                                 obs_ct_arr = np.full(n_windows_in_chunk, obs_ct, dtype=np.int64)
                             else:

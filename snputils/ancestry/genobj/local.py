@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     from snputils.snp.genobj.snpobj import SNPObject
 
 from snputils._utils.printing import array_shape, format_repr
-from snputils._utils.ancestry import canonical_chromosome, known_lai_values, snp_indices_by_chromosome
+from snputils._utils.ancestry import align_lai_columns, canonical_chromosome, known_lai_values, snp_indices_by_chromosome
 from .base import AncestryObject
 
 log = logging.getLogger(__name__)
@@ -672,6 +672,11 @@ class LocalAncestryObject(AncestryObject):
                     result[rows[i]] = windows[active[-1]]
         return result
 
+    def _lai_for_samples(self, samples):
+        if samples is None:
+            return self.lai
+        return align_lai_columns(self.lai, self.haplotypes, self.samples, samples)
+
     def convert_to_snp_level(
         self,
         snpobject: Optional['SNPObject'] = None,
@@ -697,7 +702,9 @@ class LocalAncestryObject(AncestryObject):
         and produce one warning per conversion.
 
         If a `SNPObject` is provided, its attributes are used unless explicitly overridden by the function arguments.
-        In that case, the SNPObject is updated with the (optional) new attributes and the computed `calldata_lai`, then returned.
+        Named genotype samples select the matching LAI haplotypes in genotype sample
+        and phase order. With unnamed genotype samples, LAI columns retain their input order.
+        The SNPObject is updated with the computed `calldata_lai` and returned.
 
         Args:
             snpobject (SNPObject, optional):
@@ -746,8 +753,11 @@ class LocalAncestryObject(AncestryObject):
             if variants_qual is None:
                 variants_qual = snpobject.variants_qual
 
-        n_samples = self.n_samples
-        lai_reshaped = self.lai.reshape(self.n_windows, n_samples, 2).astype(int) if lai_format == "3D" else None
+        lai = self._lai_for_samples(snpobject.samples) if snpobject is not None else self.lai
+        n_samples = lai.shape[1] // 2
+        if snpobject is not None and snpobject.genotypes is not None and snpobject.genotypes.shape[1] != n_samples:
+            raise ValueError("LAI sample count does not match SNP sample count.")
+        lai_reshaped = lai.reshape(self.n_windows, n_samples, 2).astype(int) if lai_format == "3D" else None
 
         if variants_pos is None or variants_chrom is None:
             # Generate all SNP positions and corresponding chromosome labels between window boundaries
@@ -782,7 +792,7 @@ class LocalAncestryObject(AncestryObject):
 
                 ancestry_repeated = (
                     np.repeat(lai_reshaped[i, np.newaxis, :, :], n_positions, axis=0)
-                    if lai_format == "3D" else np.repeat(self.lai[i, np.newaxis, :], n_positions, axis=0)
+                    if lai_format == "3D" else np.repeat(lai[i, np.newaxis, :], n_positions, axis=0)
                 )
                 ancestry_list.append(ancestry_repeated)
 
@@ -794,7 +804,7 @@ class LocalAncestryObject(AncestryObject):
             else:
                 variants_pos = np.empty(0, dtype=int)
                 variants_chrom = np.empty(0, dtype=np.asarray(self.chromosomes).dtype)
-                calldata_lai = lai_reshaped[:0] if lai_format == "3D" else self.lai[:0]
+                calldata_lai = lai_reshaped[:0] if lai_format == "3D" else lai[:0]
         else:
             snp_to_window_indices = self._snp_window_indices(variants_chrom, variants_pos)
             n_snps = len(snp_to_window_indices)
@@ -812,7 +822,7 @@ class LocalAncestryObject(AncestryObject):
             if lai_format == "3D":
                 calldata_lai[snp_indices] = lai_reshaped[snp_to_window_indices]
             else:  # "2D"
-                calldata_lai[snp_indices] = self.lai[snp_to_window_indices]
+                calldata_lai[snp_indices] = lai[snp_to_window_indices]
 
         if snpobject is not None:
             # If a SNPObject was provided, update its attributes with any new values and add `calldata_lai``

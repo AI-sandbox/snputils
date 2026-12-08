@@ -2220,3 +2220,14 @@ def test_ld_prune_mask_large_sample_count_bounds_tile_memory():
     # Cross-check against subset / exact pairwise logic on first window
     assert mask[0] and not mask[3]
     assert mask[1] and not mask[4]
+
+
+@pytest.mark.parametrize("allele", ["REF", 0])
+@pytest.mark.parametrize("phased", [True, False])
+def test_dosage_counts_requested_reference_and_preserves_missing(allele, phased):
+    gt = np.array([[[0, 0], [0, 1], [1, 1], [-1, 0]]]) if phased else np.array([[0, 1, 2, -1]])
+    obj = SNPObject(genotypes=gt)
+    np.testing.assert_array_equal(obj.dosage(allele), [[2, 1, 0, -1]])
+    np.testing.assert_array_equal(obj.dosage(), [[0, 1, 2, -1]])
+    with pytest.raises(ValueError, match="allele"):
+        obj.dosage("C")

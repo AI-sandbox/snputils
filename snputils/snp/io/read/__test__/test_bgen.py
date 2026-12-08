@@ -239,3 +239,15 @@ def test_bgen_sample_compression(data_path, tmp_path):
     (tmp_path / "subset.sample").unlink()
     res_auto = reader_uncompressed.read(sample_path=tmp_path / "subset.sample")
     np.testing.assert_array_equal(res_uncompressed.samples, res_auto.samples)
+
+
+def test_dosage_ploidy_uses_each_variants_observed_probability_width():
+    # A phased diploid variant and an unphased tetraploid variant share a padded array.
+    obj = SNPObject(calldata_gp=np.array([[[0, 1, 0, 1, np.nan]], [[0, 0, 0, 0, 1]]]))
+    converted = obj.to_dosage()
+    np.testing.assert_array_equal(converted.calldata_ploidy, [[2], [4]])
+    np.testing.assert_array_equal(converted.genotypes, [[2], [4]])
+    np.testing.assert_array_equal(obj.dosage("REF"), [[0], [0]])
+    freq, counts = converted.allele_freq(return_counts=True)
+    np.testing.assert_array_equal(freq, [1, 1])
+    np.testing.assert_array_equal(counts, [2, 4])

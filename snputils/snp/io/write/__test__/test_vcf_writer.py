@@ -376,3 +376,26 @@ def test_vcf_writer_parallel_bgzf_multidigit_big_endian_and_float32_metadata(tmp
                 4,
             )
         assert exc_info.value.errno == errno.ENOSPC
+
+
+@pytest.mark.parametrize("inplace", [True, False])
+def test_flip_reorients_info_and_calls_in_exported_vcf(tmp_path, inplace):
+    info = np.array(["AC=1;AN=4;AF=0.25;DP=11;ANN=G|missense", "AC=0;AN=4;AF=0"])
+    obj = SNPObject(
+        samples=np.array(["s0", "s1"]), variants_id=np.array(["v0", "v1"]), variants_pos=np.array([1, 2]),
+        variants_chrom=np.array(["1", "1"]), variants_ref=np.array(["A", "A"]), variants_alt=np.array(["G", "G"]),
+        variants_info=info, genotypes=np.array([[[0, 0], [0, 1]], [[0, 0], [0, 0]]]),
+    )
+    ref = SNPObject(variants_chrom=obj.variants_chrom, variants_pos=obj.variants_pos,
+                    variants_ref=np.array(["G", "A"]), variants_alt=np.array(["A", "G"]))
+    with pytest.warns(UserWarning, match="ANN"):
+        result = obj.correct_flipped_variants(ref, inplace=inplace)
+    if not inplace:
+        np.testing.assert_array_equal(obj.variants_info, info)
+    path = tmp_path / "aligned.vcf"
+    (obj if inplace else result).save_vcf(path)
+    flipped, unchanged = [line.split("\t") for line in path.read_text().splitlines() if not line.startswith("#")]
+    assert flipped[3:5] == ["G", "A"]
+    assert flipped[7] == "AC=3;AN=4;AF=0.75;DP=11"
+    assert flipped[9:] == ["1/1", "1/0"]
+    assert unchanged[7] == info[1]

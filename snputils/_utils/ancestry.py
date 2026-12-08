@@ -45,20 +45,25 @@ def snp_indices_by_chromosome(chromosomes: np.ndarray, positions: np.ndarray) ->
 
 
 def known_lai_mask(lai: np.ndarray) -> np.ndarray:
-    values = np.asarray(lai)
+    arr = np.asanyarray(lai)
+    values = np.asarray(arr)
     if np.issubdtype(values.dtype, np.number):
         numeric = values.astype(float, copy=False)
-        return np.isfinite(numeric) & (numeric >= 0)
-
-    normalized = np.char.lower(np.char.strip(values.astype(str)))
-    return ~np.isin(normalized, ("", ".", "-1", "-1.0", "na", "nan", "none"))
+        known = np.isfinite(numeric) & (numeric >= 0)
+    else:
+        normalized = np.char.lower(np.char.strip(values.astype(str)))
+        known = ~np.isin(normalized, ("", ".", "-1", "-1.0", "na", "nan", "none"))
+    if np.ma.isMaskedArray(arr):
+        known = known & ~np.ma.getmaskarray(arr)
+    return known
 
 
 def known_lai_values(lai: np.ndarray) -> np.ndarray:
-    values = np.asarray(lai).ravel()
-    if np.issubdtype(values.dtype, np.unsignedinteger):
+    arr = np.asanyarray(lai)
+    values = np.asarray(arr).ravel()
+    if np.issubdtype(values.dtype, np.unsignedinteger) and not np.ma.isMaskedArray(arr):
         return values
-    return values[known_lai_mask(values)]
+    return values[known_lai_mask(arr).ravel()]
 
 
 def identifier_strings(identifiers, label):

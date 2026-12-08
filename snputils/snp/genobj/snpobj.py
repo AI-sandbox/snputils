@@ -946,6 +946,62 @@ class SNPObject:
         """
         return [attr.replace('_SNPObject__', '') for attr in vars(self)]
 
+    def _non_diploid_variant_mask(self, n_snps: int) -> Optional[np.ndarray]:
+        if self.variants_chrom is None:
+            return None
+        chroms = np.asarray(self.variants_chrom)
+        if chroms.ndim != 1 or chroms.shape[0] != n_snps:
+            return None
+        non_diploid_names = {
+            "x", "y", "xy", "par1", "par2", "m", "mt",
+            "mitochondria", "mitochondrial", "mitochondrion",
+            "23", "24", "25", "26",
+        }
+        mask = np.empty(n_snps, dtype=bool)
+        for idx, chrom in enumerate(chroms):
+            value = str(chrom).strip().lower()
+            if value.startswith("chrom"):
+                value = value[5:]
+            elif value.startswith("chr"):
+                value = value[3:]
+            elif value.startswith("chm"):
+                value = value[3:]
+            mask[idx] = value in non_diploid_names
+        return mask if np.any(mask) else None
+
+    def _hardcall_dosage_and_ploidy(self) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        if self.genotypes is None:
+            raise ValueError("SNPObject requires either `calldata_gp` or `genotypes` to compute dosage.")
+        gt = np.asarray(self.genotypes)
+        if gt.ndim not in (2, 3):
+            raise ValueError("`genotypes` must be a 2D dosage or 3D allele-call array.")
+        validate_biallelic_hard_calls(
+            gt if gt.ndim == 3 else np.empty(0, dtype=np.int8), alternate_alleles=self.variants_alt
+        )
+        ploidy = self.calldata_ploidy
+        if gt.ndim == 2:
+            dosage = gt.astype(np.float32, copy=True)
+        else:
+            gt_num = gt.astype(np.uint8) if gt.dtype == bool else gt
+            dosage = sum_diploid_genotypes(gt_num, dtype=np.float32, missing_value=-1.0)
+            if gt_num.shape[2] == 2:
+                non_diploid = self._non_diploid_variant_mask(gt_num.shape[0])
+                if non_diploid is not None:
+                    first = gt_num[..., 0]
+                    second = gt_num[..., 1]
+                    if gt_num.dtype.kind in "biu":
+                        haploid = non_diploid[:, None] & (first >= 0) & (second < 0)
+                    else:
+                        haploid = (
+                            non_diploid[:, None]
+                            & np.isfinite(first) & (first >= 0)
+                            & (~np.isfinite(second) | (second < 0))
+                        )
+                    if np.any(haploid):
+                        dosage[haploid] = first[haploid].astype(np.float32)
+                        ploidy = np.where(haploid, np.uint8(1), np.uint8(2))
+        return dosage, ploidy
+
     def dosage(self, allele: Union[str, int] = "ALT") -> np.ndarray:
         """
         Return expected allele dosages as a 2D ``(n_snps, n_samples)`` array.
@@ -970,20 +1026,7 @@ class SNPObject:
         if self.calldata_gp is not None:
             dosage, ploidy = self._bgen_alt_dosage(with_ploidy=reference)
         else:
-            if self.genotypes is None:
-                raise ValueError("SNPObject requires either `calldata_gp` or `genotypes` to compute dosage.")
-            gt = np.asarray(self.genotypes)
-            if gt.ndim not in (2, 3):
-                raise ValueError("`genotypes` must be a 2D dosage or 3D allele-call array.")
-            validate_biallelic_hard_calls(
-                gt if gt.ndim == 3 else np.empty(0, dtype=np.int8), alternate_alleles=self.variants_alt
-            )
-            if gt.ndim == 2:
-                dosage = gt.astype(np.float32, copy=True)
-            else:
-                dosage = sum_diploid_genotypes(gt.astype(np.uint8) if gt.dtype == bool else gt,
-                                              dtype=np.float32, missing_value=-1.0)
-            ploidy = self.calldata_ploidy
+            dosage, ploidy = self._hardcall_dosage_and_ploidy()
 
         if reference:
             np.subtract(2 if ploidy is None else ploidy, dosage, out=dosage, where=dosage >= 0)
@@ -1003,7 +1046,9 @@ class SNPObject:
         """
         target = self if inplace else self.copy()
         if self.calldata_gp is None:
-            target.genotypes = self.dosage()
+            dosage, ploidy = self._hardcall_dosage_and_ploidy()
+            target.genotypes = dosage
+            target.calldata_ploidy = ploidy
         else:
             target.genotypes, target.calldata_ploidy = self._bgen_alt_dosage(with_ploidy=True)
         return None if inplace else target
@@ -1172,11 +1217,13 @@ class SNPObject:
 
         calldata_lai = None
         if ancestry is not None:
-            if self.calldata_lai is not None:
-                calldata_lai = self.calldata_lai
-            elif laiobj is not None:
-                converted_lai = laiobj.convert_to_snp_level(snpobject=self, lai_format="3D")
+            if laiobj is not None:
+                converted_lai = laiobj.convert_to_snp_level(
+                    snpobject=self, lai_format="3D", inplace=False
+                )
                 calldata_lai = converted_lai.calldata_lai
+            elif self.calldata_lai is not None:
+                calldata_lai = self.calldata_lai
 
             if calldata_lai is None:
                 raise ValueError(
@@ -1251,7 +1298,11 @@ class SNPObject:
 
         if gt.ndim == 3:
             if gt.shape[2] == 2:
-                return called_entries[..., 0] & called_entries[..., 1]
+                called = called_entries[..., 0] & called_entries[..., 1]
+                non_diploid = self._non_diploid_variant_mask(gt.shape[0])
+                if non_diploid is not None:
+                    called = called | (non_diploid[:, None] & called_entries[..., 0] & ~called_entries[..., 1])
+                return called
             return np.all(called_entries, axis=2)
         return called_entries
 
@@ -5156,6 +5207,8 @@ class SNPObject:
                     return arr[:, ordered_indices, ...]
                 return arr[ordered_indices]
 
+            if key == "calldata_lai" and arr.ndim == 2:
+                return arr[:, np.repeat(mask_combined, 2)]
             if arr.ndim > 1:
                 return arr[:, mask_combined, ...]
             return arr[mask_combined]
@@ -5929,6 +5982,10 @@ class SNPObject:
         for attr in attributes:
             self_attr = getattr(self, attr, None)
             obj_attr = getattr(snpobj, attr, None)
+            if self_attr is not None and np.size(self_attr) == 0 and self.n_snps > 0:
+                self_attr = None
+            if obj_attr is not None and np.size(obj_attr) == 0 and snpobj.n_snps > 0:
+                obj_attr = None
 
             # Concatenate if both present
             if self_attr is not None and obj_attr is not None:
@@ -6333,25 +6390,18 @@ class SNPObject:
         shuffle_index = np.random.permutation(self.n_snps)
 
         # Apply shuffling to all relevant attributes using the class's dictionary-like interface
-        if inplace:
-            for key in self.keys():
-                if self[key] is not None:
-                    if key in ('genotypes', 'calldata_lai', 'calldata_gp', 'calldata_ploidy'):
-                        # Genotype-like arrays are shuffled along the SNP axis.
-                        self[key] = self[key][shuffle_index, ...]
-                    elif 'variant' in key:
-                        # snpobj attributes are 1D arrays
-                        self[key] = np.asarray(self[key])[shuffle_index]
-            return None
-        else:
-            shuffled_snpobj = self.copy()
-            for key in shuffled_snpobj.keys():
-                if shuffled_snpobj[key] is not None:
-                    if key in ('genotypes', 'calldata_lai', 'calldata_gp', 'calldata_ploidy'):
-                        shuffled_snpobj[key] = shuffled_snpobj[key][shuffle_index, ...]
-                    elif 'variant' in key:
-                        shuffled_snpobj[key] = np.asarray(shuffled_snpobj[key])[shuffle_index]
-            return shuffled_snpobj
+        target = self if inplace else self.copy()
+        for key in target.keys():
+            if target[key] is not None:
+                if key in ('genotypes', 'calldata_lai', 'calldata_gp', 'calldata_ploidy'):
+                    target[key] = target[key][shuffle_index, ...]
+                elif 'variant' in key:
+                    arr = np.asarray(target[key])
+                    if arr.shape[0] == 0 and self.n_snps > 0:
+                        target[key] = None
+                        continue
+                    target[key] = arr[shuffle_index]
+        return None if inplace else target
 
     def set_empty_to_missing(self, inplace: bool = False) -> Optional['SNPObject']:
         """
@@ -6515,14 +6565,28 @@ class SNPObject:
         else:
             lai = np.zeros((n_windows, n_samples*2))
 
+        from snputils._utils.ancestry import canonical_chromosome
+
         empty_indices = np.empty(0, dtype=np.intp)
+        canonical_snps_by_chrom: Optional[Dict[str, np.ndarray]] = None
         for i, ((start, end), chrom) in enumerate(zip(physical_pos, chromosomes)):
             if window_size is not None:
                 indices = window_indices[i]
             elif np.ma.is_masked(chrom) or np.ma.is_masked(start) or np.ma.is_masked(end):
                 indices = empty_indices
             else:
-                candidates = snps_by_chrom.get(chrom, empty_indices)
+                if chrom in snps_by_chrom:
+                    candidates = snps_by_chrom[chrom]
+                else:
+                    if canonical_snps_by_chrom is None:
+                        grouped_canon: Dict[str, List[np.ndarray]] = {}
+                        for raw_chrom, raw_indices in snps_by_chrom.items():
+                            grouped_canon.setdefault(canonical_chromosome(raw_chrom), []).append(raw_indices)
+                        canonical_snps_by_chrom = {
+                            key: parts[0] if len(parts) == 1 else np.sort(np.concatenate(parts))
+                            for key, parts in grouped_canon.items()
+                        }
+                    candidates = canonical_snps_by_chrom.get(canonical_chromosome(chrom), empty_indices)
                 chrom_positions = positions[candidates]
                 indices = candidates[(chrom_positions >= start) & (chrom_positions <= end)]
             if indices.size:
@@ -6531,7 +6595,8 @@ class SNPObject:
                 lai[i] = np.nan
 
         # Generate haplotype labels, e.g. "Sample1.0", "Sample1.1"
-        haplotypes = [f"{sample}.{i}" for sample in self.samples for i in range(2)]
+        sample_labels = self.samples if self.samples is not None else [f"sample_{idx}" for idx in range(n_samples)]
+        haplotypes = [f"{sample}.{i}" for sample in sample_labels for i in range(2)]
 
         # If original data was (n_snps, n_samples, 2), flatten to (n_windows, n_samples*2)
         if self.calldata_lai.ndim == 3:
@@ -6550,7 +6615,9 @@ class SNPObject:
 
     @staticmethod
     def _window_ancestry_mode(calls: np.ndarray) -> np.ndarray:
-        if calls.dtype.kind in "iu" and calls.size and not np.ma.isMaskedArray(calls):
+        if np.ma.isMaskedArray(calls):
+            calls = np.where(np.ma.getmaskarray(calls), np.nan, np.asarray(calls, dtype=float))
+        if calls.dtype.kind in "iu" and calls.size:
             minimum = int(calls.min())
             label_count = int(calls.max()) - minimum + 1
             if label_count <= 8:

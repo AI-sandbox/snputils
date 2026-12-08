@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     from snputils.snp.genobj.snpobj import SNPObject
 
 from snputils._utils.printing import array_shape, format_repr
-from snputils._utils.ancestry import align_lai_columns, canonical_chromosome, known_lai_values, snp_indices_by_chromosome
+from snputils._utils.ancestry import align_lai_columns, canonical_chromosome, known_lai_mask, known_lai_values, snp_indices_by_chromosome
 from .base import AncestryObject
 
 log = logging.getLogger(__name__)
@@ -687,7 +687,8 @@ class LocalAncestryObject(AncestryObject):
         variants_filter_pass: Optional[np.ndarray] = None,
         variants_id: Optional[np.ndarray] = None,
         variants_qual: Optional[np.ndarray] = None,
-        lai_format: str = "3D"
+        lai_format: str = "3D",
+        inplace: bool = True,
     ) -> 'SNPObject':
         """
         Convert `self` into a `snputils.snp.genobj.SNPObject` SNP-level Local Ancestry Information (LAI), 
@@ -753,11 +754,33 @@ class LocalAncestryObject(AncestryObject):
             if variants_qual is None:
                 variants_qual = snpobject.variants_qual
 
-        lai = self._lai_for_samples(snpobject.samples) if snpobject is not None else self.lai
-        n_samples = lai.shape[1] // 2
+        lai_raw = self._lai_for_samples(snpobject.samples) if snpobject is not None else self.lai
+        n_samples = lai_raw.shape[1] // 2
         if snpobject is not None and snpobject.genotypes is not None and snpobject.genotypes.shape[1] != n_samples:
             raise ValueError("LAI sample count does not match SNP sample count.")
-        lai_reshaped = lai.reshape(self.n_windows, n_samples, 2).astype(int) if lai_format == "3D" else None
+        known_mask = known_lai_mask(lai_raw)
+        raw_values = np.asarray(lai_raw)
+        if np.issubdtype(raw_values.dtype, np.number):
+            known_nums = raw_values[known_mask]
+            max_val = int(np.max(known_nums)) if known_nums.size else 0
+            min_val = int(np.min(known_nums)) if known_nums.size else 0
+            if min_val >= np.iinfo(np.int16).min and max_val <= np.iinfo(np.int16).max:
+                out_dtype = np.int16
+            elif min_val >= np.iinfo(np.int32).min and max_val <= np.iinfo(np.int32).max:
+                out_dtype = np.int32
+            else:
+                out_dtype = np.int64
+            missing_sentinel = out_dtype(-1)
+            lai = np.full(raw_values.shape, missing_sentinel, dtype=out_dtype)
+            if np.any(known_mask):
+                lai[known_mask] = np.rint(raw_values[known_mask]).astype(out_dtype)
+        else:
+            out_dtype = object
+            missing_sentinel = "-1"
+            lai = np.full(raw_values.shape, missing_sentinel, dtype=object)
+            if np.any(known_mask):
+                lai[known_mask] = raw_values[known_mask]
+        lai_reshaped = lai.reshape(self.n_windows, n_samples, 2) if lai_format == "3D" else None
 
         if variants_pos is None or variants_chrom is None:
             # Generate all SNP positions and corresponding chromosome labels between window boundaries
@@ -812,7 +835,7 @@ class LocalAncestryObject(AncestryObject):
             # Initialize SNP-level ancestry array with a missing-value sentinel.
             # `-1` marks SNPs that do not fall within any LAI window.
             shape = (n_snps, n_samples, 2) if lai_format == "3D" else (n_snps, n_samples * 2)
-            calldata_lai = np.full(shape, -1, dtype=np.int16)
+            calldata_lai = np.full(shape, missing_sentinel, dtype=out_dtype)
 
             # Assign ancestry values to SNPs with valid window assignments
             valid_mask = (snp_to_window_indices != -1)
@@ -825,17 +848,18 @@ class LocalAncestryObject(AncestryObject):
                 calldata_lai[snp_indices] = lai[snp_to_window_indices]
 
         if snpobject is not None:
+            target = snpobject if inplace else snpobject.copy()
             # If a SNPObject was provided, update its attributes with any new values and add `calldata_lai``
-            snpobject.variants_chrom = variants_chrom
-            snpobject.variants_pos = variants_pos
-            snpobject.variants_ref = variants_ref
-            snpobject.variants_alt = variants_alt
-            snpobject.variants_filter_pass = variants_filter_pass
-            snpobject.variants_id = variants_id
-            snpobject.variants_qual = variants_qual
-            snpobject.calldata_lai = calldata_lai
-            snpobject.ancestry_map = self.ancestry_map
-            return snpobject
+            target.variants_chrom = variants_chrom
+            target.variants_pos = variants_pos
+            target.variants_ref = variants_ref
+            target.variants_alt = variants_alt
+            target.variants_filter_pass = variants_filter_pass
+            target.variants_id = variants_id
+            target.variants_qual = variants_qual
+            target.calldata_lai = calldata_lai
+            target.ancestry_map = self.ancestry_map
+            return target
         else:
             # Otherwise, create a new SNPObject
             return SNPObject(

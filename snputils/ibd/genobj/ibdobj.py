@@ -454,7 +454,28 @@ class IBDObject:
             if code is not None and str(code) == anc_str and limits.min <= code <= limits.max:
                 matches = lai == code
             else:
-                matches = np.zeros(lai.shape, dtype=bool)
+                ancestry_map = getattr(laiobj, "ancestry_map", None)
+                mapped_codes: List[int] = []
+                if isinstance(ancestry_map, dict):
+                    for map_key, map_val in ancestry_map.items():
+                        if str(map_val) == anc_str:
+                            try:
+                                k_int = int(str(map_key))
+                                if limits.min <= k_int <= limits.max:
+                                    mapped_codes.append(k_int)
+                            except ValueError:
+                                pass
+                        elif str(map_key) == anc_str:
+                            try:
+                                v_int = int(str(map_val))
+                                if limits.min <= v_int <= limits.max:
+                                    mapped_codes.append(v_int)
+                            except ValueError:
+                                pass
+                if mapped_codes:
+                    matches = np.isin(lai, mapped_codes)
+                else:
+                    matches = np.zeros(lai.shape, dtype=bool)
         else:
             matches = lai.astype(str, copy=False) == anc_str
         # A masked haplotype contributes no match. Its partner can still match.
@@ -471,26 +492,36 @@ class IBDObject:
         out_length_cm: List[float] = []
         out_segment_type: List[str] = [] if self.__segment_type is not None else None  # type: ignore
 
-        # Vectorize chrom compare by making LAI chromosome strings
-        chr_lai = np.asarray(chromosomes).astype(str)
+        from snputils._utils.ancestry import canonical_chromosome
+
+        # Vectorize chrom compare by canonicalizing LAI chromosome strings
+        chr_lai_raw = np.asarray(chromosomes).astype(str)
+        chr_lai_canon = np.asarray([canonical_chromosome(c) for c in chr_lai_raw], dtype=object)
 
         # Search ordered endpoints on each chromosome. Keep the original row
         # order when endpoints are unsorted, as clipping uses row adjacency.
         by_chromosome = {}
-        for chrom in np.unique(chr_lai):
-            rows = np.flatnonzero(chr_lai == chrom)
+        for chrom_key in np.unique(chr_lai_canon):
+            rows = np.flatnonzero(chr_lai_canon == chrom_key)
             starts, ends = physical_pos[rows].T
             ordered = (
                 starts.dtype.kind in "iu"
                 and np.all(starts[:-1] <= starts[1:])
                 and np.all(ends[:-1] <= ends[1:])
             )
-            by_chromosome[chrom] = (rows, starts, ends, ordered)
+            is_point_markers = bool(starts.size > 1 and np.all(starts == ends))
+            by_chromosome[chrom_key] = (rows, starts, ends, ordered, is_point_markers)
 
-        def _approx_cm_len(rows, win_st, win_en, start_bp: int, end_bp: int) -> Optional[float]:
+        def _approx_cm_len(
+            rows, win_st, win_en, start_bp: int, end_bp: int, is_point_markers: bool, i0: int, i1: int
+        ) -> Optional[float]:
             if centimorgan_pos is None:
                 return None
             win_cm_st, win_cm_en = centimorgan_pos[rows].T
+            if is_point_markers:
+                if i1 <= i0:
+                    return None
+                return max(0.0, float(win_cm_en[i1] - win_cm_st[i0]))
             cm_total = 0.0
             for ws, we, cs, ce in zip(win_st, win_en, win_cm_st, win_cm_en):
                 # Overlap with [start_bp, end_bp]
@@ -528,10 +559,10 @@ class IBDObject:
             if seg_end < seg_start:
                 continue
 
-            windows = by_chromosome.get(chrom)
+            windows = by_chromosome.get(canonical_chromosome(chrom))
             if windows is None:
                 continue
-            rows, lai_st, lai_en, ordered = windows
+            rows, lai_st, lai_en, ordered, is_point_markers = windows
             if ordered:
                 lo = lai_en.searchsorted(seg_start, side="left")
                 hi = lai_st.searchsorted(seg_end, side="right")
@@ -595,10 +626,13 @@ class IBDObject:
 
                 # Identify contiguous windows where keep=True
                 idx_keep = np.where(keep)[0]
-                # Split on either nonconsecutive rows or gaps in physical coverage.
+                # Split on either nonconsecutive rows or gaps in physical interval coverage.
                 index_gaps = np.diff(idx_keep) > 1
-                coordinate_gaps = lai_st[idx_keep[1:]] > (lai_en[idx_keep[:-1]] + 1)
-                breaks = np.where(index_gaps | coordinate_gaps)[0]
+                if is_point_markers:
+                    breaks = np.where(index_gaps)[0]
+                else:
+                    coordinate_gaps = lai_st[idx_keep[1:]] > (lai_en[idx_keep[:-1]] + 1)
+                    breaks = np.where(index_gaps | coordinate_gaps)[0]
                 run_starts = np.r_[0, breaks + 1]
                 run_ends = np.r_[breaks, idx_keep.size - 1]
 
@@ -616,7 +650,7 @@ class IBDObject:
                         continue
 
                     # Compute cM length if possible, else approximate or None
-                    cm_len = _approx_cm_len(rows, lai_st, lai_en, sub_start, sub_end)
+                    cm_len = _approx_cm_len(rows, lai_st, lai_en, sub_start, sub_end, is_point_markers, i0, i1)
                     if cm_len is None and self.__length_cm is not None:
                         # Scale the original segment length by bp fraction
                         total_bp = max(1, int(seg_end - seg_start + 1))

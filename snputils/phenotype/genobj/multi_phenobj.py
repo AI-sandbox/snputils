@@ -158,10 +158,10 @@ class MultiPhenotypeObject:
             raise ValueError("At least one of 'samples' or 'indexes' must be provided.")
 
         n_samples = self.n_samples
-        sample_names = np.asarray(self.samples, dtype=object)
+        sample_names = np.asarray([str(s) for s in self.samples], dtype=object)
 
         if samples is not None:
-            samples = np.asarray(samples).ravel().astype(object)
+            samples = np.asarray([str(s) for s in np.asarray(samples).ravel()], dtype=object)
             mask_samples = np.isin(sample_names, samples)
         else:
             mask_samples = np.zeros(n_samples, dtype=bool)

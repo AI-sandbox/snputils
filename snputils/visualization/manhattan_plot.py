@@ -16,6 +16,32 @@ _DEFAULT_FIGSIZE = (12.0, 6.0)  # width : height = 2 : 1
 _X_PADDING_FRAC = 0.02  # fraction of data span added on each side
 
 
+def _parse_manhattan_chrom(value: object) -> Tuple[int, str]:
+    raw = str(value).strip()
+    clean = raw
+    if clean.lower().startswith("chrom"):
+        clean = clean[5:]
+    elif clean.lower().startswith("chr"):
+        clean = clean[3:]
+    clean = clean.strip()
+    upper = clean.upper()
+    if clean.isdigit():
+        num = int(clean)
+        return num, str(num)
+    sex_map = {
+        "X": (23, "X"),
+        "Y": (24, "Y"),
+        "XY": (25, "XY"),
+        "PAR1": (25, "XY"),
+        "PAR2": (25, "XY"),
+        "M": (26, "MT"),
+        "MT": (26, "MT"),
+    }
+    if upper in sex_map:
+        return sex_map[upper]
+    return (1000, clean or raw)
+
+
 def manhattan_plot(
     data: Union[str, pd.DataFrame],
     colors: Optional[list] = None,
@@ -74,22 +100,36 @@ def manhattan_plot(
     _colors = colors if colors is not None else _DEFAULT_COLORS
     _fs = fontsize or {}
 
-    # Scale absolute genomic positions across chromosomes
-    max_distance = 0
-    for _, chrom_data in df.groupby('#CHROM'):
-        chrom_max_pos = chrom_data['POS'].max()
-        if chrom_max_pos > max_distance:
-            max_distance = chrom_max_pos
+    chrom_col = "#CHROM" if "#CHROM" in df.columns else "CHROM"
+    if chrom_col not in df.columns or "POS" not in df.columns or "P" not in df.columns:
+        raise ValueError("Manhattan plot input must contain '#CHROM' (or 'CHROM'), 'POS', and 'P' columns.")
 
-    df['ABS_POS'] = df['POS'] + max_distance * df['#CHROM']
+    df["POS"] = pd.to_numeric(df["POS"], errors="coerce")
+    df["P"] = pd.to_numeric(df["P"], errors="coerce")
+    valid_df = df.dropna(subset=[chrom_col, "POS", "P"]).copy()
+    valid_df = valid_df[np.isfinite(valid_df["POS"]) & np.isfinite(valid_df["P"]) & (valid_df["P"] >= 0.0)]
+    if valid_df.empty:
+        raise ValueError("Manhattan plot input has no valid finite p-values to plot.")
 
-    bonferroni_threshold = significance_threshold / len(df)
+    parsed = valid_df[chrom_col].map(_parse_manhattan_chrom)
+    valid_df["_CHROM_ORDER"] = [item[0] for item in parsed]
+    valid_df["_CHROM_LABEL"] = [item[1] for item in parsed]
+
+    chrom_groups = []
+    for (order_num, label), group in valid_df.groupby(["_CHROM_ORDER", "_CHROM_LABEL"], sort=True):
+        chrom_groups.append((order_num, label, group))
+
+    # Compute cumulative genomic offsets across present chromosomes
+    spans = [float(g["POS"].max()) for _, _, g in chrom_groups]
+    max_distance = max(max(spans), 1.0)
+    inter_chrom_gap = max_distance * 0.02 if len(chrom_groups) > 1 else 0.0
+
+    bonferroni_threshold = significance_threshold / len(valid_df)
 
     if figsize is None:
         figsize = _DEFAULT_FIGSIZE
 
     plt.figure(figsize=figsize)
-    chrom_offsets = {chrom: max_distance * (chrom - 1) for chrom in range(1, 23)}
 
     _rz = scatter_rasterized_for_path(output_filename) if output_filename else False
 
@@ -99,27 +139,38 @@ def manhattan_plot(
 
     x_lo = np.inf
     x_hi = -np.inf
-    for chrom, chrom_data in df.groupby('#CHROM'):
-        chrom_data = chrom_data.copy()
-        abs_pos = chrom_data['POS'].to_numpy(dtype=np.float64) + chrom_offsets[chrom]
+    chrom_labels = []
+    chrom_positions = []
+    cursor = 0.0
+    tiny_p = np.finfo(np.float64).tiny
+
+    for idx, (order_num, label, chrom_data) in enumerate(chrom_groups):
+        pos_vals = chrom_data["POS"].to_numpy(dtype=np.float64)
+        min_pos = float(pos_vals.min())
+        max_pos = float(pos_vals.max())
+        offset = cursor - min_pos if len(chrom_groups) > 1 else 0.0
+        abs_pos = pos_vals + offset
         x_lo = min(x_lo, float(abs_pos.min()))
         x_hi = max(x_hi, float(abs_pos.max()))
+        p_clamped = np.maximum(chrom_data["P"].to_numpy(dtype=np.float64), tiny_p)
+        color_idx = (order_num + 1) % len(_colors) if order_num < 1000 else idx % len(_colors)
         plt.scatter(
             abs_pos,
-            -np.log10(chrom_data['P']),
-            color=_colors[int(chrom + 1) % len(_colors)],
+            -np.log10(p_clamped),
+            color=_colors[int(color_idx)],
             **scatter_kw,
         )
+        chrom_labels.append(label)
+        chrom_positions.append(0.5 * (float(abs_pos.min()) + float(abs_pos.max())))
+        cursor = float(abs_pos.max()) + inter_chrom_gap
 
     x_span = x_hi - x_lo
     x_pad = x_span * _X_PADDING_FRAC if x_span > 0 else max_distance * _X_PADDING_FRAC
     plt.xlim(x_lo - x_pad, x_hi + x_pad)
-    chrom_labels = [str(c) for c in range(1, 23)]
-    chrom_positions = [chrom_offsets[c] + max_distance / 2 for c in range(1, 23)]
     plt.xticks(chrom_positions, chrom_labels)
 
     plt.axhline(
-        y=-np.log10(bonferroni_threshold),
+        y=-np.log10(max(bonferroni_threshold, tiny_p)),
         color=line_color,
         linestyle='--',
         linewidth=line_width,
@@ -132,7 +183,8 @@ def manhattan_plot(
     style_association_axes(hide_bottom=True, y_floor=0)
 
     plt.tight_layout()
-    if save:
+    should_save = bool(output_filename) if save is None else bool(save)
+    if should_save and output_filename is not None:
         skw = default_savefig_kwargs(output_filename)
         plt.savefig(output_filename, **skw)
     if output_filename is None:

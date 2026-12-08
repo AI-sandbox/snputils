@@ -73,13 +73,17 @@ def qq_plot(
 
     _fs = fontsize or {}
 
-    p_values = df['P'].dropna().values
+    p_numeric = pd.to_numeric(df['P'], errors='coerce').dropna().to_numpy(dtype=np.float64)
+    p_values = p_numeric[np.isfinite(p_numeric) & (p_numeric >= 0.0)]
     n = len(p_values)
+    if n == 0:
+        raise ValueError("QQ plot input has no valid finite p-values to plot.")
 
-    observed = np.sort(-np.log10(p_values))[::-1]
+    tiny_p = np.finfo(np.float64).tiny
+    observed = np.sort(-np.log10(np.maximum(p_values, tiny_p)))[::-1]
     expected = -np.log10(np.arange(1, n + 1) / (n + 1))
 
-    bonferroni_threshold = -np.log10(significance_threshold / n)
+    bonferroni_threshold = -np.log10(max(significance_threshold / n, tiny_p))
 
     _rz = scatter_rasterized_for_path(output_filename) if output_filename else False
 
@@ -111,7 +115,8 @@ def qq_plot(
     style_association_axes(y_floor=0, x_floor=0)
 
     plt.tight_layout()
-    if save:
+    should_save = bool(output_filename) if save is None else bool(save)
+    if should_save and output_filename is not None:
         skw = default_savefig_kwargs(output_filename)
         plt.savefig(output_filename, **skw)
     if output_filename is None:

@@ -170,7 +170,7 @@ class MSPWriter(LAIBaseWriter):
                     f"{a}={ancestries_codes[ai]}" for ai, a in enumerate(ancestries)
                 )
                 f.write(first_line.rstrip('\r\n') + '\n')
-                f.write(second_line + '\n')
+            f.write(second_line + '\n')
             
             lai_df.to_csv(f, sep="\t", index=False, header=False)
 

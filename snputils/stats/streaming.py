@@ -8,8 +8,8 @@ import numpy as np
 
 from snputils._utils.ancestry import align_lai_columns, identifier_strings, known_lai_mask
 from snputils._utils.allele_freq import (
-    _ancestry_mask, _observed_heterozygotes, _pseudohaploid_scan_length,
-    _validate_allele_freq_genotypes, aggregate_pop_allele_freq,
+    _ancestry_mask, _called_observations_per_sample, _observed_heterozygotes,
+    _pseudohaploid_scan_length, _validate_allele_freq_genotypes, aggregate_pop_allele_freq,
 )
 
 
@@ -174,8 +174,8 @@ def _frequency_chunks_with_lai(chunks, ancestry, lai_object, lai_window_mapper):
         elif n_samples != expected_count or sample_ids != expected_ids:
             raise ValueError("Genotype samples must be aligned across chunks.")
 
-        calldata_lai = getattr(chunk, "calldata_lai", None)
-        if ancestry is not None and calldata_lai is None:
+        calldata_lai = None
+        if ancestry is not None:
             if lai_window_mapper is not None:
                 variants_chrom = getattr(chunk, "variants_chrom", None)
                 variants_pos = getattr(chunk, "variants_pos", None)
@@ -191,8 +191,12 @@ def _frequency_chunks_with_lai(chunks, ancestry, lai_object, lai_window_mapper):
                     samples=sample_ids,
                 )
             elif lai_object is not None:
-                converted_lai = lai_object.convert_to_snp_level(snpobject=chunk, lai_format="3D")
+                converted_lai = lai_object.convert_to_snp_level(
+                    snpobject=chunk, lai_format="3D", inplace=False
+                )
                 calldata_lai = converted_lai.calldata_lai
+            else:
+                calldata_lai = getattr(chunk, "calldata_lai", None)
 
         if ancestry is not None and calldata_lai is None:
             raise ValueError(
@@ -287,24 +291,45 @@ def allele_freq_stream(
     # Keep only the detection prefix buffered, including for one-shot readers.
     pseudo_samples = None
     if pseudohaploid is not False:
-        remaining = _pseudohaploid_scan_length(pseudohaploid)
+        target_len = _pseudohaploid_scan_length(pseudohaploid)
         prefix = []
-        for arrays in prepared:
-            gt, _, ploidy, lai = arrays
-            observed = _observed_heterozygotes(
-                gt[:remaining], None if ploidy is None else ploidy[:remaining],
-                ancestry, None if lai is None else lai[:remaining],
-            )
-            if pseudo_samples is None:
-                pseudo_samples = ~observed
-            else:
-                pseudo_samples &= ~observed
-            remaining -= len(gt)
-            if remaining <= 0:
-                prefix.append(arrays)
-                break
-            # A reader can refill its buffers on the next iteration.
-            prefix.append(tuple(None if arr is None else arr.copy() for arr in arrays))
+        if pseudohaploid is True:
+            observed_het = None
+            called_obs = None
+            for arrays in prepared:
+                gt, _, ploidy, lai = arrays
+                obs_chunk = _observed_heterozygotes(gt, ploidy, ancestry, lai)
+                cal_chunk = _called_observations_per_sample(gt, ploidy, ancestry, lai)
+                if observed_het is None:
+                    observed_het = obs_chunk.copy()
+                    called_obs = cal_chunk.copy()
+                else:
+                    observed_het |= obs_chunk
+                    called_obs += cal_chunk
+                if np.all(observed_het | (called_obs >= target_len)):
+                    prefix.append(arrays)
+                    break
+                prefix.append(tuple(None if arr is None else arr.copy() for arr in arrays))
+            if observed_het is not None and called_obs is not None:
+                pseudo_samples = (~observed_het) & (called_obs > 0)
+        else:
+            remaining = target_len
+            for arrays in prepared:
+                gt, _, ploidy, lai = arrays
+                observed = _observed_heterozygotes(
+                    gt[:remaining], None if ploidy is None else ploidy[:remaining],
+                    ancestry, None if lai is None else lai[:remaining],
+                )
+                if pseudo_samples is None:
+                    pseudo_samples = ~observed
+                else:
+                    pseudo_samples &= ~observed
+                remaining -= len(gt)
+                if remaining <= 0:
+                    prefix.append(arrays)
+                    break
+                # A reader can refill its buffers on the next iteration.
+                prefix.append(tuple(None if arr is None else arr.copy() for arr in arrays))
         prepared = chain(prefix, prepared)
         del prefix
 

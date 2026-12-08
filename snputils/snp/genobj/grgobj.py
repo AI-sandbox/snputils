@@ -135,9 +135,25 @@ class GRGObject:
         return (self._grg_count("num_mutations"), self._grg_count("num_samples"))
 
     def allele_freq(self) -> np.ndarray:
-        # allele frequency array
-        al_freq = np.ones(self.genotypes.num_samples) / self.genotypes.num_samples
-        return pyg.dot_product(self.genotypes, al_freq, pyg.TraversalDirection.UP)
+        n_mutations = int(self.genotypes.num_mutations)
+        n_haplotypes = int(self.genotypes.num_samples)
+        if n_mutations == 0:
+            return np.empty(0, dtype=np.float64)
+        if n_haplotypes == 0:
+            return np.full(n_mutations, np.nan, dtype=np.float64)
+        if not bool(getattr(self.genotypes, "has_missing_data", False)):
+            al_freq = np.ones(n_haplotypes, dtype=np.float64) / n_haplotypes
+            return pyg.dot_product(self.genotypes, al_freq, pyg.TraversalDirection.UP)
+        ones = np.ones((1, n_haplotypes), dtype=np.float64)
+        miss = np.zeros((1, n_mutations), dtype=np.float64)
+        alt = pyg.matmul(self.genotypes, ones, pyg.TraversalDirection.UP, miss=miss)[0]
+        called = n_haplotypes - miss[0]
+        return np.divide(
+            alt,
+            called,
+            out=np.full(n_mutations, np.nan, dtype=np.float64),
+            where=called > 0,
+        )
 
     def dot_product(self, array: np.ndarray, traversal_direction: pyg.TraversalDirection):
         return pyg.dot_product(self.genotypes, array, traversal_direction)
@@ -262,6 +278,8 @@ class GRGObject:
         def _empty(shape):
             return np.empty(shape, dtype=np.int8)
 
+        has_missing = bool(getattr(grg, "has_missing_data", False))
+        calldata_ploidy = None
         if return_dosage:
             if n_mutations == 0:
                 genotypes = _empty((0, n_individuals))
@@ -269,12 +287,31 @@ class GRGObject:
                 mutation_eye = np.eye(n_mutations, dtype=np.float64)
                 hap_matrix = pyg.matmul(grg, mutation_eye, pyg.TraversalDirection.DOWN)
                 genotypes = np.rint(hap_matrix).astype(np.int8, copy=False)
+                if has_missing:
+                    miss_matrix = pyg.matmul(
+                        grg,
+                        np.zeros_like(mutation_eye),
+                        pyg.TraversalDirection.DOWN,
+                        miss=mutation_eye,
+                    )
+                    genotypes[np.rint(miss_matrix) > 0] = -1
             else:
                 mutation_eye = np.eye(n_mutations, dtype=np.float64)
                 diploid_matrix = pyg.matmul(
                     grg, mutation_eye, pyg.TraversalDirection.DOWN, by_individual=True
                 )
                 genotypes = np.rint(diploid_matrix).astype(np.int8, copy=False)
+                if has_missing:
+                    miss_ind = pyg.matmul(
+                        grg,
+                        np.zeros_like(mutation_eye),
+                        pyg.TraversalDirection.DOWN,
+                        by_individual=True,
+                        miss=mutation_eye,
+                    )
+                    genotypes[np.rint(miss_ind) > 0] = -1
+            if ploidy != 2:
+                calldata_ploidy = np.full((n_mutations, n_individuals), ploidy, dtype=np.uint8)
             sample_ids = self._sample_ids(n_individuals, sample_prefix)
         else:
             if ploidy != 2:
@@ -288,6 +325,14 @@ class GRGObject:
                 mutation_eye = np.eye(n_mutations, dtype=np.float64)
                 hap_matrix = pyg.matmul(grg, mutation_eye, pyg.TraversalDirection.DOWN)
                 hap_matrix = np.rint(hap_matrix).astype(np.int8, copy=False)
+                if has_missing:
+                    miss_matrix = pyg.matmul(
+                        grg,
+                        np.zeros_like(mutation_eye),
+                        pyg.TraversalDirection.DOWN,
+                        miss=mutation_eye,
+                    )
+                    hap_matrix[np.rint(miss_matrix) > 0] = -1
                 genotypes = hap_matrix.reshape(n_mutations, n_individuals, ploidy)
             sample_ids = self._sample_ids(n_individuals, sample_prefix)
 
@@ -312,6 +357,7 @@ class GRGObject:
 
         return SNPObject(
             genotypes=genotypes,
+            calldata_ploidy=calldata_ploidy,
             samples=sample_ids,
             variants_ref=variants_ref,
             variants_alt=variants_alt,

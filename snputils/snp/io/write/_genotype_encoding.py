@@ -61,6 +61,7 @@ def plink_hardcalls(
     genotypes: np.ndarray,
     *,
     ploidy: Optional[np.ndarray],
+    non_diploid: Optional[np.ndarray] = None,
     rename_missing_values: bool,
     before: Union[int, float, str],
     after: Union[int, float, str],
@@ -68,6 +69,20 @@ def plink_hardcalls(
     hardcalls = phased_to_hardcalls(
         genotypes, rename_missing_values=rename_missing_values, before=before, after=after,
     )
+    gt = np.asarray(genotypes)
+    if non_diploid is not None and gt.ndim == 3 and gt.shape[2] == 2:
+        first, second = gt[..., 0], gt[..., 1]
+        if np.issubdtype(gt.dtype, np.number):
+            if gt.dtype.kind in "biu":
+                haploid = non_diploid[:, None] & (first >= 0) & (second < 0)
+            else:
+                haploid = (
+                    non_diploid[:, None]
+                    & np.isfinite(first) & (first >= 0)
+                    & (_missing_mask(second, before) | ~np.isfinite(second))
+                )
+            if np.any(haploid):
+                hardcalls[haploid] = (2 * first[haploid]).astype(np.int8)
     if ploidy is not None:
         validate_hardcall_ploidy(hardcalls, ploidy)
         hardcalls[(ploidy == 1) & (hardcalls == 1)] = 2

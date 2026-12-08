@@ -235,7 +235,7 @@ def _remove_hla_windows(lai_obj) -> int:
             continue
         start_pos = int(lai_obj.physical_pos[i, 0])
         end_pos = int(lai_obj.physical_pos[i, 1])
-        if (HLA_START <= start_pos <= HLA_END) or (HLA_START <= end_pos <= HLA_END):
+        if int(start_pos) <= HLA_END and int(end_pos) >= HLA_START:
             indexes_to_remove.append(i)
 
     if indexes_to_remove:
@@ -336,12 +336,19 @@ def _align_samples(
     covar_samples: Optional[Sequence[str]] = None,
     covar_matrix: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, List[str], Optional[np.ndarray]]:
-    sample_to_idx = {sample_id: idx for idx, sample_id in enumerate(lai_samples)}
+    sample_to_idx: Dict[str, int] = {}
+    duplicate_lai_ids: Set[str] = set()
+    for idx, sample_id in enumerate(lai_samples):
+        sid_key = str(sample_id)
+        if sid_key in sample_to_idx:
+            duplicate_lai_ids.add(sid_key)
+        else:
+            sample_to_idx[sid_key] = idx
     covar_to_idx: Optional[Dict[str, int]] = None
     if covar_samples is not None:
         if covar_matrix is None:
             raise ValueError("Internal error: covariate samples provided without covariate matrix.")
-        covar_to_idx = {sample_id: idx for idx, sample_id in enumerate(covar_samples)}
+        covar_to_idx = {str(sample_id): idx for idx, sample_id in enumerate(covar_samples)}
 
     lai_indexes: List[int] = []
     y_aligned: list = []
@@ -349,23 +356,29 @@ def _align_samples(
     aligned_samples: List[str] = []
 
     for sid, yi in zip(phe_samples, y):
-        if keep_ids is not None and sid not in keep_ids:
+        sid_str = str(sid)
+        if keep_ids is not None and sid_str not in keep_ids:
             continue
-        if remove_ids is not None and sid in remove_ids:
+        if remove_ids is not None and sid_str in remove_ids:
             continue
 
-        idx = sample_to_idx.get(sid)
+        idx = sample_to_idx.get(sid_str)
         if idx is None:
             continue
+        if sid_str in duplicate_lai_ids:
+            raise ValueError(
+                f"Local ancestry sample ID {sid_str!r} matches multiple samples. "
+                "Admixture mapping requires unique matched individual IDs."
+            )
         if covar_to_idx is not None:
-            cov_idx = covar_to_idx.get(sid)
+            cov_idx = covar_to_idx.get(sid_str)
             if cov_idx is None:
                 continue
         lai_indexes.append(idx)
         y_aligned.append(float(yi) if quantitative else int(yi))
         if covar_to_idx is not None and covar_matrix is not None:
             covar_aligned.append(covar_matrix[cov_idx].astype(np.float64, copy=False))
-        aligned_samples.append(sid)
+        aligned_samples.append(sid_str)
 
     if not lai_indexes:
         raise ValueError("No overlapping samples between phenotype and LAI source.")
@@ -604,11 +617,12 @@ def run_admixture_mapping(
     if isinstance(lai_source, LocalAncestryObject):
         laiobj = lai_source
         lai_reader = None
-        lai_samples = (
-            list(laiobj.samples)
-            if laiobj.samples is not None
-            else [str(hap)[:-2] for hap in laiobj.haplotypes[0::2]]
-        )
+        if laiobj.samples is not None:
+            lai_samples = [str(s) for s in laiobj.samples]
+        elif laiobj.haplotypes is not None:
+            lai_samples = [str(hap)[:-2] for hap in laiobj.haplotypes[0::2]]
+        else:
+            raise ValueError("LocalAncestryObject must include sample or haplotype identifiers.")
         ancestry_map = laiobj.ancestry_map
     else:
         laiobj = None
@@ -760,7 +774,7 @@ def run_admixture_mapping(
                         chrom_int = _chromosome_as_int(chrom)
                         if chrom_int != 6:
                             continue
-                        if (HLA_START <= int(chunk_starts[i]) <= HLA_END) or (HLA_START <= int(chunk_ends[i]) <= HLA_END):
+                        if int(chunk_starts[i]) <= HLA_END and int(chunk_ends[i]) >= HLA_START:
                             keep_mask[i] = False
 
                     removed_hla_windows_total += int((~keep_mask).sum())

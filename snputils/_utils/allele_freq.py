@@ -57,23 +57,46 @@ def _pseudohaploid_scan_length(option):
 
 
 def _observed_heterozygotes(genotypes, ploidy=None, ancestry=None, calldata_lai=None):
-    """Detect a single observed ALT among the selected haplotypes, as in eager scans."""
+    """Detect observed heterozygous calls among the selected genotypes."""
     gt = _genotypes_with_missing(genotypes)
     if gt.dtype.kind not in "biuf":
         gt = gt.astype(float)
     if gt.ndim not in (2, 3):
         raise ValueError("'genotypes' must be 2D or 3D array")
     if gt.ndim == 3:
-        alt = gt == 1
         if ancestry is not None:
+            alt = gt == 1
             lai = _normalize_lai_for_mask(calldata_lai, n_snps=gt.shape[0], n_samples=gt.shape[1])
             alt &= np.ma.filled(_ancestry_mask(lai, ancestry), False)
-        het = alt.sum(axis=2) == 1
+            het = alt.sum(axis=2) == 1
+        else:
+            called = (gt >= 0) if gt.dtype.kind in "biu" else (np.isfinite(gt) & (gt >= 0))
+            het = called[..., 0] & called[..., 1] & (gt[..., 0] != gt[..., 1])
     else:
         het = gt == 1
         if ploidy is not None:
             het &= ploidy == 2
     return np.any(het, axis=0)
+
+
+def _called_observations_per_sample(genotypes, ploidy=None, ancestry=None, calldata_lai=None) -> np.ndarray:
+    """Count called diploid/selected observations per sample in a genotype block."""
+    gt = _genotypes_with_missing(genotypes)
+    if gt.dtype.kind not in "biuf":
+        gt = gt.astype(float)
+    called = (gt >= 0) if gt.dtype.kind in "biu" else (np.isfinite(gt) & (gt >= 0))
+    if gt.ndim == 3:
+        if ancestry is not None:
+            lai = _normalize_lai_for_mask(calldata_lai, n_snps=gt.shape[0], n_samples=gt.shape[1])
+            called &= np.ma.filled(_ancestry_mask(lai, ancestry), False)
+            site_called = np.any(called, axis=2)
+        else:
+            site_called = called[..., 0] & called[..., 1]
+    else:
+        site_called = called
+        if ploidy is not None:
+            site_called = site_called & (ploidy == 2)
+    return np.sum(site_called, axis=0, dtype=np.int64)
 
 
 def _aggregate_2d_integer_genotypes(
@@ -287,9 +310,23 @@ def aggregate_pop_allele_freq(
 
     if pseudohaploid is not False:
         n = _pseudohaploid_scan_length(pseudohaploid)
-        ploidy = None if calldata_ploidy is None else calldata_ploidy[:n]
-        lai_prefix = None if calldata_lai is None else calldata_lai[:n]
-        pseudohaploid_samples = ~_observed_heterozygotes(gt[:n], ploidy, ancestry, lai_prefix)
+        if pseudohaploid is True:
+            observed_het = np.zeros(n_samples, dtype=bool)
+            called_obs = np.zeros(n_samples, dtype=np.int64)
+            for start in range(0, n_snps, n):
+                stop = min(start + n, n_snps)
+                chunk_gt = gt[start:stop]
+                chunk_ploidy = None if calldata_ploidy is None else calldata_ploidy[start:stop]
+                chunk_lai = None if calldata_lai is None else calldata_lai[start:stop]
+                observed_het |= _observed_heterozygotes(chunk_gt, chunk_ploidy, ancestry, chunk_lai)
+                called_obs += _called_observations_per_sample(chunk_gt, chunk_ploidy, ancestry, chunk_lai)
+                if np.all(observed_het | (called_obs >= n)):
+                    break
+            pseudohaploid_samples = (~observed_het) & (called_obs > 0)
+        else:
+            ploidy = None if calldata_ploidy is None else calldata_ploidy[:n]
+            lai_prefix = None if calldata_lai is None else calldata_lai[:n]
+            pseudohaploid_samples = ~_observed_heterozygotes(gt[:n], ploidy, ancestry, lai_prefix)
 
     if phased_integer and gt.shape[2] == 2 and pseudohaploid_samples is None:
         return _aggregate_phased_integer_genotypes(gt, pop_indices, pops, ancestry_mask=mask)

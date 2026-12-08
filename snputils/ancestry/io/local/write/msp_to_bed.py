@@ -77,13 +77,16 @@ def _get_bed_data(
     anc = msp_df[sample].iloc[0]
     ancestry_labels = [ancestry_label(anc)]
 
+    curr_chm = msp_df["#chm"].iloc[0]
     for i, row_anc in enumerate(msp_df[sample].iloc[1:]):
         row = i + 1
-        if row_anc != anc:
+        row_chm = msp_df["#chm"].iloc[row]
+        if row_anc != anc or row_chm != curr_chm:
             anc = row_anc
+            curr_chm = row_chm
             epos.append(msp_df["epos"].iloc[row - 1])
             egpos.append(msp_df["egpos"].iloc[row - 1])
-            chm.append(msp_df["#chm"].iloc[row])
+            chm.append(row_chm)
             ancestry_labels.append(ancestry_label(row_anc))
             spos.append(msp_df["spos"].iloc[row])
             sgpos.append(msp_df["sgpos"].iloc[row])
@@ -124,20 +127,23 @@ def _fill_missing_segments(bed_df: pd.DataFrame, build: str) -> pd.DataFrame:
     from snputils.visualization.constants import CHROM_SIZES  # lazy – avoids circular import
 
     new_segments = []
+    chr_str_series = bed_df["#chr"].astype(str)
+    norm_chr_series = chr_str_series.str.replace(r"^[cC][hH][rR]", "", regex=True)
     for chrom, size in CHROM_SIZES[build].items():
         for chr_copy in [1, 2]:
             chrom_df = bed_df[
-                (bed_df["#chr"].astype(str) == str(chrom))
+                (norm_chr_series == str(chrom))
                 & (bed_df["chrCopy"] == chr_copy)
             ]
             if chrom_df.empty:
                 continue
+            chrom_label = chrom_df["#chr"].iloc[0]
             first_start = chrom_df["start"].min()
             last_end = chrom_df["stop"].max()
             if first_start > 0:
                 new_segments.append(
                     {
-                        "#chr": chrom,
+                        "#chr": chrom_label,
                         "start": 0,
                         "stop": first_start - 1,
                         "feature": 0,
@@ -149,7 +155,7 @@ def _fill_missing_segments(bed_df: pd.DataFrame, build: str) -> pd.DataFrame:
             if last_end < size:
                 new_segments.append(
                     {
-                        "#chr": chrom,
+                        "#chr": chrom_label,
                         "start": last_end + 1,
                         "stop": size,
                         "feature": 0,
@@ -259,12 +265,16 @@ def msp_files_to_bed(
         List[str]: Paths to the generated BED files, one per sample.
     """
     root = pathlib.Path(root)
+    root.mkdir(parents=True, exist_ok=True)
     all_files: List[str] = []
 
     with open(msp_files[0]) as f:
-        _ = f.readline()
-        second_line = f.readline()
-    header = second_line.split("\t")
+        first_line = f.readline().rstrip("\r\n")
+        if first_line.startswith("#Subpopulation"):
+            header_raw = f.readline().rstrip("\r\n")
+        else:
+            header_raw = first_line
+    header = header_raw.split("\t")
     samples = header[6:]
     paired_samples = [samples[i : i + 2] for i in range(0, len(samples), 2)]
 
@@ -289,13 +299,16 @@ def msp_files_to_bed(
             msp_df = pd.read_csv(msp_file, sep="\t", comment="#", names=header)
 
             with open(msp_file, "r") as fh:
-                header_line = (
-                    fh.readline().strip().replace("#Subpopulation order/codes: ", "")
-                )
-            original_mapping = {
-                label.split("=")[0]: int(label.split("=")[1])
-                for label in header_line.split("\t")
-            }
+                raw_first = fh.readline().strip()
+            if raw_first.startswith("#Subpopulation"):
+                header_line = raw_first.replace("#Subpopulation order/codes: ", "")
+                original_mapping = {
+                    label.split("=")[0]: int(label.split("=")[1])
+                    for label in header_line.split("\t")
+                    if "=" in label
+                }
+            else:
+                original_mapping = {}
 
             if isinstance(color_map, str):
                 _color_dict = _load_color_map(color_map)

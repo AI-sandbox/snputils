@@ -128,13 +128,24 @@ def _read_len_prefixed_text(handle, len_size: int, context: str) -> str:
 def _read_sample_file(sample_path: Union[str, bytes, Path], n_samples: int) -> np.ndarray:
     samples: list[str] = []
     with _open_textfile(str(sample_path), "rt") as handle:
+        header_line = next(handle, None)
         next(handle, None)
-        next(handle, None)
+        header_parts = header_line.split() if header_line is not None else []
+        upper_parts = [part.lstrip("#").upper() for part in header_parts]
+        if "ID_2" in upper_parts:
+            sample_col = upper_parts.index("ID_2")
+        elif "IID" in upper_parts:
+            sample_col = upper_parts.index("IID")
+        elif len(header_parts) >= 2:
+            sample_col = 1
+        else:
+            sample_col = 0
         for line in handle:
             line = line.strip()
             if not line:
                 continue
-            samples.append(line.split()[0])
+            parts = line.split()
+            samples.append(parts[sample_col] if sample_col < len(parts) else parts[0])
     if len(samples) != n_samples:
         raise ValueError("BGEN sample file contains an inconsistent number of samples.")
     return np.asarray(samples, dtype=object)
@@ -164,11 +175,16 @@ class _DirectBGENFile:
             raise NotImplementedError("Native BGENReader currently supports BGEN layout 2 files.")
         if self.header.compression not in (0, 1, 2):
             raise ValueError("Unsupported BGEN compression flag.")
-        if self.header.has_sample_ids:
-            self.samples = self._read_embedded_samples(self.header.n_samples)
-        elif self.sample_path:
+        embedded_samples = (
+            self._read_embedded_samples(self.header.n_samples)
+            if self.header.has_sample_ids
+            else None
+        )
+        if self.sample_path:
             resolved_sample_path = _resolve_compressed_path(self.sample_path)
             self.samples = _read_sample_file(resolved_sample_path, self.header.n_samples)
+        elif embedded_samples is not None:
+            self.samples = embedded_samples
         else:
             self.samples = np.asarray([str(idx) for idx in range(self.header.n_samples)], dtype=object)
 

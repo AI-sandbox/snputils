@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from snputils.phenotype.genobj.covarobj import CovariateObject
+from snputils.phenotype.io.read.phenotypeReader import _open_text
 
 log = logging.getLogger(__name__)
 
@@ -63,7 +64,8 @@ def read_covar_file(
     variance_standardize: bool = False,
 ) -> Tuple[List[str], List[str], np.ndarray]:
     """Read a PLINK-style covariate table with an ``IID`` column."""
-    covar_df = pd.read_csv(path, sep=r"\s+", dtype=str)
+    with _open_text(Path(path)) as handle:
+        covar_df = pd.read_csv(handle, sep=r"\s+", dtype=str)
     if covar_df.empty:
         raise ValueError("Empty covariate file.")
 
@@ -80,7 +82,13 @@ def read_covar_file(
     covar_start = lowered.index("IID") + 1
     if covar_start >= len(columns):
         raise ValueError("Covariate file header does not contain covariate columns.")
-    all_covar_cols = columns[covar_start:]
+    all_covar_cols = [
+        col
+        for col, norm in zip(columns[covar_start:], lowered[covar_start:])
+        if norm != "FID"
+    ]
+    if not all_covar_cols:
+        raise ValueError("Covariate file header does not contain covariate columns.")
 
     selected_rel = parse_covar_col_nums(col_nums, len(all_covar_cols))
     selected_cols = [all_covar_cols[idx] for idx in selected_rel]
@@ -89,9 +97,20 @@ def read_covar_file(
     covar_numeric = covar_df[selected_cols].copy()
     for col in selected_cols:
         coldata = covar_numeric[col].astype(str).str.strip()
-        if str(col).upper() == "SEX":
+        if str(col).lstrip("#").upper() == "SEX":
             coldata = coldata.str.upper().replace(
-                {"MALE": "1", "M": "1", "FEMALE": "2", "F": "2", "UNKNOWN": "", "NA": "", "NAN": ""}
+                {
+                    "MALE": "1",
+                    "M": "1",
+                    "FEMALE": "2",
+                    "F": "2",
+                    "0": "",
+                    "-9": "",
+                    ".": "",
+                    "UNKNOWN": "",
+                    "NA": "",
+                    "NAN": "",
+                }
             )
         covar_numeric[col] = pd.to_numeric(coldata, errors="coerce")
     complete = ~covar_numeric.isna().any(axis=1)

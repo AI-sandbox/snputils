@@ -103,13 +103,29 @@ def _coerce_covar_source(
 
 def _read_sample_list(path: Union[str, Path]) -> Set[str]:
     selected: Set[str] = set()
+    iid_col: Optional[int] = None
+    saw_first_line = False
     with open(path, "r", encoding="utf-8") as handle:
         for raw_line in handle:
             line = raw_line.strip()
-            if not line or line.startswith("#"):
+            if not line:
+                continue
+            if line.startswith("#"):
+                header_tokens = [tok.lstrip("#").upper() for tok in line.split() if tok.lstrip("#")]
+                if "IID" in header_tokens:
+                    iid_col = header_tokens.index("IID")
                 continue
             parts = line.split()
-            if len(parts) >= 2:
+            if not saw_first_line:
+                saw_first_line = True
+                upper_tokens = [tok.upper() for tok in parts]
+                if "IID" in upper_tokens and upper_tokens[0] in {"FID", "IID"}:
+                    iid_col = upper_tokens.index("IID")
+                    continue
+            if iid_col is not None:
+                if iid_col < len(parts):
+                    selected.add(str(parts[iid_col]))
+            elif len(parts) >= 2:
                 selected.add(str(parts[1]))
             else:
                 selected.add(str(parts[0]))
@@ -278,7 +294,9 @@ def _prepare_fwl(y: np.ndarray, covar_matrix: np.ndarray) -> Tuple[np.ndarray, n
     q = np.column_stack((intercept, u[:, singular > tolerance]))
     y_centered = y.astype(np.float64) - y[0]
     y_centered -= y_centered.mean()
-    return y_centered - q @ (q.T @ y_centered), q
+    y_resid = y_centered - q @ (q.T @ y_centered)
+    y_resid = y_resid - q @ (q.T @ y_resid)
+    return y_resid, q
 
 
 def _fit_linear_batch_with_covariates(
@@ -303,13 +321,24 @@ def _fit_linear_batch_with_covariates(
     projected = dosage_f64 @ q
     dosage_sq_sum = np.einsum("ij,ij->i", dosage_f64, dosage_f64)
     sxx = dosage_sq_sum - np.einsum("ij,ij->i", projected, projected)
-    # Near dependence, subtracting projected sums of squares loses precision.
-    # Form the residual directly for these variants and reject unidentifiable effects.
-    roundoff = max(q.shape) * np.finfo(float).eps
-    for i in np.flatnonzero(sxx <= roundoff * dosage_sq_sum):
+    sxy = dosage_f64 @ y_resid
+    yss = float(np.sum(y_resid * y_resid))
+
+    # Recompute explicit two-pass residuals where subtraction loses precision.
+    refine_idx = np.flatnonzero(sxx <= 1e-8 * np.maximum(dosage_sq_sum, 1.0))
+    explicit_sse = {}
+    for i in refine_idx:
         residual = dosage_f64[i] - q @ projected[i]
-        sxx[i] = residual @ residual
-    no_var = sxx <= roundoff**2 * dosage_sq_sum
+        residual = residual - q @ (q.T @ residual)
+        sxx_i = float(residual @ residual)
+        sxx[i] = sxx_i
+        sxy[i] = float(residual @ y_resid)
+        if sxx_i > 0.0:
+            b_i = sxy[i] / sxx_i
+            err_vec = y_resid - b_i * residual
+            explicit_sse[int(i)] = float(err_vec @ err_vec)
+
+    no_var = sxx <= 1e-12 * np.maximum(dosage_sq_sum, 1.0)
     errcode_out[no_var] = "NO_VARIATION"
 
     can_fit = ~no_var
@@ -318,12 +347,14 @@ def _fit_linear_batch_with_covariates(
         return beta_out, se_out, t_out, p_out, errcode_out
 
     sxx_fit = sxx[fit_idx]
-    sxy = dosage_f64 @ y_resid
     sxy_fit = sxy[fit_idx]
     beta_fit = sxy_fit / sxx_fit
 
-    yss = float(np.sum(y_resid * y_resid))
     sse_fit = yss - beta_fit * sxy_fit
+    if explicit_sse:
+        for pos_j, row_i in enumerate(fit_idx.tolist()):
+            if row_i in explicit_sse:
+                sse_fit[pos_j] = explicit_sse[row_i]
     sse_fit = np.maximum(sse_fit, 0.0)
     mse_fit = sse_fit / df
     se_fit = np.sqrt(mse_fit / sxx_fit)
@@ -508,6 +539,8 @@ def _fit_firth_logistic_with_covariates(
     covar: np.ndarray,
     max_iter: int = 100,
     tol: float = 1e-8,
+    *,
+    covar_orthonormal: bool = False,
 ) -> Optional[_RegressionResult]:
     n_samples = int(y.size)
     if n_samples <= 0:
@@ -520,6 +553,28 @@ def _fit_firth_logistic_with_covariates(
 
     g = dosage.astype(np.float64, copy=False)
     c = covar.astype(np.float64, copy=False)
+    if not np.all(np.isfinite(g)) or not np.all(np.isfinite(c)):
+        return None
+    if not covar_orthonormal and c.ndim == 2 and c.shape[1] > 0:
+        c_c = c - np.mean(c, axis=0, keepdims=True)
+        c_c -= np.mean(c_c, axis=0, keepdims=True)
+        norms = np.linalg.norm(c_c, axis=0)
+        var_cols = norms > 0.0
+        if np.any(var_cols):
+            c_scaled = c_c[:, var_cols] / norms[var_cols][None, :]
+            u_c, s_c, _ = np.linalg.svd(c_scaled, full_matrices=False)
+            tol_c = s_c.max(initial=0.0) * max(c_c.shape) * np.finfo(np.float64).eps
+            u_keep = u_c[:, s_c > tol_c]
+            if u_keep.shape[1] > 0:
+                u_keep = u_keep - np.mean(u_keep, axis=0, keepdims=True)
+                q_c, _ = np.linalg.qr(u_keep, mode="reduced")
+                q_c = q_c - np.mean(q_c, axis=0, keepdims=True)
+                q_c, _ = np.linalg.qr(q_c, mode="reduced")
+                c = q_c * math.sqrt(float(n_samples))
+            else:
+                c = np.empty((n_samples, 0), dtype=np.float64)
+        else:
+            c = np.empty((n_samples, 0), dtype=np.float64)
     x = np.concatenate(
         [
             np.ones((n_samples, 1), dtype=np.float64),
@@ -530,6 +585,8 @@ def _fit_firth_logistic_with_covariates(
     )
     p = x.shape[1]
     if n_samples <= p:
+        return None
+    if int(np.linalg.matrix_rank(x)) < p:
         return None
 
     case_rate = float(np.mean(y))
@@ -578,6 +635,13 @@ def _fit_firth_logistic_with_covariates(
     mu = _expit(eta)
     w = mu * (1.0 - mu)
     info = x.T @ (x * w[:, None])
+    eigvals = np.linalg.eigvalsh(info)
+    if (
+        not np.all(np.isfinite(eigvals))
+        or float(eigvals[0]) <= _LOGISTIC_MIN_INFO_EIG
+        or float(eigvals[0]) < _LOGISTIC_MIN_INFO_RCOND * float(eigvals[-1])
+    ):
+        return None
     try:
         info_inv = np.linalg.inv(info)
     except np.linalg.LinAlgError:
@@ -647,15 +711,14 @@ def _prepare_logistic_covar_state(
         # The batch fitter reports NO_OBS without using a covariate state.
         return None
 
-    k1 = 1 + n_covar
-
     y = y_binary.astype(np.float64, copy=False)
     covar = covar_matrix.astype(np.float64, copy=False)
-    tri_u, tri_v = np.triu_indices(k1)
-    cov1_indices = np.array([0] + list(range(2, 2 + n_covar)), dtype=np.int64)
-    b_null = np.zeros(k1, dtype=np.float64)
 
     if not np.all(np.isfinite(covar)):
+        k1 = 1 + n_covar
+        tri_u, tri_v = np.triu_indices(k1)
+        cov1_indices = np.array([0] + list(range(2, 2 + n_covar)), dtype=np.int64)
+        b_null = np.zeros(k1, dtype=np.float64)
         c1_empty = np.ones((n_samples, k1), dtype=np.float64)
         return _LogisticCovarPrecomputed(
             c1=c1_empty,
@@ -673,35 +736,41 @@ def _prepare_logistic_covar_state(
             v0=None,
         )
 
-    # Orthonormalize centered covariates so [1, Z] has unit variance and O(1) conditioning
-    # without altering span([1, covar]) or the SNP coefficient / standard error.
+    # Orthonormalize centered covariates on their effective column space so [1, Z]
+    # has orthogonal columns of norm sqrt(n_samples) without altering span([1, covar]).
     covar_full_rank = True
     if n_covar > 0:
         cov_c = covar - np.mean(covar, axis=0, keepdims=True)
         cov_c -= np.mean(cov_c, axis=0, keepdims=True)
         col_norms = np.linalg.norm(cov_c, axis=0)
-        if np.any(col_norms <= 0.0):
-            covar_full_rank = False
-            c1 = np.ascontiguousarray(
-                np.column_stack([np.ones(n_samples, dtype=np.float64), covar])
-            )
-        else:
-            cov_scaled = cov_c / col_norms[None, :]
-            q_cov, r_cov = np.linalg.qr(cov_scaled, mode="reduced")
-            diag_r = np.abs(np.diag(r_cov))
-            if diag_r.size != n_covar or float(np.min(diag_r)) <= 1e-10:
-                covar_full_rank = False
-                c1 = np.ascontiguousarray(
-                    np.column_stack([np.ones(n_samples, dtype=np.float64), covar])
-                )
-            else:
+        variable = col_norms > 0.0
+        if np.any(variable):
+            cov_scaled = cov_c[:, variable] / col_norms[variable][None, :]
+            u_cov, s_cov, _ = np.linalg.svd(cov_scaled, full_matrices=False)
+            tol_cov = s_cov.max(initial=0.0) * max(cov_c.shape) * np.finfo(np.float64).eps
+            u_keep = u_cov[:, s_cov > tol_cov]
+            if u_keep.shape[1] > 0:
+                u_keep = u_keep - np.mean(u_keep, axis=0, keepdims=True)
+                q_cov, _ = np.linalg.qr(u_keep, mode="reduced")
                 q_cov = q_cov - np.mean(q_cov, axis=0, keepdims=True)
+                q_cov, _ = np.linalg.qr(q_cov, mode="reduced")
                 z_cov = q_cov * math.sqrt(float(n_samples))
                 c1 = np.ascontiguousarray(
                     np.column_stack([np.ones(n_samples, dtype=np.float64), z_cov])
                 )
+            else:
+                c1 = np.ones((n_samples, 1), dtype=np.float64)
+        else:
+            c1 = np.ones((n_samples, 1), dtype=np.float64)
     else:
         c1 = np.ones((n_samples, 1), dtype=np.float64)
+
+    k1 = int(c1.shape[1])
+    if n_samples <= 1 + k1:
+        return None
+    tri_u, tri_v = np.triu_indices(k1)
+    cov1_indices = np.array([0] + list(range(2, 1 + k1)), dtype=np.int64)
+    b_null = np.zeros(k1, dtype=np.float64)
 
     c1_t = np.ascontiguousarray(c1.T)
 
@@ -898,8 +967,7 @@ def _fit_logistic_batch_with_covariates(
     memory_mib: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     W, n_samples = dosage_batch.shape
-    n_covar = int(covar_matrix.shape[1])
-    p = 2 + n_covar
+    n_covar_raw = int(covar_matrix.shape[1])
 
     beta_out = np.full(W, np.nan, dtype=np.float64)
     se_out = np.full(W, np.nan, dtype=np.float64)
@@ -908,6 +976,21 @@ def _fit_logistic_batch_with_covariates(
     test_out = np.full(W, "ADD", dtype=object)
     errcode_out = np.full(W, ".", dtype=object)
 
+    if n_samples <= 2 + n_covar_raw and precomputed is None:
+        covar_tmp = covar_matrix.astype(np.float64, copy=False)
+        precomputed = _prepare_logistic_covar_state(
+            y_binary, covar_tmp, memory_mib=memory_mib,
+        )
+    covar = covar_matrix.astype(np.float64, copy=False)
+    state = precomputed if precomputed is not None else _prepare_logistic_covar_state(
+        y_binary, covar, memory_mib=memory_mib,
+    )
+    if state is None:
+        errcode_out[:] = "NO_OBS"
+        return beta_out, se_out, z_out, p_out, test_out, errcode_out
+
+    n_covar = int(state.c1.shape[1] - 1)
+    p = 2 + n_covar
     if n_samples <= p:
         errcode_out[:] = "NO_OBS"
         return beta_out, se_out, z_out, p_out, test_out, errcode_out
@@ -919,28 +1002,37 @@ def _fit_logistic_batch_with_covariates(
         return beta_out, se_out, z_out, p_out, test_out, errcode_out
 
     g = np.ascontiguousarray(dosage_batch, dtype=np.float64)
-    g_mean = np.mean(g, axis=1)
     g_sq = np.einsum("ij,ij->i", g, g)
-    g_var = g_sq - n_samples * (g_mean * g_mean)
-    no_var = g_var <= 1e-12
-    if np.any(no_var):
-        for r_i in np.flatnonzero(no_var).tolist():
-            if not np.all(g[r_i] == g[r_i, 0]):
-                no_var[r_i] = False
+    if state.covar_full_rank:
+        g_proj = g @ state.c1
+        g_var = g_sq - np.einsum("ij,ij->i", g_proj, g_proj) / float(n_samples)
+        for r_i in np.flatnonzero(g_var <= 1e-8 * np.maximum(g_sq, 1.0)).tolist():
+            r_vec = g[r_i] - state.c1 @ (g_proj[r_i] / float(n_samples))
+            r_vec = r_vec - state.c1 @ ((state.c1_t @ r_vec) / float(n_samples))
+            g_var[r_i] = float(r_vec @ r_vec)
+        no_var = g_var <= 1e-12 * np.maximum(g_sq, 1.0)
+    else:
+        g_mean = np.mean(g, axis=1)
+        g_var = g_sq - n_samples * (g_mean * g_mean)
+        no_var = g_var <= 1e-12
+        if np.any(no_var):
+            for r_i in np.flatnonzero(no_var).tolist():
+                if not np.all(g[r_i] == g[r_i, 0]):
+                    no_var[r_i] = False
     errcode_out[no_var] = "NO_VARIATION"
     fit_idx = np.where(~no_var)[0]
     if fit_idx.size == 0:
         return beta_out, se_out, z_out, p_out, test_out, errcode_out
 
-    covar = covar_matrix.astype(np.float64, copy=False)
-    state = precomputed if precomputed is not None else _prepare_logistic_covar_state(
-        y_binary, covar, memory_mib=memory_mib,
-    )
-    assert state is not None
-
+    firth_covar = state.c1[:, 1:] if state.covar_full_rank else covar
     if not state.covar_full_rank:
         for idx in fit_idx.tolist():
-            firth = _fit_firth_logistic_with_covariates(g[idx], y_binary, covar)
+            firth = _fit_firth_logistic_with_covariates(
+            g[idx],
+            y_binary,
+            firth_covar,
+            covar_orthonormal=state.covar_full_rank,
+        )
             if firth is not None:
                 beta_out[idx] = firth.beta
                 se_out[idx] = firth.se
@@ -1186,7 +1278,12 @@ def _fit_logistic_batch_with_covariates(
         if idx in seen_fallback:
             continue
         seen_fallback.add(idx)
-        firth = _fit_firth_logistic_with_covariates(g[idx], y_binary, covar)
+        firth = _fit_firth_logistic_with_covariates(
+            g[idx],
+            y_binary,
+            firth_covar,
+            covar_orthonormal=state.covar_full_rank,
+        )
         if firth is not None:
             beta_out[idx] = firth.beta
             se_out[idx] = firth.se

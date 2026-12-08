@@ -758,8 +758,10 @@ class mdPCA:
         xnotmask = np.logical_not(xmask).astype(np.float32)
         fact = np.dot(xnotmask, xnotmask.T) * 1. - ddof
         del xnotmask
-        result = np.ma.dot(x, x.T, strict=False) / fact
-        return result.filled(np.nan) if preserve_undefined else result.data.squeeze()
+        with np.errstate(divide="ignore", invalid="ignore"):
+            result = np.ma.dot(x, x.T, strict=False) / fact
+        result = np.ma.masked_where(fact <= 0, result)
+        return result.filled(np.nan) if preserve_undefined else result.filled(0.0).squeeze()
 
     def _cov(self, x, *, preserve_undefined=False):
         covariance = self._pairwise_covariance(x, preserve_undefined=preserve_undefined)
@@ -909,9 +911,12 @@ class mdPCA:
             T_filled = np.matmul(U_nonmissing, D_nonmissing)
             i_filled = nonmissing
             T[nonmissing] = T_filled
+            notmask = (~np.isnan(X_incomplete)).astype(np.float32)
+            shared_counts = np.dot(notmask, notmask.T)
             for i in missing_sorted:
                 S_i = S[i][i_filled]
-                W_i = np.diag(strength_mat[i][i_filled])
+                w_vec = np.where(shared_counts[i, i_filled] > 1, strength_mat[i][i_filled], 0.0)
+                W_i = np.diag(w_vec)
                 A = np.matmul(W_i, T_filled)
                 b = np.matmul(W_i, S_i)
                 t = np.linalg.lstsq(A, b, rcond=None)[0]
@@ -1030,9 +1035,12 @@ class mdPCA:
             T_filled = np.matmul(U_nonmissing, D_nonmissing)
             i_filled = nonmissing
             T[nonmissing] = T_filled
+            notmask = (~np.isnan(X_incomplete)).astype(np.float32)
+            shared_counts = np.dot(notmask, notmask.T)
             for i in missing_sorted:
                 S_i = S[i][i_filled]
-                W_i = np.diag(strength_mat[i][i_filled])
+                w_vec = np.where(shared_counts[i, i_filled] > 1, strength_mat[i][i_filled], 0.0)
+                W_i = np.diag(w_vec)
                 A = np.matmul(W_i, T_filled)
                 b = np.matmul(W_i, S_i)
                 t = np.linalg.lstsq(A, b, rcond=None)[0]

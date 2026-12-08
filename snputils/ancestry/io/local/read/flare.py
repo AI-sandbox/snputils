@@ -141,7 +141,7 @@ class FLAREReader(LAIBaseReader):
         window_start = 0
         chromosomes_chunk = np.empty(int(chunk_size), dtype=object)
         physical_pos_chunk = np.empty((int(chunk_size), 2), dtype=np.int64)
-        lai_chunk = np.empty((int(chunk_size), n_selected_haps), dtype=np.uint8)
+        lai_chunk = np.empty((int(chunk_size), n_selected_haps), dtype=np.int16)
 
         with _open_text(self.file, "rt") as handle:
             for line_no, raw_line in enumerate(handle, start=1):
@@ -178,32 +178,42 @@ class FLAREReader(LAIBaseReader):
                             f"Malformed FLARE sample field at line {line_no}: "
                             "not enough FORMAT values for AN1/AN2."
                         )
-                    lai_chunk[row_in_chunk, out_col] = np.uint8(sample_field[an1_index])
-                    lai_chunk[row_in_chunk, out_col + 1] = np.uint8(sample_field[an2_index])
+                    raw_an1 = sample_field[an1_index].strip()
+                    raw_an2 = sample_field[an2_index].strip()
+                    lai_chunk[row_in_chunk, out_col] = -1 if raw_an1 in {".", ""} else np.int16(int(raw_an1))
+                    lai_chunk[row_in_chunk, out_col + 1] = -1 if raw_an2 in {".", ""} else np.int16(int(raw_an2))
                     out_col += 2
 
                 row_in_chunk += 1
                 if row_in_chunk == chunk_size:
+                    out_lai = (
+                        lai_chunk.astype(np.uint8, copy=False)
+                        if (lai_chunk.size == 0 or (lai_chunk.min() >= 0 and lai_chunk.max() <= 255))
+                        else lai_chunk
+                    )
                     yield {
                         "window_indexes": np.arange(window_start, window_start + row_in_chunk, dtype=np.int64),
                         "chromosomes": chromosomes_chunk,
                         "physical_pos": physical_pos_chunk,
                         "haplotypes": selected_haplotypes,
-                        "lai": lai_chunk,
+                        "lai": out_lai,
                     }
                     window_start += row_in_chunk
                     row_in_chunk = 0
                     chromosomes_chunk = np.empty(int(chunk_size), dtype=object)
                     physical_pos_chunk = np.empty((int(chunk_size), 2), dtype=np.int64)
-                    lai_chunk = np.empty((int(chunk_size), n_selected_haps), dtype=np.uint8)
+                    lai_chunk = np.empty((int(chunk_size), n_selected_haps), dtype=np.int16)
 
         if row_in_chunk > 0:
+            tail_lai = lai_chunk[:row_in_chunk]
+            if tail_lai.size == 0 or (tail_lai.min() >= 0 and tail_lai.max() <= 255):
+                tail_lai = tail_lai.astype(np.uint8, copy=False)
             yield {
                 "window_indexes": np.arange(window_start, window_start + row_in_chunk, dtype=np.int64),
                 "chromosomes": chromosomes_chunk[:row_in_chunk],
                 "physical_pos": physical_pos_chunk[:row_in_chunk],
                 "haplotypes": selected_haplotypes,
-                "lai": lai_chunk[:row_in_chunk],
+                "lai": tail_lai,
             }
 
     def read(self) -> LocalAncestryObject:
@@ -222,7 +232,11 @@ class FLAREReader(LAIBaseReader):
         if not lai_rows:
             raise ValueError("FLARE VCF contains no local ancestry records.")
 
-        lai = np.vstack(lai_rows).astype(np.uint8, copy=False)
+        stacked = np.vstack(lai_rows)
+        if stacked.size == 0 or (stacked.min() >= 0 and stacked.max() <= 255):
+            lai = stacked.astype(np.uint8, copy=False)
+        else:
+            lai = stacked.astype(np.int16, copy=False)
         physical_pos = np.column_stack([positions, positions]).astype(np.int64, copy=False)
 
         return LocalAncestryObject(

@@ -170,6 +170,22 @@ class PGENWriter:
                 before=self.__missing_before,
                 after=self.__missing_after,
             )
+            if num_alleles == 2:
+                pairs = flat_genotypes.reshape(num_variants, num_samples, 2)
+                non_diploid = self.__snpobj._non_diploid_variant_mask(num_variants)
+                if non_diploid is not None:
+                    haploid = non_diploid[:, None] & (pairs[..., 0] >= 0) & (pairs[..., 1] < 0)
+                    if np.any(haploid):
+                        flat_genotypes = flat_genotypes.copy()
+                        pairs = flat_genotypes.reshape(num_variants, num_samples, 2)
+                        pairs[..., 1][haploid] = pairs[..., 0][haploid]
+                partial_missing = (pairs[..., 0] < 0) ^ (pairs[..., 1] < 0)
+                if np.any(partial_missing):
+                    flat_genotypes = flat_genotypes.copy()
+                    pairs = flat_genotypes.reshape(num_variants, num_samples, 2)
+                    missing_vals = np.minimum(pairs[..., 0][partial_missing], pairs[..., 1][partial_missing])
+                    pairs[..., 0][partial_missing] = missing_vals
+                    pairs[..., 1][partial_missing] = missing_vals
             with pg.PgenWriter(
                 filename=f"{self.__filename}.pgen".encode('utf-8'),
                 sample_ct=num_samples,

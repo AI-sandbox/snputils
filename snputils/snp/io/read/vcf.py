@@ -66,7 +66,7 @@ def _normalized_non_diploid_chromosome(chrom: Any) -> Optional[str]:
         value = value[3:]
     elif value.startswith("chm"):
         value = value[3:]
-    if value in {"x", "y", "m", "mt", "mitochondria", "mitochondrial", "mitochondrion"}:
+    if value in {"x", "y", "xy", "par1", "par2", "m", "mt", "mitochondria", "mitochondrial", "mitochondrion", "23", "24", "25", "26"}:
         return value
     return None
 
@@ -2619,11 +2619,15 @@ def _extract_columns(names: List[str], fields: List[str], exclude_fields: List[s
     if samples is not None:
         if len(samples) == 0:
             sample_columns = []
-        elif type(samples[0]) is int:
+        elif isinstance(samples[0], (int, np.integer)):
             sample_columns = list(np.array(sample_columns)[samples])
         else:
-            selected_samples = set(samples)
-            sample_columns = [col for col in sample_columns if col in selected_samples]
+            available_samples = set(sample_columns)
+            requested_samples = [str(col) for col in samples]
+            missing = [col for col in requested_samples if col not in available_samples]
+            if missing:
+                raise ValueError(f"The following specified samples were not found: {missing}")
+            sample_columns = requested_samples
 
     # Create a dictionary mapping column names to their indices
     column_idx_map = {name: index for index, name in enumerate(names)}

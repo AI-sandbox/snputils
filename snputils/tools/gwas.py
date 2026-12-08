@@ -11,7 +11,7 @@ import pandas as pd
 from snputils.phenotype.io.read import PhenotypeReader
 from snputils.phenotype.genobj import CovariateObject, PhenotypeObject
 from snputils.snp.genobj import SNPObject
-from snputils.snp.io.read import BEDReader, PGENReader, SNPReader, VCFReader
+from snputils.snp.io.read import BCFReader, BEDReader, BGENReader, PGENReader, SNPReader, VCFReader
 from snputils.snp.io.read.vcf import VCFReaderPolars
 from ._association import (
     _apply_multiple_testing_adjustment,
@@ -232,7 +232,7 @@ def _read_snp_samples(snp_reader: object) -> List[str]:
     if isinstance(snp_reader, (VCFReaderPolars, VCFReader)):
         return _read_vcf_sample_ids(getattr(snp_reader, "filename"))
 
-    if isinstance(snp_reader, (BEDReader, PGENReader)):
+    if isinstance(snp_reader, (BEDReader, PGENReader, BCFReader, BGENReader)):
         sample_obj = snp_reader.read(fields=["IID"])
         samples = sample_obj.samples
         if samples is None:
@@ -271,7 +271,18 @@ def _coerce_phenotype_source(
 
 
 def _coerce_snp_source(
-    snp_source: Union[str, Path, SNPObject, SNPReader, BEDReader, PGENReader, VCFReader, VCFReaderPolars],
+    snp_source: Union[
+        str,
+        Path,
+        SNPObject,
+        SNPReader,
+        BCFReader,
+        BEDReader,
+        BGENReader,
+        PGENReader,
+        VCFReader,
+        VCFReaderPolars,
+    ],
     *,
     vcf_backend: str,
 ) -> object:
@@ -290,9 +301,21 @@ def _read_variant_list(path: Union[str, Path]) -> Set[str]:
             parts = [part for part in line.split() if part]
             if not parts:
                 continue
-            selected.update(parts)
-            if len(parts) >= 2:
+            if len(parts) == 1:
+                token = parts[0]
+                selected.add(token)
+                if ":" in token:
+                    chrom_part, rest = token.split(":", 1)
+                    selected.add(f"{_normalize_chromosome(chrom_part)}:{rest}")
+            elif len(parts) == 2:
                 selected.add(f"{parts[0]}:{parts[1]}")
+                selected.add(f"{_normalize_chromosome(parts[0])}:{parts[1]}")
+            else:
+                selected.add(f"{parts[0]}:{parts[1]}")
+                selected.add(f"{_normalize_chromosome(parts[0])}:{parts[1]}")
+                for extra in parts[2:]:
+                    if extra != ".":
+                        selected.add(extra)
     return selected
 
 
@@ -374,8 +397,11 @@ def _iter_snp_chunks(
 ) -> Iterator[Dict[str, Optional[np.ndarray]]]:
     if isinstance(snp_reader, SNPObject):
         if snp_reader.genotypes is None:
-            return
-        gt = np.asanyarray(snp_reader.genotypes)
+            if snp_reader.calldata_gp is None:
+                return
+            gt = np.asanyarray(snp_reader.dosage())
+        else:
+            gt = np.asanyarray(snp_reader.genotypes)
         if gt.ndim not in (2, 3):
             raise ValueError("GWAS expects SNPObject.genotypes with shape (variants, samples[, haplotypes]).")
 
@@ -438,15 +464,29 @@ def _iter_snp_chunks(
 
     if isinstance(snp_reader, VCFReader):
         full = snp_reader.read(
-            fields=[
-                "variants/CHROM",
-                "variants/POS",
-                "variants/ID",
-                "variants/REF",
-                "variants/ALT",
-                "calldata/GT",
-            ],
+            fields=["#CHROM", "CHROM", "POS", "ID", "REF", "ALT", "GT"],
             samples=list(aligned_samples),
+            genotype_mode="dosage",
+        )
+        if full.genotypes is None:
+            return
+        n_variants = int(full.genotypes.shape[0])
+        for start in range(0, n_variants, int(chunk_size)):
+            stop = min(start + int(chunk_size), n_variants)
+            yield {
+                "genotypes": full.genotypes[start:stop],
+                "calldata_ploidy": None if full.calldata_ploidy is None else full.calldata_ploidy[start:stop],
+                "variants_chrom": None if full.variants_chrom is None else full.variants_chrom[start:stop],
+                "variants_pos": None if full.variants_pos is None else full.variants_pos[start:stop],
+                "variants_id": None if full.variants_id is None else full.variants_id[start:stop],
+                "variants_ref": None if full.variants_ref is None else full.variants_ref[start:stop],
+                "variants_alt": None if full.variants_alt is None else full.variants_alt[start:stop],
+            }
+        return
+
+    if isinstance(snp_reader, (BCFReader, BGENReader)):
+        full = snp_reader.read(
+            sample_idxs=np.asarray(sample_indices, dtype=np.int64),
             genotype_mode="dosage",
         )
         if full.genotypes is None:
@@ -631,13 +671,18 @@ def _extract_chunk_arrays(
             raise ValueError("GWAS requires numeric hard-call genotypes.") from exc
 
         max_allowed_f = 1.0 if numeric.ndim == 3 else 2.0
+        rounded = np.rint(numeric)
         if numeric.size > 0:
-            rounded = np.rint(numeric)
-            if not np.all(np.isfinite(numeric) & (numeric == rounded) & (rounded >= 0.0) & (rounded <= max_allowed_f)):
+            if not np.all(
+                np.isfinite(numeric)
+                & (np.abs(numeric - rounded) <= 1e-5)
+                & (rounded >= 0.0)
+                & (rounded <= max_allowed_f)
+            ):
                 raise ValueError(
                     "GWAS currently requires diploid dosages encoded as 0/1/2 with no missing values."
                 )
-        dosage = numeric.sum(axis=2) if numeric.ndim == 3 else numeric
+        dosage = rounded.sum(axis=2) if rounded.ndim == 3 else rounded
         dosage_uint8 = dosage.astype(np.uint8, copy=False)
 
     ploidy = chunk.get("calldata_ploidy")
@@ -697,7 +742,18 @@ def _filter_chunk_variants(
 
 def run_gwas(
     phe_path: Union[str, Path, PhenotypeObject],
-    snp_path: Union[str, Path, SNPObject, SNPReader, BEDReader, PGENReader, VCFReader, VCFReaderPolars],
+    snp_path: Union[
+        str,
+        Path,
+        SNPObject,
+        SNPReader,
+        BCFReader,
+        BEDReader,
+        BGENReader,
+        PGENReader,
+        VCFReader,
+        VCFReaderPolars,
+    ],
     results_path: Union[str, Path] = "gwas.tsv.gz",
     phe_id: Optional[str] = None,
     batch_size: int = 256,
@@ -836,6 +892,7 @@ def run_gwas(
     collected_p_values: Optional[List[float]] = [] if adjust else None
 
     variants_processed_total = 0
+    raw_variant_offset = 0
     chunk_index = 0
     try:
         with _open_tsv_for_write(output_file) as handle:
@@ -853,8 +910,9 @@ def run_gwas(
             ):
                 dosage_batch, chrom_arr, pos_arr, id_arr, ref_arr, alt_arr = _extract_chunk_arrays(
                     chunk,
-                    variant_offset=variants_processed_total,
+                    variant_offset=raw_variant_offset,
                 )
+                raw_variant_offset += int(dosage_batch.shape[0])
                 dosage_batch, chrom_arr, pos_arr, id_arr, ref_arr, alt_arr = _filter_chunk_variants(
                     dosage_batch,
                     chrom_arr,

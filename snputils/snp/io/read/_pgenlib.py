@@ -68,6 +68,14 @@ def _is_contiguous_variant_chunk(variant_idxs: np.ndarray) -> bool:
     )
 
 
+def _min_phased_allele_dtype(max_allele: int) -> np.dtype:
+    if max_allele <= np.iinfo(np.int8).max:
+        return np.dtype(np.int8)
+    if max_allele <= np.iinfo(np.int16).max:
+        return np.dtype(np.int16)
+    return np.dtype(np.int32)
+
+
 def read_phased_alleles(
     pgen_reader,
     variant_idxs: np.ndarray,
@@ -75,14 +83,19 @@ def read_phased_alleles(
     num_samples: int,
     *,
     require_phase: bool = False,
+    dtype: np.dtype = np.int8,
 ) -> np.ndarray:
-    """Read diploid alleles into a compact `(variants, samples, 2)` int8 array."""
-    genotypes = np.empty((num_variants, num_samples, 2), dtype=np.int8)
-    return read_phased_alleles_into(
+    """Read diploid alleles into a compact `(variants, samples, 2)` signed integer array."""
+    out_dtype = np.dtype(dtype)
+    if out_dtype not in (np.dtype(np.int8), np.dtype(np.int16), np.dtype(np.int32)):
+        raise ValueError("Phased PGEN output dtype must be int8, int16, or int32.")
+    genotypes = np.empty((num_variants, num_samples, 2), dtype=out_dtype)
+    return _read_phased_alleles_impl(
         pgen_reader,
         variant_idxs,
         genotypes,
         require_phase=require_phase,
+        allow_widen=True,
     )
 
 
@@ -93,10 +106,32 @@ def read_phased_alleles_into(
     *,
     require_phase: bool = False,
 ) -> np.ndarray:
-    """Read diploid alleles directly into a `(variants, samples, 2)` int8 array."""
-    if genotypes.ndim != 3 or genotypes.shape[2] != 2 or genotypes.dtype != np.int8:
-        raise ValueError("Phased PGEN output must have shape (variants, samples, 2) and dtype int8.")
+    """Read diploid alleles directly into a `(variants, samples, 2)` signed integer array."""
+    if (
+        genotypes.ndim != 3
+        or genotypes.shape[2] != 2
+        or genotypes.dtype not in (np.dtype(np.int8), np.dtype(np.int16), np.dtype(np.int32))
+    ):
+        raise ValueError(
+            "Phased PGEN output must have shape (variants, samples, 2) and dtype int8, int16, or int32."
+        )
+    return _read_phased_alleles_impl(
+        pgen_reader,
+        variant_idxs,
+        genotypes,
+        require_phase=require_phase,
+        allow_widen=False,
+    )
 
+
+def _read_phased_alleles_impl(
+    pgen_reader,
+    variant_idxs: np.ndarray,
+    genotypes: np.ndarray,
+    *,
+    require_phase: bool,
+    allow_widen: bool,
+) -> np.ndarray:
     num_variants, num_samples, _ = genotypes.shape
     if num_variants == 0 or num_samples == 0:
         return genotypes
@@ -136,6 +171,15 @@ def read_phased_alleles_into(
                 )
             else:
                 pgen_reader.read_alleles_list(variant_idxs, allele_buffer)
+        max_allele = int(allele_buffer.max())
+        if max_allele > np.iinfo(genotypes.dtype).max:
+            needed = _min_phased_allele_dtype(max_allele)
+            if not allow_widen:
+                raise OverflowError(
+                    f"PGEN allele index {max_allele} exceeds output buffer dtype {genotypes.dtype}; "
+                    f"requires {needed}."
+                )
+            genotypes = np.empty((num_variants, num_samples, 2), dtype=needed)
         np.copyto(
             genotypes.reshape(num_variants, allele_cols),
             allele_buffer,
@@ -179,6 +223,19 @@ def read_phased_alleles_into(
                 chunk.reshape((chunk_len, num_samples, 2)),
                 phase,
             )
+
+        max_allele = int(chunk.max())
+        if max_allele > np.iinfo(genotypes.dtype).max:
+            needed = _min_phased_allele_dtype(max_allele)
+            if not allow_widen:
+                raise OverflowError(
+                    f"PGEN allele index {max_allele} exceeds output buffer dtype {genotypes.dtype}; "
+                    f"requires {needed}."
+                )
+            widened = np.empty((num_variants, num_samples, 2), dtype=needed)
+            if start > 0:
+                widened[:start] = genotypes[:start]
+            genotypes = widened
 
         np.copyto(
             genotypes[start:stop].reshape(chunk_len, allele_cols),

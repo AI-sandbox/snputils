@@ -163,7 +163,7 @@ class MSPReader(LAIBaseReader):
         row_in_chunk = 0
         window_start = 0
         chromosomes_chunk = np.empty(int(chunk_size), dtype=object)
-        lai_chunk = np.empty((int(chunk_size), n_selected_haps), dtype=np.uint8)
+        lai_chunk = np.empty((int(chunk_size), n_selected_haps), dtype=np.int16)
         physical_pos_chunk = (
             np.empty((int(chunk_size), 2), dtype=np.int64)
             if metadata.has_physical_pos
@@ -195,7 +195,7 @@ class MSPReader(LAIBaseReader):
                     physical_pos_chunk[row_in_chunk, 0] = int(fields[spos_col_idx])
                     physical_pos_chunk[row_in_chunk, 1] = int(fields[epos_col_idx])
 
-                lai_row = np.fromstring(fields[first_lai_col_indx], sep="\t", dtype=np.uint8)
+                lai_row = np.fromstring(fields[first_lai_col_indx], sep="\t", dtype=np.int16)
 
                 if all_haps_selected:
                     if lai_row.size != n_selected_haps:
@@ -215,18 +215,23 @@ class MSPReader(LAIBaseReader):
                 row_in_chunk += 1
                 if row_in_chunk == chunk_size:
                     window_indexes = np.arange(window_start, window_start + row_in_chunk, dtype=np.int64)
+                    out_lai = (
+                        lai_chunk.astype(np.uint8, copy=False)
+                        if (lai_chunk.size == 0 or (lai_chunk.min() >= 0 and lai_chunk.max() <= 255))
+                        else lai_chunk
+                    )
                     yield {
                         "window_indexes": window_indexes,
                         "chromosomes": chromosomes_chunk,
                         "physical_pos": physical_pos_chunk,
                         "haplotypes": selected_haplotypes,
-                        "lai": lai_chunk,
+                        "lai": out_lai,
                     }
 
                     window_start += row_in_chunk
                     row_in_chunk = 0
                     chromosomes_chunk = np.empty(int(chunk_size), dtype=object)
-                    lai_chunk = np.empty((int(chunk_size), n_selected_haps), dtype=np.uint8)
+                    lai_chunk = np.empty((int(chunk_size), n_selected_haps), dtype=np.int16)
                     if metadata.has_physical_pos:
                         physical_pos_chunk = np.empty((int(chunk_size), 2), dtype=np.int64)
                     else:
@@ -234,6 +239,9 @@ class MSPReader(LAIBaseReader):
 
         if row_in_chunk > 0:
             window_indexes = np.arange(window_start, window_start + row_in_chunk, dtype=np.int64)
+            tail_lai = lai_chunk[:row_in_chunk]
+            if tail_lai.size == 0 or (tail_lai.min() >= 0 and tail_lai.max() <= 255):
+                tail_lai = tail_lai.astype(np.uint8, copy=False)
             yield {
                 "window_indexes": window_indexes,
                 "chromosomes": chromosomes_chunk[:row_in_chunk],
@@ -243,7 +251,7 @@ class MSPReader(LAIBaseReader):
                     else None
                 ),
                 "haplotypes": selected_haplotypes,
-                "lai": lai_chunk[:row_in_chunk],
+                "lai": tail_lai,
             }
 
     def _get_ancestry_map_from_comment(self, comment: str) -> Dict[str, str]:
@@ -366,7 +374,11 @@ class MSPReader(LAIBaseReader):
             log.warning("Window sizes ('n snps') not found.")
         
         # Extract LAI data (haplotype-level)
-        lai = msp_df[metadata.haplotypes].to_numpy(dtype=np.uint8, copy=False)
+        raw_lai = msp_df[metadata.haplotypes].to_numpy(dtype=np.int16, copy=False)
+        if raw_lai.size == 0 or (raw_lai.min() >= 0 and raw_lai.max() <= 255):
+            lai = raw_lai.astype(np.uint8, copy=False)
+        else:
+            lai = raw_lai
 
         # Extract haplotype identifiers
         haplotypes = metadata.haplotypes
@@ -384,8 +396,10 @@ class MSPReader(LAIBaseReader):
                 f"Expected {int(lai.shape[1] / 2)} samples (derived from LAI data); found {n_samples}."
             )
         
+        from snputils._utils.ancestry import known_lai_values
+
         # Count number of unique ancestries in the LAI data
-        n_ancestries = len(np.unique(lai))
+        n_ancestries = len(np.unique(known_lai_values(lai)))
 
         # Parse ancestry map from the comment (if available)
         ancestry_map = None

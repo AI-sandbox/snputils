@@ -114,6 +114,14 @@ class AdmixtureMappingPGENWriter:
             pos_array = None
             info_array = None
 
+        from snputils._utils.ancestry import known_lai_mask
+
+        aligned_lai = self.laiobj._lai_for_samples(self.laiobj.samples)
+        known_mask = known_lai_mask(aligned_lai)
+        n_windows = aligned_lai.shape[0]
+        n_haplotypes = aligned_lai.shape[1]
+        known_3d = known_mask.reshape(n_windows, n_haplotypes // 2, 2)
+
         for key, anc_string in self.ancestry_map.items():
             ancestry = int(key)
             out_prefix = base.with_name(f"{base.stem}_{anc_string}")
@@ -125,13 +133,15 @@ class AdmixtureMappingPGENWriter:
                         f"File '{candidate}' already exists and will be overwritten."
                     )
 
-            # Binary ancestry dosage: 1 where this haplotype carries the target ancestry
-            match = (self.laiobj.lai == ancestry).view(np.int8)
-            n_windows = self.laiobj.lai.shape[0]
-            n_haplotypes = self.laiobj.lai.shape[1]
-            genotypes = match.reshape(n_windows, n_haplotypes // 2, 2).astype(
-                np.int8, copy=False
-            )
+            # Binary ancestry dosage: 1 where this haplotype carries the target ancestry (ALT='T'),
+            # 0 where it carries another known ancestry (REF='A'), and -1 where ancestry is missing.
+            # When running PLINK 2 association tests on these filesets, pass `--glm omit-ref`
+            # so A1 is fixed to ALT ('T') regardless of ancestry frequency.
+            match = (aligned_lai == ancestry).astype(np.int8, copy=True)
+            genotypes = match.reshape(n_windows, n_haplotypes // 2, 2)
+            if not np.all(known_3d):
+                genotypes = genotypes.copy()
+                genotypes[~known_3d] = -1
 
             # Match FID and IID in .psam so PLINK --pheno / --covar files with FID IID
             # (same convention as benchmark GWAS PGEN) align with loaded sample IDs.

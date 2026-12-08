@@ -423,11 +423,27 @@ def process_snpobj(snpobj, rsid_or_chrompos, variants_allele_map=None):
     # Extract variant identifiers based on rsID format selection
     if rsid_or_chrompos == 1:
         IDs = snpobj['variants_id']
-        variants_id = [int(x[2:]) for x in IDs]
-    elif rsid_or_chrompos == 2:
         variants_id = []
-        for i in range(len(snpobj['variants_chrom'])):
-            variants_id.append(np.float64(snpobj['variants_chrom'][i] + '.' + str(snpobj['variants_pos'][i])[::-1]))
+        for x in IDs:
+            s = str(x)
+            if s.startswith("rs") and s[2:].isdigit():
+                variants_id.append(int(s[2:]))
+            else:
+                variants_id.append(s)
+    elif rsid_or_chrompos == 2:
+        from snputils._utils.ancestry import canonical_chromosome
+
+        chroms = snpobj['variants_chrom']
+        positions = snpobj['variants_pos']
+        canon_chroms = [canonical_chromosome(c) for c in chroms]
+        pos_strs = [str(p) for p in positions]
+        if all(c.isdigit() for c in canon_chroms) and all(len(ps) <= 12 and ps.isdigit() for ps in pos_strs):
+            variants_id = [
+                np.float64(f"{c}.{ps[::-1]}")
+                for c, ps in zip(canon_chroms, pos_strs)
+            ]
+        else:
+            variants_id = [f"{c}:{ps}" for c, ps in zip(canon_chroms, pos_strs)]
     else:
         sys.exit("Illegal value for rsid_or_chrompos. Choose 1 for rsID format or 2 for Chromosome_position format.")
 

@@ -8,6 +8,7 @@ import numpy as np
 
 from .pca import PCA, _PCAInput
 from snputils.snp.genobj.snpobj import _is_missing_variant_id
+from snputils.snp.io.read.pgen import PGENReader
 
 _ASCII_SPACE_STR = " \t\n\x0b\x0c\r\x1c\x1d\x1e\x1f"
 _ASCII_SPACE_BYTES = b" \t\n\x0b\x0c\r\x1c\x1d\x1e\x1f"
@@ -27,6 +28,9 @@ class StreamingPCA:
     The combined ID, locus and allele fields must distinguish each variant.
     Projection requires nonmissing REF and ALT for every variant in both
     the fitted and projected cohorts. Fitting alone can omit those fields.
+    With average_haplotypes=False, fitting and projection check the phase of
+    selected PGEN heterozygotes by default. Set assume_uniform_phase=True only
+    for inputs known to be fully phased.
     The first pass stores one temporary identity fingerprint per variant.
     The Gram solver supports components with numerically positive variance.
     """
@@ -40,6 +44,8 @@ class StreamingPCA:
     def _blocks(self, reader, chunk_size, reader_options, variants):
         if chunk_size < 1:
             raise ValueError("chunk_size must be positive.")
+        if not self.average_haplotypes and isinstance(reader, PGENReader):
+            reader_options = {"assume_uniform_phase": False, **reader_options}
         prep = PCA()
         samples = None
         for chunk in reader.iter_read(chunk_size=chunk_size, **reader_options):

@@ -125,6 +125,39 @@ def test_haplotype_projection_preserves_ploidy():
         model.transform(Reader(data[:, :, :2]))
 
 
+@pytest.fixture
+def mixed_phase_pgen(tmp_path):
+    import pgenlib
+    from snputils import PGENReader
+
+    prefix = tmp_path / "mixed_phase"
+    with pgenlib.PgenWriter(
+        bytes(prefix.with_suffix(".pgen")), sample_ct=2, variant_ct=1, hardcall_phase_present=True,
+    ) as writer:
+        writer.append_partially_phased(
+            np.array([1, 0, 0, 1], dtype=np.int32), np.array([True, False]),
+        )
+    prefix.with_suffix(".psam").write_text("#IID\ns1\ns2\n")
+    prefix.with_suffix(".pvar").write_text("#CHROM\tPOS\tID\tREF\tALT\n1\t100\tv1\tA\tG\n")
+    return PGENReader(prefix)
+
+
+def test_haplotype_pca_checks_pgen_phase_when_fitting(mixed_phase_pgen):
+    model = StreamingPCA(1, average_haplotypes=False)
+    with pytest.raises(ValueError, match="unphased heterozygous"):
+        model.fit_transform(mixed_phase_pgen)
+    scores = model.fit_transform(mixed_phase_pgen, assume_uniform_phase=True)
+    assert scores.shape == (4, 1)
+
+
+def test_haplotype_pca_checks_pgen_phase_when_projecting(mixed_phase_pgen):
+    model = StreamingPCA(1, average_haplotypes=False)
+    scores = model.fit_transform(mixed_phase_pgen, sample_ids=["s1"])
+    np.testing.assert_allclose(model.transform(mixed_phase_pgen, sample_ids=["s1"]), scores)
+    with pytest.raises(ValueError, match="unphased heterozygous"):
+        model.transform(mixed_phase_pgen)
+
+
 def test_masked_calls_or_identifiers_cannot_enter_streaming_pca():
     rng = np.random.default_rng(42)
     data = rng.integers(0, 2, (40, 8, 2), dtype=np.int8)

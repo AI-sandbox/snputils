@@ -5,6 +5,7 @@ import operator
 from collections import Counter
 
 import numpy as np
+from pandas import NA, NaT
 
 from .pca import PCA, _PCAInput
 from snputils.snp.genobj.snpobj import _is_missing_variant_id
@@ -209,7 +210,7 @@ def _escape_field_bytes(raw):
 
 def _encode_variant_scalar(value):
     """Canonical tag/escape encoding for one metadata field value."""
-    if value is np.ma.masked:
+    if value is np.ma.masked or value is NA or value is NaT:
         return b"\x01", False
     if isinstance(value, bytes):
         value = value.decode("utf-8")

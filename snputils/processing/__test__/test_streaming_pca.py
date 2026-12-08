@@ -1,6 +1,7 @@
 import hashlib
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from snputils import PCA, SNPObject
@@ -339,6 +340,31 @@ def test_projection_requires_alleles_on_every_fitted_and_projected_variant(missi
         model.transform(_ColumnReader(data, samples, **columns, variants_alt=alt))
 
     model.fit_transform(complete)
+    with pytest.raises(ValueError, match="Projection requires.*REF and ALT"):
+        model.transform(incomplete, chunk_size=1)
+
+
+@pytest.mark.parametrize("field", ["variants_ref", "variants_alt"])
+def test_pandas_nullable_alleles_require_nonmissing_values_for_projection(field):
+    data = np.array([[0, 1, 2, 0], [2, 0, 0, 1]], dtype=np.int8)
+    samples = np.array(["a", "b", "c", "d"])
+    columns = dict(
+        variants_id=np.array(["v0", "v1"]),
+        variants_ref=pd.array(["A", "C"], dtype="string"),
+        variants_alt=pd.array(["G", "T"], dtype="string"),
+    )
+    missing_column = columns[field].copy()
+    missing_column[1] = pd.NA
+    incomplete = _ColumnReader(data, samples, **{**columns, field: missing_column})
+    complete = _ColumnReader(data, samples, **columns)
+    model = StreamingPCA(1)
+
+    model.fit_transform(incomplete, chunk_size=1)
+    with pytest.raises(ValueError, match="Refit.*REF and ALT"):
+        model.transform(incomplete)
+
+    scores = model.fit_transform(complete)
+    np.testing.assert_allclose(model.transform(complete, chunk_size=1), scores)
     with pytest.raises(ValueError, match="Projection requires.*REF and ALT"):
         model.transform(incomplete, chunk_size=1)
 

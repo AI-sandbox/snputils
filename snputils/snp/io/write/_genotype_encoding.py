@@ -61,7 +61,6 @@ def plink_hardcalls(
     genotypes: np.ndarray,
     *,
     ploidy: Optional[np.ndarray],
-    non_diploid: Optional[np.ndarray] = None,
     rename_missing_values: bool,
     before: Union[int, float, str],
     after: Union[int, float, str],
@@ -70,22 +69,37 @@ def plink_hardcalls(
         genotypes, rename_missing_values=rename_missing_values, before=before, after=after,
     )
     gt = np.asarray(genotypes)
-    if non_diploid is not None and gt.ndim == 3 and gt.shape[2] == 2:
-        first, second = gt[..., 0], gt[..., 1]
-        if np.issubdtype(gt.dtype, np.number):
-            if gt.dtype.kind in "biu":
-                haploid = non_diploid[:, None] & (first >= 0) & (second < 0)
-            else:
-                haploid = (
-                    non_diploid[:, None]
-                    & np.isfinite(first) & (first >= 0)
-                    & (_missing_mask(second, before) | ~np.isfinite(second))
-                )
-            if np.any(haploid):
-                hardcalls[haploid] = (2 * first[haploid]).astype(np.int8)
     if ploidy is not None:
-        validate_hardcall_ploidy(hardcalls, ploidy)
-        hardcalls[(ploidy == 1) & (hardcalls == 1)] = 2
+        if gt.ndim == 3 and gt.shape[2] == 2:
+            if hardcalls.shape != ploidy.shape or np.any((ploidy < 0) | (ploidy > 2)):
+                raise ValueError("Hard-call export requires matching haploid or diploid ploidy.")
+            first, second = gt[..., 0], gt[..., 1]
+            if np.issubdtype(gt.dtype, np.number):
+                if gt.dtype.kind in "biu":
+                    invalid_hap = (ploidy == 1) & (second >= 0)
+                    invalid_zero = (ploidy == 0) & ((first >= 0) | (second >= 0))
+                    called_hap = (ploidy == 1) & (first >= 0) & (second < 0)
+                else:
+                    first_missing = _missing_mask(first, before) | ~np.isfinite(first)
+                    second_missing = _missing_mask(second, before) | ~np.isfinite(second)
+                    invalid_hap = (ploidy == 1) & ~second_missing
+                    invalid_zero = (ploidy == 0) & (~first_missing | ~second_missing)
+                    called_hap = (ploidy == 1) & ~first_missing & (first >= 0) & second_missing
+                if np.any(invalid_hap | invalid_zero):
+                    raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+                if np.any(called_hap):
+                    hardcalls[called_hap] = (2 * first[called_hap]).astype(np.int8)
+            else:
+                first_missing = _missing_mask(first, before)
+                second_missing = _missing_mask(second, before)
+                if np.any(((ploidy == 1) & ~second_missing) | ((ploidy == 0) & (~first_missing | ~second_missing))):
+                    raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+                called_hap = (ploidy == 1) & ~first_missing & second_missing
+                if np.any(called_hap):
+                    hardcalls[called_hap] = (2 * first[called_hap].astype(np.int8)).astype(np.int8)
+        else:
+            validate_hardcall_ploidy(hardcalls, ploidy)
+            hardcalls[(ploidy == 1) & (hardcalls == 1)] = 2
     return hardcalls
 
 

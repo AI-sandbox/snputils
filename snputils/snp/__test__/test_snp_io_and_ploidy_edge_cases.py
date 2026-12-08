@@ -8,9 +8,9 @@ from snputils.ancestry.genobj.local import LocalAncestryObject
 from snputils.snp import sex_check
 from snputils.snp.genobj.grgobj import GRGObject
 from snputils.snp.genobj.snpobj import SNPObject
-from snputils.snp.io.read import BEDReader, BGENReader, PGENReader, _pgenlib
+from snputils.snp.io.read import BCFReader, BEDReader, BGENReader, PGENReader, _pgenlib
 from snputils.snp.io.read.vcf import VCFReader, VCFReaderPolars
-from snputils.snp.io.write import BEDWriter, BGENWriter, PGENWriter, VCFWriter
+from snputils.snp.io.write import BCFWriter, BEDWriter, BGENWriter, PGENWriter, VCFWriter
 from snputils.stats import allele_freq_stream
 
 
@@ -67,8 +67,8 @@ def test_readers_preserve_requested_sample_order_and_numpy_indices(tmp_path: Pat
 
 def test_bgen_sample_file_uses_id2_and_overrides_embedded_ids(tmp_path: Path):
     base = SNPObject(
-        genotypes=np.array([[[0, 1], [1, 1]]], dtype=np.int8),
-        samples=np.array(["EMBED_0", "EMBED_1"], dtype=object),
+        genotypes=np.array([[[0, 1], [1, 1], [0, 0], [1, 0]]], dtype=np.int8),
+        samples=np.array(["EMBED_0", "EMBED_1", "EMBED_2", "EMBED_3"], dtype=object),
         variants_chrom=np.array(["1"], dtype=object),
         variants_pos=np.array([100], dtype=np.int64),
         variants_id=np.array(["rs1"], dtype=object),
@@ -78,17 +78,33 @@ def test_bgen_sample_file_uses_id2_and_overrides_embedded_ids(tmp_path: Path):
     bgen_path = tmp_path / "with_embedded.bgen"
     BGENWriter(base, bgen_path).write(phased=True)
 
-    sample_file = tmp_path / "external.sample"
-    sample_file.write_text(
+    # Oxford sample-v1 header layout (ID_1 ID_2 missing sex)
+    sample_v1 = tmp_path / "oxford_v1.sample"
+    sample_v1.write_text(
         "ID_1 ID_2 missing sex\n"
         "0 0 0 D\n"
-        "0 EXT_A 0 1\n"
-        "0 EXT_B 0 2\n",
+        "0 HG00096 0 1\n"
+        "0 HG00097 0 2\n"
+        "0 HG00099 0 2\n"
+        "0 HG00100 0 2\n",
         encoding="utf-8",
     )
+    loaded_v1 = BGENReader(bgen_path).read(sample_path=sample_v1)
+    assert loaded_v1.samples.tolist() == ["HG00096", "HG00097", "HG00099", "HG00100"]
 
-    loaded = BGENReader(bgen_path).read(sample_path=sample_file)
-    assert loaded.samples.tolist() == ["EXT_A", "EXT_B"]
+    # Oxford sample-v2 / PLINK 2 sample-v2 header layout (ID missing sex)
+    sample_v2 = tmp_path / "oxford_v2.sample"
+    sample_v2.write_text(
+        "ID missing sex\n"
+        "0 0 D\n"
+        "HG00096 0 1\n"
+        "HG00097 0 2\n"
+        "HG00099 0 2\n"
+        "HG00100 0 2\n",
+        encoding="utf-8",
+    )
+    loaded_v2 = BGENReader(bgen_path).read(sample_path=sample_v2)
+    assert loaded_v2.samples.tolist() == ["HG00096", "HG00097", "HG00099", "HG00100"]
 
 
 def test_pgenlib_widens_multiallelic_phased_alleles_above_127(monkeypatch):
@@ -156,6 +172,54 @@ def test_chrx_numeric_23_and_phased_haploid_roundtrips(tmp_path: Path):
     bgen_loaded = BGENReader(bgen_path).read(genotype_mode="dosage")
     np.testing.assert_allclose(bgen_loaded.genotypes, [[1.0, 1.0], [0.0, 2.0], [1.0, 1.0]])
     np.testing.assert_array_equal(bgen_loaded.calldata_ploidy, [[1, 2], [1, 2], [1, 2]])
+
+
+@pytest.mark.parametrize("reader_cls", [VCFReader, VCFReaderPolars])
+def test_chrx_phased_distinguishes_haploid_call_from_partial_missing_diploid_through_exports(
+    tmp_path: Path, reader_cls
+):
+    vcf_path = tmp_path / "chrx_partial.vcf"
+    vcf_path.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHAP_1\tPARTIAL_1\tDIP_HET\n"
+        "X\t3000500\trsX_mix\tA\tG\t.\tPASS\t.\tGT\t1\t1|.\t0|1\n",
+        encoding="utf-8",
+    )
+
+    phased = reader_cls(vcf_path).read(genotype_mode="phased")
+    np.testing.assert_array_equal(phased.genotypes, [[[1, -1], [1, -1], [0, 1]]])
+    np.testing.assert_array_equal(phased.calldata_ploidy, [[1, 2, 2]])
+    np.testing.assert_allclose(phased.dosage("ALT"), [[1.0, -1.0, 1.0]])
+    np.testing.assert_allclose(phased.dosage("REF"), [[0.0, -1.0, 1.0]])
+    np.testing.assert_allclose(phased.sample_call_rate(), [1.0, 0.0, 1.0])
+
+    tag = reader_cls.__name__.lower()
+    bed_prefix = tmp_path / f"chrx_mix_bed_{tag}"
+    BEDWriter(phased, str(bed_prefix)).write()
+    bed_obs = BEDReader(bed_prefix).read(genotype_mode="dosage")
+    np.testing.assert_array_equal(bed_obs.genotypes, [[2, -1, 1]])
+
+    pgen_prefix = tmp_path / f"chrx_mix_pgen_{tag}"
+    PGENWriter(phased, str(pgen_prefix)).write()
+    pgen_obs = PGENReader(pgen_prefix).read(genotype_mode="dosage")
+    assert pgen_obs.genotypes[0, 0] == 2
+    assert pgen_obs.genotypes[0, 1] < 0
+    assert pgen_obs.genotypes[0, 2] == 1
+
+    for phased_flag in (False, True):
+        bgen_out = tmp_path / f"chrx_mix_{tag}_{int(phased_flag)}.bgen"
+        BGENWriter(phased, bgen_out).write(phased=phased_flag)
+        bgen_obs = BGENReader(bgen_out).read(genotype_mode="dosage")
+        assert np.isclose(bgen_obs.genotypes[0, 0], 1.0)
+        assert np.isnan(bgen_obs.genotypes[0, 1])
+        assert np.isclose(bgen_obs.genotypes[0, 2], 1.0)
+        np.testing.assert_array_equal(bgen_obs.calldata_ploidy, [[1, 2, 2]])
+
+    bcf_out = tmp_path / f"chrx_mix_{tag}.bcf"
+    BCFWriter(phased, bcf_out, phased=True).write()
+    bcf_phased = BCFReader(bcf_out).read(genotype_mode="phased")
+    np.testing.assert_array_equal(bcf_phased.genotypes, [[[1, -1], [1, -1], [0, 1]]])
+    np.testing.assert_array_equal(bcf_phased.calldata_ploidy, [[1, 2, 2]])
 
 
 def test_snpobject_2d_lai_filter_concat_shuffle_and_window_conversion(tmp_path: Path):

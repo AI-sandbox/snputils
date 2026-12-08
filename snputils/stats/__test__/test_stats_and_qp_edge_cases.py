@@ -192,3 +192,49 @@ def test_export_qp_excludes_zero_counts_and_orders_mixed_case_pairs(tmp_path: Pa
     assert np.isclose(ap_mat[0, 1], 0.5)
     expected_ap_snp1 = (0.25 * 0.75 + 0.75 * 0.25) / 2.0
     assert np.isclose(ap_mat[0, 0], expected_ap_snp1)
+
+
+def test_allele_freq_stream_stops_early_on_sorted_msp_windows(tmp_path: Path):
+    from snputils.ancestry.io.local.read import MSPReader
+
+    msp_path = tmp_path / "thousand_windows.msp"
+    lines = [
+        "#Subpopulation order/codes: AFR=0\tEUR=1",
+        "#chm\tspos\tepos\tsgpos\tegpos\tn snps\tS0.0\tS0.1\tS1.0\tS1.1",
+    ]
+    for idx in range(1000):
+        spos = idx * 100 + 1
+        epos = (idx + 1) * 100
+        a0 = idx % 2
+        lines.append(f"1\t{spos}\t{epos}\t0.0\t0.1\t5\t{a0}\t1\t1\t0")
+    msp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    class _CountingMSPReader:
+        def __init__(self, path: Path):
+            self._inner = MSPReader(path)
+            self.windows_yielded = 0
+
+        def iter_windows(self, **kwargs):
+            for chunk in self._inner.iter_windows(**kwargs):
+                self.windows_yielded += int(len(chunk["lai"]))
+                yield chunk
+
+    # Single SNP in the first of 1,000 sorted windows with lai_chunk_size=1
+    one_snp = SNPObject(
+        genotypes=np.array([[[1, 0], [1, 1]]], dtype=np.int8),
+        samples=np.array(["S0", "S1"], dtype=object),
+        variants_chrom=np.array(["1"], dtype=object),
+        variants_pos=np.array([50], dtype=np.int64),
+    )
+    counting = _CountingMSPReader(msp_path)
+    freq, counts = allele_freq_stream(
+        one_snp,
+        ancestry=1,
+        laiobj=counting,
+        lai_chunk_size=1,
+        return_counts=True,
+    )
+    # Window 0 has LAI [0, 1, 1, 0]: S0.1 (allele 0) and S1.0 (allele 1) match ancestry 1
+    np.testing.assert_array_equal(counts, [2])
+    np.testing.assert_allclose(freq, [0.5])
+    assert counting.windows_yielded <= 2

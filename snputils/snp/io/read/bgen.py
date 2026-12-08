@@ -136,7 +136,11 @@ def _read_sample_file(sample_path: Union[str, bytes, Path], n_samples: int) -> n
             sample_col = upper_parts.index("ID_2")
         elif "IID" in upper_parts:
             sample_col = upper_parts.index("IID")
-        elif len(header_parts) >= 2:
+        elif "ID" in upper_parts:
+            sample_col = upper_parts.index("ID")
+        elif "ID_1" in upper_parts:
+            sample_col = upper_parts.index("ID_1")
+        elif len(header_parts) >= 2 and upper_parts[1] != "MISSING":
             sample_col = 1
         else:
             sample_col = 0

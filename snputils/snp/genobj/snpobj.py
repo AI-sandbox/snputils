@@ -404,8 +404,13 @@ class SNPObject:
         self.__calldata_gp = calldata_gp
         if calldata_ploidy is not None:
             calldata_ploidy = np.asarray(calldata_ploidy)
-            if genotypes is None or calldata_ploidy.ndim != 2 or calldata_ploidy.shape != genotypes.shape:
-                raise ValueError("calldata_ploidy must match the shape of the 2D genotype dosages.")
+            if (
+                genotypes is None
+                or np.asarray(genotypes).ndim not in (2, 3)
+                or calldata_ploidy.ndim != 2
+                or calldata_ploidy.shape != np.asarray(genotypes).shape[:2]
+            ):
+                raise ValueError("calldata_ploidy must match the (n_snps, n_samples) shape of `genotypes`.")
             if calldata_ploidy.dtype.kind not in "ui" or np.any((calldata_ploidy < 0) | (calldata_ploidy > 63)):
                 raise ValueError("calldata_ploidy must contain integer copy counts between 0 and 63.")
             self.calldata_ploidy = calldata_ploidy
@@ -984,22 +989,23 @@ class SNPObject:
         else:
             gt_num = gt.astype(np.uint8) if gt.dtype == bool else gt
             dosage = sum_diploid_genotypes(gt_num, dtype=np.float32, missing_value=-1.0)
-            if gt_num.shape[2] == 2:
-                non_diploid = self._non_diploid_variant_mask(gt_num.shape[0])
-                if non_diploid is not None:
-                    first = gt_num[..., 0]
-                    second = gt_num[..., 1]
-                    if gt_num.dtype.kind in "biu":
-                        haploid = non_diploid[:, None] & (first >= 0) & (second < 0)
-                    else:
-                        haploid = (
-                            non_diploid[:, None]
-                            & np.isfinite(first) & (first >= 0)
-                            & (~np.isfinite(second) | (second < 0))
-                        )
-                    if np.any(haploid):
-                        dosage[haploid] = first[haploid].astype(np.float32)
-                        ploidy = np.where(haploid, np.uint8(1), np.uint8(2))
+            if gt_num.shape[2] == 2 and ploidy is not None:
+                first = gt_num[..., 0]
+                second = gt_num[..., 1]
+                if gt_num.dtype.kind in "biu":
+                    if np.any((ploidy == 1) & (second >= 0)):
+                        raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+                    haploid = (ploidy == 1) & (first >= 0) & (second < 0)
+                else:
+                    if np.any((ploidy == 1) & np.isfinite(second) & (second >= 0)):
+                        raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+                    haploid = (
+                        (ploidy == 1)
+                        & np.isfinite(first) & (first >= 0)
+                        & (~np.isfinite(second) | (second < 0))
+                    )
+                if np.any(haploid):
+                    dosage[haploid] = first[haploid].astype(np.float32)
         return dosage, ploidy
 
     def dosage(self, allele: Union[str, int] = "ALT") -> np.ndarray:
@@ -1299,9 +1305,10 @@ class SNPObject:
         if gt.ndim == 3:
             if gt.shape[2] == 2:
                 called = called_entries[..., 0] & called_entries[..., 1]
-                non_diploid = self._non_diploid_variant_mask(gt.shape[0])
-                if non_diploid is not None:
-                    called = called | (non_diploid[:, None] & called_entries[..., 0] & ~called_entries[..., 1])
+                if self.calldata_ploidy is not None:
+                    called = called | (
+                        (self.calldata_ploidy == 1) & called_entries[..., 0] & ~called_entries[..., 1]
+                    )
                 return called
             return np.all(called_entries, axis=2)
         return called_entries

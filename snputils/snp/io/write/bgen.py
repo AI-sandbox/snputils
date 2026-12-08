@@ -76,17 +76,10 @@ class BGENWriter:
         hardcalls_are_phased = from_hardcalls and bool(phased)
         diploid_width = 4 if hardcalls_are_phased else 3
         hardcalls = self.__snpobj.genotypes if from_hardcalls else None
-        non_diploid_mask = None
-        has_haploid_3d = False
         if hardcalls is not None:
             hardcalls = np.asarray(hardcalls)
-            if hardcalls.ndim == 3 and hardcalls.shape[2] == 2:
-                non_diploid_mask = self.__snpobj._non_diploid_variant_mask(hardcalls.shape[0])
-                if non_diploid_mask is not None and np.issubdtype(hardcalls.dtype, np.number):
-                    nd_calls = hardcalls[non_diploid_mask]
-                    has_haploid_3d = bool(np.any((nd_calls[..., 0] >= 0) & ~(nd_calls[..., 1] >= 0)))
         if (
-            hardcalls is not None and recorded_ploidy is None and not has_haploid_3d and hardcalls.dtype.kind in "biu"
+            hardcalls is not None and recorded_ploidy is None and hardcalls.dtype.kind in "biu"
             and (
                 (hardcalls.ndim == 3 and hardcalls.shape[2] == 2 and hardcalls.max(initial=0) <= 1)
                 or (hardcalls.ndim == 2 and not hardcalls_are_phased and hardcalls.max(initial=0) <= 2)
@@ -107,7 +100,7 @@ class BGENWriter:
             n_variants, n_samples, probability_count = probabilities.shape
             probability_blocks = (probabilities,)
         diploid_hardcalls = (
-            from_hardcalls and recorded_ploidy is None and not has_haploid_3d
+            from_hardcalls and recorded_ploidy is None
             and probability_count == diploid_width
         )
 
@@ -138,8 +131,10 @@ class BGENWriter:
                 alleles = self._alleles(variants_ref[idx], variants_alt[idx])
                 if recorded_ploidy is not None:
                     ploidy = recorded_ploidy[idx]
-                    variant_phased = False
-                    variant_probabilities = variant_probabilities[:, :int(ploidy.max(initial=0)) + 1]
+                    variant_phased = hardcalls_are_phased
+                    max_p = int(ploidy.max(initial=0))
+                    width = max_p * len(alleles) if variant_phased else max_p + 1
+                    variant_probabilities = variant_probabilities[:, :width]
                 elif diploid_hardcalls and len(alleles) == 2:
                     variant_phased = hardcalls_are_phased
                     ploidy = 2
@@ -308,7 +303,6 @@ class BGENWriter:
             gt_arr,
             phased=phased,
             ploidy=self.__snpobj.calldata_ploidy,
-            non_diploid=self.__snpobj._non_diploid_variant_mask(gt_arr.shape[0]),
         )
 
     @staticmethod
@@ -316,9 +310,8 @@ class BGENWriter:
         genotypes: np.ndarray,
         phased: Optional[bool],
         ploidy: Optional[np.ndarray] = None,
-        non_diploid: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        if ploidy is not None and phased:
+        if genotypes.ndim != 3 and ploidy is not None and phased:
             raise ValueError("Phased BGEN export requires haplotype calls or phased probabilities.")
         max_dosage = int(ploidy.max(initial=0)) if ploidy is not None else 2
         allowed_values = (0, 1) if genotypes.ndim == 3 else tuple(range(max_dosage + 1))
@@ -332,11 +325,15 @@ class BGENWriter:
         haploid_3d = None
         if diploid_alleles:
             first, second = genotypes[..., 0], genotypes[..., 1]
-            if non_diploid is not None:
-                haploid_3d = non_diploid[:, None] & (first >= 0) & ~(second >= 0)
-            missing = ~((first >= 0) & (second >= 0))
-            if haploid_3d is not None:
-                missing = missing & ~haploid_3d
+            if ploidy is not None:
+                if ploidy.shape != genotypes.shape[:2] or np.any((ploidy < 0) | (ploidy > 2)):
+                    raise ValueError("BGEN hard-call export requires matching haploid or diploid ploidy.")
+                if np.any(((ploidy == 1) & (second >= 0)) | ((ploidy == 0) & ((first >= 0) | (second >= 0)))):
+                    raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+                haploid_3d = ploidy == 1
+                missing = np.where(haploid_3d, ~(first >= 0), ~((first >= 0) & (second >= 0)))
+            else:
+                missing = ~((first >= 0) & (second >= 0))
         else:
             missing = ~(genotypes >= 0)
             if genotypes.ndim == 3:
@@ -358,8 +355,9 @@ class BGENWriter:
         if diploid_alleles:
             dosage = np.add(first, second, dtype=np.result_type(genotypes.dtype, np.int16))
             if haploid_3d is not None and np.any(haploid_3d):
+                called_hap = haploid_3d & ~missing
                 dosage = dosage.copy()
-                dosage[haploid_3d] = first[haploid_3d]
+                dosage[called_hap] = first[called_hap]
         elif genotypes.ndim == 3:
             dosage = genotypes.sum(axis=2, dtype=np.result_type(genotypes.dtype, np.int16))
         elif genotypes.ndim == 2:

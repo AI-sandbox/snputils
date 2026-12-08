@@ -712,12 +712,23 @@ def _vcf_dosage(
 
 
 def _unpack_vcf_ploidy(genotypes: np.ndarray) -> Optional[np.ndarray]:
-    """Restore ALT copy counts in place and return ploidy for mixed-ploidy reads."""
-    if genotypes.ndim != 2 or genotypes.min(initial=0) >= -1:
-        return None
-    haploid = genotypes < -1
-    genotypes[haploid] = -2 - genotypes[haploid]
-    return np.where(haploid, np.uint8(1), np.uint8(2))
+    """Restore ALT copy counts or haploid padding in place and return ploidy for mixed-ploidy reads."""
+    if genotypes.ndim == 2:
+        if genotypes.min(initial=0) >= -1:
+            return None
+        haploid = genotypes < -1
+        genotypes[haploid] = -2 - genotypes[haploid]
+        return np.where(haploid, np.uint8(1), np.uint8(2))
+    if genotypes.ndim == 3 and genotypes.shape[2] == 2:
+        second = genotypes[..., 1]
+        if second.min(initial=0) >= -1:
+            return None
+        haploid = second == _VECTOR_END
+        if not np.any(haploid):
+            return None
+        second[haploid] = -1
+        return np.where(haploid, np.uint8(1), np.uint8(2))
+    return None
 
 
 def _parse_gt_sample_bytes(
@@ -806,7 +817,7 @@ def _parse_gt_token(value: Union[str, bytes], *, require_phase: bool) -> tuple[i
     missing = ("", ".", "-", "-1")
     first_allele = -1 if first in missing else int(first)
     second_allele = -1 if second in missing else int(second)
-    if not separator and not require_phase:
+    if not separator:
         second_allele = _VECTOR_END
     return first_allele, second_allele
 
@@ -857,7 +868,7 @@ def _parse_gt_sample_matrix(
             _raise_if_unphased_vcf_gt_separator(fixed[:, :, 1])
         genotype[simple, :, 0] = _ascii_gt_to_int(fixed[:, :, 0])
         genotype[simple, :, 1] = np.where(
-            haploid[simple], _VECTOR_END if return_dosage else -1, _ascii_gt_to_int(fixed[:, :, 2])
+            haploid[simple], _VECTOR_END, _ascii_gt_to_int(fixed[:, :, 2])
         )
     for row in np.flatnonzero(~simple):
         calls = _parse_gt_row(
@@ -893,7 +904,7 @@ def _decode_gt_fields(
     first_bytes = raw[np.minimum(starts, last)]
     first = _ascii_gt_to_int(first_bytes)
     second = _ascii_gt_to_int(raw[last])
-    second[~diploid] = -1 if require_phase else _VECTOR_END
+    second[~diploid] = _VECTOR_END
     # Single-byte haploids are complete. Parse complex GT tokens individually.
     haploid = (widths == 1) & _single_allele_byte(first_bytes)
     for idx in zip(*np.nonzero(~(diploid | haploid))):
@@ -2697,7 +2708,7 @@ class VCFReaderPolars(SNPBaseReader):
         pairs = gt.select(token.str.strip_prefix("|").str.splitn("|", 2))
         alleles = []
         for field in ("field_0", "field_1"):
-            padding = str(_VECTOR_END) if return_dosage and field == "field_1" else "-1"
+            padding = str(_VECTOR_END) if field == "field_1" else "-1"
             values = pl.all().struct.field(field).replace([".", "-", ""], "-1").fill_null(padding)
             try:
                 allele = pairs.select(values.cast(pl.Int8).name.keep()).to_numpy()

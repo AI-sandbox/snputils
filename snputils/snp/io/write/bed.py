@@ -78,7 +78,6 @@ class BEDWriter:
         hardcalls = plink_hardcalls(
             gt_arr,
             ploidy=self.__snpobj.calldata_ploidy,
-            non_diploid=self.__snpobj._non_diploid_variant_mask(gt_arr.shape[0]),
             rename_missing_values=rename_missing_values,
             before=before,
             after=after,

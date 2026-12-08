@@ -27,6 +27,7 @@ from snputils.snp.io.read.vcf import (
     _normalized_non_diploid_chromosome,
     _allele_dtype,
     _parse_vcf_region,
+    _unpack_vcf_ploidy,
     _widen_gt_buffer,
     _vcf_region_matches,
 )
@@ -1116,7 +1117,7 @@ def _batch_decode_gt(
             else:
                 chunk = out[start:stop]
                 chunk[:, :, 0] = decoded[:, :, 0]
-                chunk[:, :, 1] = -1
+                chunk[:, :, 1] = -2 if preserve_ploidy else -1
             continue
 
         if return_dosage and preserve_ploidy:
@@ -1287,7 +1288,7 @@ class BCFReader(SNPBaseReader):
                     threads=threads,
                 )
         return_dosage = genotype_mode == "dosage"
-        detect_non_diploid = return_dosage and chromosome_ploidy_mode != "autosomal"
+        detect_non_diploid = chromosome_ploidy_mode != "autosomal"
 
         selected_fields = _normalize_fields(fields, exclude_fields)
         region_filter = _parse_vcf_region(region)
@@ -1419,7 +1420,7 @@ class BCFReader(SNPBaseReader):
                     genotypes = _batch_decode_gt(
                         data, indiv_offsets, gt_data_rel_offset, gt_n_vals, gt_type_size,
                         n_file_samples, n_records, sample_index_array, return_dosage,
-                        preserve_ploidy=return_dosage,
+                        preserve_ploidy=True,
                     )
                 else:
                     # Fallback: per-record GT decode
@@ -1443,7 +1444,7 @@ class BCFReader(SNPBaseReader):
                             ts,
                             require_phase=not return_dosage,
                             phase_sample_idxs=sample_index_array,
-                            preserve_ploidy=return_dosage,
+                            preserve_ploidy=True,
                         )
                         gt = gt[sample_index_array]
                         if return_dosage:
@@ -1620,8 +1621,11 @@ class BCFReader(SNPBaseReader):
                     variants_info[i] = _parse_info_string(data, offset, cur_n_info, header)
 
         ploidy = None
-        if return_dosage and genotypes is not None:
-            genotypes, ploidy = _unpack_dosage_ploidy(genotypes)
+        if genotypes is not None:
+            if return_dosage:
+                genotypes, ploidy = _unpack_dosage_ploidy(genotypes)
+            else:
+                ploidy = _unpack_vcf_ploidy(genotypes)
         return SNPObject(
             genotypes=genotypes,
             calldata_ploidy=ploidy,
@@ -1657,7 +1661,7 @@ class BCFReader(SNPBaseReader):
         """
         if body_offset >= len(data):
             return self._empty_snpobject(list(selected_fields), file_samples, sample_index_array, return_dosage)
-        if detect_non_diploid and _header_has_non_diploid_contigs(header):
+        if (return_dosage or threads == 1) and detect_non_diploid and _header_has_non_diploid_contigs(header):
             return None
 
         first_l_shared, first_l_indiv = _U32_PAIR.unpack_from(data, body_offset)
@@ -1704,7 +1708,7 @@ class BCFReader(SNPBaseReader):
             "The native BCF GT decoder is unavailable; GT decoding is falling back "
             "to the serial per-record path."
         )
-        if not return_dosage and gt_type_size > 1:
+        if not return_dosage and (gt_type_size > 1 or gt_n_vals == 1):
             fallback_warning = "Wide BCF allele indices use the serial genotype decoder."
         elif _bcf is not None:
             sample_arg = None if _all_samples_selected(sample_index_array, n_samples) else sample_index_array.tolist()
@@ -2128,7 +2132,7 @@ class BCFReader(SNPBaseReader):
                         require_phase=not (return_dosage or complete_calls_only),
                         phase_sample_idxs=sample_index_array,
                         complete_calls_only=complete_calls_only,
-                        preserve_ploidy=return_dosage,
+                        preserve_ploidy=not complete_calls_only,
                     )
                     gt = gt[sample_index_array]
                     if return_dosage:
@@ -2155,8 +2159,11 @@ class BCFReader(SNPBaseReader):
             calldata_gp = self._pad_gp_rows(gp_rows, n_selected_samples, gp_width)
 
         ploidy = None
-        if return_dosage and genotypes is not None:
-            genotypes, ploidy = _unpack_dosage_ploidy(genotypes)
+        if genotypes is not None:
+            if return_dosage:
+                genotypes, ploidy = _unpack_dosage_ploidy(genotypes)
+            else:
+                ploidy = _unpack_vcf_ploidy(genotypes)
         return SNPObject(
             genotypes=genotypes,
             calldata_ploidy=ploidy,

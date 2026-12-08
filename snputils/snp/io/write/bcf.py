@@ -238,6 +238,15 @@ def _normalise_genotypes(
         raise ValueError("BCFWriter supports haploid or diploid GT fields.")
     if np.any(gt < -1):
         raise ValueError("BCF genotype allele values must be >= 0 or missing.")
+    if ploidy is not None and gt_width == 2:
+        if ploidy.shape != gt.shape[:2] or np.any((ploidy < 1) | (ploidy > 2)):
+            raise ValueError("BCFWriter requires matching haploid or diploid ploidy.")
+        if np.any((ploidy == 1) & (gt[..., 1] >= 0)):
+            raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+        haploid = ploidy == 1
+        if np.any(haploid):
+            gt = gt.copy()
+            gt[..., 1][haploid] = -2
 
     max_allele = int(gt[gt >= 0].max(initial=0))
     encoded_max = ((max_allele + 1) << 1) | 1

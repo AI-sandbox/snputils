@@ -172,9 +172,13 @@ class PGENWriter:
             )
             if num_alleles == 2:
                 pairs = flat_genotypes.reshape(num_variants, num_samples, 2)
-                non_diploid = self.__snpobj._non_diploid_variant_mask(num_variants)
-                if non_diploid is not None:
-                    haploid = non_diploid[:, None] & (pairs[..., 0] >= 0) & (pairs[..., 1] < 0)
+                ploidy = self.__snpobj.calldata_ploidy
+                if ploidy is not None:
+                    if ploidy.shape != (num_variants, num_samples) or np.any((ploidy < 0) | (ploidy > 2)):
+                        raise ValueError("Hard-call export requires matching haploid or diploid ploidy.")
+                    if np.any(((ploidy == 1) & (pairs[..., 1] >= 0)) | ((ploidy == 0) & ((pairs[..., 0] >= 0) | (pairs[..., 1] >= 0)))):
+                        raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+                    haploid = (ploidy == 1) & (pairs[..., 0] >= 0) & (pairs[..., 1] < 0)
                     if np.any(haploid):
                         flat_genotypes = flat_genotypes.copy()
                         pairs = flat_genotypes.reshape(num_variants, num_samples, 2)

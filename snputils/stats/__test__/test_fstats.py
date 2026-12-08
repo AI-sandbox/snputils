@@ -859,3 +859,21 @@ def test_f4_ratio_with_undefined_leave_one_out_retains_full_estimate():
     row = f4_ratio(data, [("X", "O", "C", "D")], [("A", "O", "C", "D")], block_size=1).iloc[0]
     assert row.est == -.5 and row.n_blocks == 2 and row.n_snps == 2
     assert np.isnan(row.se) and np.isnan(row.p)
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_f3_repeated_populations(incomplete):
+    afs, counts, pops = _toy_data()
+    if incomplete:
+        counts[0, 0] = 1
+        counts[1, 1] = 0
+        afs[1, 1] = np.nan
+    data = afs, counts, pops
+    rows = f3(data, block_size=1).set_index(["target", "ref1", "ref2"])
+    for triple in [("A", "A", "B"), ("A", "B", "A"), ("A", "A", "A")]:
+        row = rows.loc[triple]
+        assert row.est == row.se == 0
+        assert np.isnan(row.p)
+    expected = f2(data, ["A"], ["B"], block_size=1).iloc[0]
+    row = rows.loc["A", "B", "B"]
+    np.testing.assert_allclose([row.est, row.se, row.n_snps], [expected.est, expected.se, expected.n_snps])

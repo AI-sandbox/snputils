@@ -24,7 +24,9 @@ from snputils.snp.io.read.base import SNPBaseReader
 from snputils.snp.io.read.vcf import (
     _non_diploid_chromosome_mask_or_none,
     _normalized_non_diploid_chromosome,
+    _allele_dtype,
     _parse_vcf_region,
+    _widen_gt_buffer,
     _vcf_region_matches,
 )
 
@@ -841,11 +843,11 @@ def _decode_gt_array(
         count=n_samples * n_vals,
         offset=offset,
     ).reshape(n_samples, n_vals)
-    decoded = (raw.astype(np.int32, copy=False) >> 1) - 1
+    decoded = (raw >> 1).astype(f"i{type_size}") - 1
     decoded[raw == _INT_VECTOR_END[type_size]] = -1
     if n_vals == 1:
-        padded = np.full((n_samples, 2), -1, dtype=np.int8)
-        padded[:, 0] = decoded[:, 0].astype(np.int8, copy=False)
+        padded = np.full((n_samples, 2), -1, dtype=decoded.dtype)
+        padded[:, 0] = decoded[:, 0]
         return padded
     if n_vals != 2:
         raise ValueError("BCFReader currently supports haploid or diploid GT fields only.")
@@ -858,7 +860,7 @@ def _decode_gt_array(
         phase_raw = raw if phase_sample_idxs is None else raw[phase_sample_idxs]
         phase_decoded = decoded if phase_sample_idxs is None else decoded[phase_sample_idxs]
         _raise_if_unphased_bcf_gt(phase_raw, phase_decoded)
-    return decoded.astype(np.int8, copy=False)
+    return decoded
 
 
 def _decode_gp_array(data: bytes, offset: int, n_samples: int, n_vals: int) -> np.ndarray:
@@ -1079,7 +1081,7 @@ def _batch_decode_gt(
     if return_dosage:
         out = np.empty((n_records, n_sel), dtype=np.int8)
     else:
-        out = np.empty((n_records, n_sel, 2), dtype=np.int8)
+        out = np.empty((n_records, n_sel, 2), dtype=f"i{type_size}")
 
     # Keep the int64 offset matrix under roughly 64 MiB per chunk. The gathered
     # byte buffer is smaller, so this cap controls peak temporary memory.
@@ -1097,7 +1099,7 @@ def _batch_decode_gt(
             raw = np.frombuffer(gathered.tobytes(), dtype=dtype).reshape(stop - start, decode_samples, n_vals)
 
         # Decode: BCF GT encoding is (allele_index + 1) << 1 | phase.
-        decoded = (raw.astype(np.int16, copy=False) >> 1) - 1
+        decoded = (raw >> 1).astype(f"i{type_size}") - 1
         decoded[raw == _INT_VECTOR_END[type_size]] = -1
 
         if n_vals == 1:
@@ -1105,7 +1107,7 @@ def _batch_decode_gt(
                 out[start:stop] = decoded[:, :, 0].astype(np.int8, copy=False)
             else:
                 chunk = out[start:stop]
-                chunk[:, :, 0] = decoded[:, :, 0].astype(np.int8, copy=False)
+                chunk[:, :, 0] = decoded[:, :, 0]
                 chunk[:, :, 1] = -1
             continue
 
@@ -1121,7 +1123,7 @@ def _batch_decode_gt(
             )
         else:
             _raise_if_unphased_bcf_gt(raw.reshape(-1, n_vals), decoded.reshape(-1, n_vals))
-            out[start:stop] = decoded.astype(np.int8, copy=False)
+            out[start:stop] = decoded
 
     return out
 
@@ -1404,7 +1406,7 @@ class BCFReader(SNPBaseReader):
                 # Check if all records have uniform l_indiv (same FORMAT layout)
                 uniform_indiv = np.all(l_indiv == l_indiv[0])
 
-                if uniform_indiv and try_fast_paths:
+                if uniform_indiv and try_fast_paths and not np.any(n_alleles > 128):
                     genotypes = _batch_decode_gt(
                         data, indiv_offsets, gt_data_rel_offset, gt_n_vals, gt_type_size,
                         n_file_samples, n_records, sample_index_array, return_dosage,
@@ -1415,7 +1417,8 @@ class BCFReader(SNPBaseReader):
                     if return_dosage:
                         genotypes = np.empty((n_records, n_selected_samples), dtype=np.int8)
                     else:
-                        genotypes = np.empty((n_records, n_selected_samples, 2), dtype=np.int8)
+                        dtype = _allele_dtype(int(n_alleles.max()) - 1)
+                        genotypes = np.empty((n_records, n_selected_samples, 2), dtype=dtype)
                     for i in range(n_records):
                         cur_indiv = int(indiv_offsets[i])
                         cur_n_fmt = int(n_fmt_arr[i])
@@ -1693,7 +1696,9 @@ class BCFReader(SNPBaseReader):
             "The native BCF GT decoder is unavailable; GT decoding is falling back "
             "to the serial per-record path."
         )
-        if _bcf is not None:
+        if not return_dosage and gt_type_size > 1:
+            fallback_warning = "Wide BCF allele indices use the serial genotype decoder."
+        elif _bcf is not None:
             sample_arg = None if _all_samples_selected(sample_index_array, n_samples) else sample_index_array.tolist()
             decoded = _bcf.decode_gt(
                 data,
@@ -2121,6 +2126,8 @@ class BCFReader(SNPBaseReader):
                             missing_as_haploid=missing_as_haploid,
                         )
                     else:
+                        if gt.itemsize > genotypes.itemsize:
+                            genotypes = _widen_gt_buffer(genotypes, gt.dtype, out_idx)
                         genotypes[out_idx] = gt
                     gt_seen = True
                 elif key == "GP" and need_gp:

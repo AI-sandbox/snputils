@@ -396,3 +396,21 @@ def test_c_decode_core_haploid_dosage_and_missing_pass_fallback():
 
     np.testing.assert_array_equal(observed, np.array([[0, 1, -1]], dtype=np.int8))
     np.testing.assert_array_equal(np.frombuffer(filter_buffer, dtype=np.bool_), np.array([False]))
+
+
+def test_wide_bcf_alleles_across_read_modes(tmp_path):
+    from snputils import SNPObject
+
+    path = tmp_path / "many-alleles.bcf"
+    calls = np.array([[[0, 1], [1, 1]], [[0, 128], [256, 257]]], dtype=np.int16)
+    obj = SNPObject(genotypes=calls, samples=np.array(["a", "b"]),
+                    variants_chrom=np.array(["1", "1"]), variants_pos=np.array([10, 20]),
+                    variants_ref=np.array(["A", "C"]),
+                    variants_alt=np.array(["C", ",".join(f"<A{i}>" for i in range(1, 258))]))
+    obj.save_bcf(path, phased=True)
+    np.testing.assert_array_equal(read_bcf(path).genotypes, calls)
+    np.testing.assert_array_equal(read_bcf(path, variant_idxs=[1, 0], sample_idxs=[1]).genotypes,
+                                  calls[[1, 0], 1:])
+    for threads in (1, 2):
+        subset = read_bcf(path, fields=["GT"], genotype_mode="phased", threads=threads)
+        np.testing.assert_array_equal(subset.genotypes, calls)

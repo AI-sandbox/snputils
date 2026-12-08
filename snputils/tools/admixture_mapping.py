@@ -280,7 +280,7 @@ def _iter_laiobj_windows(
     chunk_size: int,
     sample_indices: Optional[np.ndarray] = None,
 ):
-    lai = np.asarray(laiobj.lai)
+    lai = laiobj._lai_for_samples(laiobj.samples)
     if lai.ndim != 2:
         raise ValueError("LocalAncestryObject.lai must be a 2D array.")
     if lai.shape[1] % 2 != 0:
@@ -472,7 +472,7 @@ def _fit_linear_with_covariates_complete_cases(
     dosage_batch: np.ndarray,
     y: np.ndarray,
     covar_matrix: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Fit windows after excluding samples whose ancestry dosage is missing."""
     n_windows = dosage_batch.shape[0]
     beta = np.full(n_windows, np.nan, dtype=np.float64)
@@ -483,6 +483,7 @@ def _fit_linear_with_covariates_complete_cases(
     called = dosage_batch >= 0
     obs_ct = np.sum(called, axis=1, dtype=np.int64)
 
+    df = np.zeros(n_windows, dtype=np.int64)
     masks, inverse = np.unique(called, axis=0, return_inverse=True)
     for group_index, sample_mask in enumerate(masks):
         window_indexes = np.flatnonzero(inverse == group_index)
@@ -491,13 +492,14 @@ def _fit_linear_with_covariates_complete_cases(
         y_subset = y[sample_mask]
         covar_subset = covar_matrix[sample_mask]
         y_resid, q = _prepare_fwl(y_subset, covar_subset)
+        df[window_indexes] = len(y_subset) - q.shape[1] - 1
         fitted = _fit_linear_batch_with_covariates(
             dosage_batch[window_indexes][:, sample_mask],
             y_resid,
             q,
         )
         beta[window_indexes], se[window_indexes], t_stat[window_indexes], p[window_indexes], errcode[window_indexes] = fitted
-    return beta, se, t_stat, p, errcode, obs_ct
+    return beta, se, t_stat, p, errcode, obs_ct, df
 
 
 def _fit_logistic_with_covariates_complete_cases(
@@ -820,13 +822,13 @@ def run_admixture_mapping(
                                     q_fwl,
                                 )
                                 obs_ct_arr = np.full(n_windows_in_chunk, obs_ct, dtype=np.int64)
+                                df_linear = float(obs_ct - q_fwl.shape[1] - 1)
                             else:
-                                beta_arr, se_arr, t_arr, p_arr, errcode_arr, obs_ct_arr = _fit_linear_with_covariates_complete_cases(
+                                beta_arr, se_arr, t_arr, p_arr, errcode_arr, obs_ct_arr, df_linear = _fit_linear_with_covariates_complete_cases(
                                     dosage_batch,
                                     y_f64,
                                     covar_f64,
                                 )
-                            df_linear: Union[float, np.ndarray] = obs_ct_arr - (2 + n_covar)
                         else:
                             assert y_centered is not None
                             dosage_batch = _compute_dosage_from_lai(

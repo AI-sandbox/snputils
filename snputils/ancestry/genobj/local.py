@@ -195,7 +195,7 @@ class LocalAncestryObject(AncestryObject):
         if self.__samples is not None:
             return self.__samples
         elif self.__haplotypes is not None:
-            return [_sample_id_from_haplotype(hap) for hap in self.__haplotypes][::2]
+            return list(dict.fromkeys(_sample_id_from_haplotype(hap) for hap in self.__haplotypes))
         else:
             return None
     

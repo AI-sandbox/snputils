@@ -190,7 +190,7 @@ def test_gt_sample_boundaries_after_subsetting(tmp_path, compressed, padding):
     reader = VCFReader(path)
     for trusted in (False, True):
         kwargs = dict(fields=[], samples=["hap", "het"], assume_biallelic=trusted)
-        for mode, expected in (("phased", [[[1, -1], [1, 0]]] * 2), ("dosage", [[2, 1], [-1, 1]])):
+        for mode, expected in (("phased", [[[1, -1], [1, 0]]] * 2), ("dosage", [[1, 1], [-1, 1]])):
             np.testing.assert_array_equal(reader.read(genotype_mode=mode, **kwargs).genotypes, expected)
             chunks = reader.iter_read(genotype_mode=mode, chunk_size=1, **kwargs)
             np.testing.assert_array_equal(np.concatenate([chunk.genotypes for chunk in chunks]), expected)
@@ -216,7 +216,7 @@ def test_single_digit_mixed_ploidy_stays_vectorized(tmp_path, monkeypatch, fmt):
         monkeypatch.setattr(VCFReader, "_read_simple_format_streaming", unexpected_fallback)
     result = VCFReader(path).read(genotype_mode="dosage")
     np.testing.assert_array_equal(result.variants_pos, [9, 10])
-    np.testing.assert_array_equal(result.genotypes, [[2, 1, -1], [-1, 2, -1]])
+    np.testing.assert_array_equal(result.genotypes, [[1, 1, -1], [-1, 2, -1]])
 
 
 @pytest.mark.parametrize("reader_cls", [VCFReader, VCFReaderPolars])
@@ -230,7 +230,7 @@ def test_assume_biallelic_preserves_format_phase_and_ploidy(tmp_path, reader_cls
     reader = reader_cls(path)
     for trusted in (False, True):
         kwargs = dict(fields=[], assume_biallelic=trusted)
-        expected = [[1, -1], [2, 1]]
+        expected = [[1, -1], [1, 1]]
         result = reader.read(genotype_mode="auto", **kwargs)
         np.testing.assert_array_equal(result.genotypes, expected)
         chunks = reader.iter_read(chunk_size=1, genotype_mode="dosage", **kwargs)
@@ -667,3 +667,21 @@ def test_vcf_reader_reads_variant_annotations_without_samples_or_genotypes_by_de
         snpobj.variants_info.astype(str),
         np.array(["ANN=missense_variant", "ANN=synonymous_variant"]),
     )
+
+
+@pytest.mark.parametrize("reader_cls", [VCFReader, VCFReaderPolars])
+def test_mixed_ploidy_x_copy_counts(tmp_path, reader_cls):
+    path = tmp_path / "x.vcf"
+    path.write_text(
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\thap\tdip\n"
+        "X\t1\t.\tA\tG\t.\tPASS\t.\tGT\t1\t0/0\n"
+        "X\t2\t.\tA\tG\t.\tPASS\t.\tGT\t0\t1/1\n"
+    )
+    reader = reader_cls(path)
+    for obj in [reader.read(), next(reader.iter_read(genotype_mode="dosage", chunk_size=2))]:
+        np.testing.assert_array_equal(obj.genotypes, [[1, 0], [0, 2]])
+        np.testing.assert_array_equal(obj.calldata_ploidy, [[1, 2], [1, 2]])
+        np.testing.assert_array_equal(obj.dosage("REF"), [[0, 2], [1, 0]])
+        freq, counts = obj.allele_freq(return_counts=True)
+        np.testing.assert_array_equal(counts, [3, 3])
+        np.testing.assert_allclose(freq, [1 / 3, 2 / 3])

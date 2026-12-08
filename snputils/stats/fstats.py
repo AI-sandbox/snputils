@@ -796,8 +796,8 @@ def f3(
     - `block_size` is the number of SNPs per jackknife block (default 5000 SNPs). Ignored if `blocks` is provided.
     - If `target`, `ref1`, and `ref2` are all None, compute f3 for all combinations where each role can be any population.
     - If `ancestry` is provided, genotypes will be masked to the specified ancestry using LAI before aggregation.
-    - If `apply_correction` is True, subtract the finite sample term p_t*(1-p_t)/(n_t-1) from the per-SNP product.
-        When True, SNPs with n_t<=1 are excluded.
+    - If `apply_correction` is True, correct for populations shared by both nonzero frequency contrasts.
+      Each corrected population requires at least two observed alleles.
     - If `sample_labels` is omitted for a SNPObject, defaults match ``f2`` (PLINK ``sample_fid`` when FID differs from IID).
     - `pseudohaploid`: If True, detects and treats pseudo-haploid samples as haploid. If int `n`, checks first `n` SNPs. If False, treats all as diploid.
     """
@@ -832,15 +832,19 @@ def f3(
             it = name_to_idx[t]
             i1 = name_to_idx[r1]
             i2 = name_to_idx[r2]
-            num_block_sums = (
-                pair_sums[:, it, it]
-                - pair_sums[:, it, i1]
-                - pair_sums[:, it, i2]
-                + pair_sums[:, i1, i2]
-            )
+            if it in (i1, i2):
+                num_block_sums = np.zeros_like(den_block_sums)
+            else:
+                num_block_sums = (
+                    pair_sums[:, it, it]
+                    - pair_sums[:, it, i1]
+                    - pair_sums[:, it, i2]
+                    + pair_sums[:, i1, i2]
+                )
             if apply_correction:
                 assert corr_sums is not None
-                num_block_sums = num_block_sums - corr_sums[:, it]
+                for pop, weight in _f4_overlap_weights(it, i1, it, i2).items():
+                    num_block_sums -= weight * corr_sums[:, pop]
             res = _jackknife_ratio_from_block_sums(num_block_sums, den_block_sums)
             rows.append(
                 {
@@ -873,13 +877,11 @@ def f3(
         with np.errstate(invalid="ignore", divide="ignore"):
             num = (pt - p1) * (pt - p2)
             if apply_correction:
-                corr_t = np.where(nt > 1, (pt * (1.0 - pt)) / (nt - 1.0), np.nan)
-                num = num - corr_t
-        if apply_correction:
-            # Require a valid correction on the target, references can be n>0
-            snp_mask = np.isfinite(num) & (n1 > 0) & (n2 > 0)
-        else:
-            snp_mask = np.isfinite(num) & (nt > 0) & (n1 > 0) & (n2 > 0)
+                for pop, weight in _f4_overlap_weights(it, i1, it, i2).items():
+                    freq = afs[:, pop]
+                    count = counts[:, pop]
+                    num -= weight * np.where(count > 1, freq * (1 - freq) / (count - 1.0), np.nan)
+        snp_mask = np.isfinite(num) & (nt > 0) & (n1 > 0) & (n2 > 0)
 
         num_block_sums = np.full(n_blocks, np.nan, dtype=float)
         den_block_sums = np.full(n_blocks, np.nan, dtype=float)

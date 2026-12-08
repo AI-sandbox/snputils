@@ -1478,6 +1478,7 @@ def test_quantitative_gwas_uses_effective_covariate_rank(tmp_path, duplicate_var
     cov = batch[:, None]
     reference = stats.linregress(g, y)
     expected = [reference.slope, reference.stderr, reference.pvalue]
+    df = len(g) - 2
     if duplicate_variable:
         age = np.arange(len(batch))
         cov = np.column_stack([batch, age, 2 * age + 10])
@@ -1489,9 +1490,11 @@ def test_quantitative_gwas_uses_effective_covariate_rank(tmp_path, duplicate_var
     cov_obj = CovariateObject(samples=[*names, "extra"], values=cov,
                               covariate_names=[f"c{i}" for i in range(cov.shape[1])])
     row = run_gwas(PhenotypeObject(names, y, quantitative=True), SNPObject(samples=names, genotypes=g[None, :]),
-                   covar=cov_obj, results_path=tmp_path / "rank.tsv").iloc[0]
+                   covar=cov_obj, ci=0.95, results_path=tmp_path / "rank.tsv").iloc[0]
     assert row.ERRCODE == "."
     np.testing.assert_allclose([row.BETA, row.SE, row.P], expected, rtol=1e-10)
+    margin = stats.t.ppf(0.975, df) * expected[1]
+    np.testing.assert_allclose([row.L95, row.U95], [expected[0] - margin, expected[0] + margin])
 
 
 @pytest.mark.parametrize("control, case", [(1, 2), (0, 1)])
@@ -1518,3 +1521,30 @@ def test_quantitative_gwas_rejects_genotype_in_covariate_span(tmp_path):
     row = run_gwas(phe, SNPObject(genotypes=g[None, :], samples=samples), covar=cov,
                    results_path=tmp_path / "collinear.tsv").iloc[0]
     assert row.ERRCODE == "NO_VARIATION" and np.isnan(row.BETA) and np.isnan(row.P)
+
+
+@pytest.mark.parametrize("phased", [False, True])
+def test_gwas_validates_masks_after_sample_selection(tmp_path, phased):
+    names = np.array(["a", "b", "c", "d", "e", "f"])
+    g = np.array([[0, 1, 2, 0, 2, 1]], dtype=np.uint8)
+    calls = np.stack([g > 0, g > 1], axis=2) if phased else g
+    gt = np.ma.array(calls, mask=False)
+    gt.mask[0, 2] = True
+    obj = SNPObject(samples=names, genotypes=gt)
+    y = np.array([0.1, 1, 2, 0.3, 1.8, 1.2])
+    path = tmp_path / "masked.tsv"
+    with pytest.raises(ValueError, match="no missing values"):
+        run_gwas(PhenotypeObject(names, y), obj, results_path=path)
+    use = names != "c"
+    row = run_gwas(PhenotypeObject(names[use], y[use]), obj, results_path=path).iloc[0]
+    assert row.OBS_CT == use.sum()
+    assert row.BETA == pytest.approx(stats.linregress(g[0, use], y[use]).slope)
+
+
+def test_gwas_uses_diploid_equivalent_haploid_dosage(tmp_path):
+    names = ["a", "b", "c", "d", "e", "f"]
+    obj = SNPObject(genotypes=np.array([[1, 1, 0, 2, 0, 1]]), samples=names,
+                    calldata_ploidy=np.array([[1, 2, 1, 2, 2, 1]]))
+    y = [1.9, 0.7, 0.1, 2.2, -0.2]
+    row = run_gwas(PhenotypeObject(names[:-1], y), obj, results_path=tmp_path / "x.tsv").iloc[0]
+    assert row.BETA == pytest.approx(stats.linregress([2, 1, 0, 2, 0], y).slope)

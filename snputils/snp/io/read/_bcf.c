@@ -849,6 +849,9 @@ decode_gt(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "BCF reader threads must be at least 1.");
         return NULL;
     }
+    if (!return_dosage && type_size > 1) {
+        Py_RETURN_NONE;
+    }
     all_samples = (sample_indices_obj == Py_None);
     if (all_samples) {
         n_selected = n_samples;
@@ -1293,23 +1296,6 @@ decode_core(PyObject *self, PyObject *args)
         }
         l_shared = (Py_ssize_t)l_shared_u32;
         l_indiv = (Py_ssize_t)l_indiv_u32;
-        if (expected_l_indiv >= 0 && l_indiv != expected_l_indiv) {
-            Py_DECREF(gt_out);
-            Py_DECREF(chrom_out);
-            Py_DECREF(pos_out);
-            Py_DECREF(qual_out);
-            Py_DECREF(filter_out);
-            Py_DECREF(ids);
-            Py_DECREF(refs);
-            Py_DECREF(alts);
-            Py_DECREF(ref_cache);
-            Py_DECREF(alt_cache);
-            Py_DECREF(dot);
-            PyBuffer_Release(&data_view);
-            PyMem_Free(sample_indices);
-            Py_RETURN_NONE;
-        }
-
         base = offset + 8;
         indiv_offset = base + l_shared;
         record_end = indiv_offset + l_indiv;
@@ -1327,6 +1313,24 @@ decode_core(PyObject *self, PyObject *args)
         chrom_id = read_i32_le_raw(data, base);
         pos0 = read_i32_le_raw(data, base + 4);
         n_alleles = n_alleles_info_u32 >> 16;
+        if ((expected_l_indiv >= 0 && l_indiv != expected_l_indiv)
+            || (!return_dosage && n_alleles > 128)) {
+            Py_DECREF(gt_out);
+            Py_DECREF(chrom_out);
+            Py_DECREF(pos_out);
+            Py_DECREF(qual_out);
+            Py_DECREF(filter_out);
+            Py_DECREF(ids);
+            Py_DECREF(refs);
+            Py_DECREF(alts);
+            Py_DECREF(ref_cache);
+            Py_DECREF(alt_cache);
+            Py_DECREF(dot);
+            PyBuffer_Release(&data_view);
+            PyMem_Free(sample_indices);
+            Py_RETURN_NONE;
+        }
+
         if (return_dosage && n_alleles > 2) {
             PyErr_SetString(
                 PyExc_ValueError,

@@ -368,7 +368,7 @@ def _iter_snp_chunks(
     if isinstance(snp_reader, SNPObject):
         if snp_reader.genotypes is None:
             return
-        gt = np.asarray(snp_reader.genotypes)
+        gt = np.asanyarray(snp_reader.genotypes)
         if gt.ndim not in (2, 3):
             raise ValueError("GWAS expects SNPObject.genotypes with shape (variants, samples[, haplotypes]).")
 
@@ -380,14 +380,11 @@ def _iter_snp_chunks(
         n_variants = int(gt.shape[0])
         for start in range(0, n_variants, int(chunk_size)):
             stop = min(start + int(chunk_size), n_variants)
-            if identity_samples:
-                genotypes = gt[start:stop]
-            elif gt.ndim == 2:
-                genotypes = gt[start:stop, :][:, sample_indices]
-            else:
-                genotypes = gt[start:stop, :, :][:, sample_indices, :]
+            selected = slice(None) if identity_samples else sample_indices
+            ploidy = snp_reader.calldata_ploidy
             yield {
-                "genotypes": genotypes,
+                "genotypes": gt[start:stop][:, selected],
+                "calldata_ploidy": None if ploidy is None else ploidy[start:stop][:, selected],
                 "variants_chrom": None if snp_reader.variants_chrom is None else snp_reader.variants_chrom[start:stop],
                 "variants_pos": None if snp_reader.variants_pos is None else snp_reader.variants_pos[start:stop],
                 "variants_id": None if snp_reader.variants_id is None else snp_reader.variants_id[start:stop],
@@ -405,6 +402,7 @@ def _iter_snp_chunks(
         ):
             yield {
                 "genotypes": chunk.genotypes,
+                "calldata_ploidy": chunk.calldata_ploidy,
                 "variants_chrom": chunk.variants_chrom,
                 "variants_pos": chunk.variants_pos,
                 "variants_id": chunk.variants_id,
@@ -422,6 +420,7 @@ def _iter_snp_chunks(
         ):
             yield {
                 "genotypes": chunk.genotypes,
+                "calldata_ploidy": chunk.calldata_ploidy,
                 "variants_chrom": chunk.variants_chrom,
                 "variants_pos": chunk.variants_pos,
                 "variants_id": chunk.variants_id,
@@ -450,6 +449,7 @@ def _iter_snp_chunks(
             stop = min(start + int(chunk_size), n_variants)
             yield {
                 "genotypes": full.genotypes[start:stop],
+                "calldata_ploidy": None if full.calldata_ploidy is None else full.calldata_ploidy[start:stop],
                 "variants_chrom": None if full.variants_chrom is None else full.variants_chrom[start:stop],
                 "variants_pos": None if full.variants_pos is None else full.variants_pos[start:stop],
                 "variants_id": None if full.variants_id is None else full.variants_id[start:stop],
@@ -584,6 +584,8 @@ def _extract_chunk_arrays(
     if gt is None:
         raise ValueError("Missing genotype calls in GWAS chunk.")
 
+    if np.ma.is_masked(gt):
+        raise ValueError("GWAS requires hard-call genotypes with no missing values.")
     genotypes = np.asarray(gt)
     if genotypes.ndim not in (2, 3):
         raise ValueError("GWAS expects genotype chunks with shape (variants, samples).")
@@ -630,6 +632,12 @@ def _extract_chunk_arrays(
                 )
         dosage = numeric.sum(axis=2) if numeric.ndim == 3 else numeric
         dosage_uint8 = dosage.astype(np.uint8, copy=False)
+
+    ploidy = chunk.get("calldata_ploidy")
+    if ploidy is not None:
+        if np.any((ploidy < 1) | (ploidy > 2) | (dosage_uint8 > ploidy)):
+            raise ValueError("GWAS requires haploid or diploid hard-call genotypes.")
+        dosage_uint8 = np.where(ploidy == 1, 2 * dosage_uint8, dosage_uint8)
 
     n_variants = int(dosage_uint8.shape[0])
     chrom = _coerce_variant_chrom_array(chunk.get("variants_chrom"), n_variants)
@@ -709,7 +717,7 @@ def run_gwas(
     an in-memory :class:`CovariateObject`; ``covar_path`` is retained as a
     backward-compatible alias. ``phe_id`` is required only when the phenotype
     input is a file path. Results are written to ``results_path`` (default:
-    gwas.tsv.gz).
+    gwas.tsv.gz). Haploid calls use the diploid-equivalent 0/2 scale in the regression.
     """
     if covar is not None and covar_path is not None:
         raise TypeError("Pass only one of `covar` or `covar_path`.")
@@ -878,7 +886,7 @@ def run_gwas(
                             y_resid,
                             q_fwl,
                         )
-                        df_linear = float(obs_ct - (2 + n_covar))
+                        df_linear = float(obs_ct - q_fwl.shape[1] - 1)
                     else:
                         assert y_centered is not None
                         beta_arr, se_arr, t_arr, p_arr, errcode_arr = _fit_linear_dosage_batch(

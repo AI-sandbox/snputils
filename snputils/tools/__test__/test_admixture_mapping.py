@@ -1493,3 +1493,52 @@ def test_admixture_mapping_preserves_int64_chrom_dtype(tmp_path: Path):
         keep_hla=True,
     )
     assert res_mix["#CHROM"].dtype == object
+
+
+def test_mapping_uses_named_haplotype_pairs(tmp_path):
+    from snputils.ancestry.io.local.read import MSPReader
+
+    samples = [f"s{i}" for i in range(12)]
+    dosage = np.repeat([0, 1], 6)
+    y = dosage + 0.1 * np.cos(np.arange(12))
+    phe = PhenotypeObject(samples, y)
+    labels = [f"{sid}.{phase}" for phase in (1, 0) for sid in reversed(samples)]
+    calls = np.r_[dosage[::-1], np.zeros(12, dtype=int)]
+    path = tmp_path / "reordered.msp"
+    path.write_text(
+        "#Subpopulation order/codes: A=0\tB=1\n"
+        + "#chm\tspos\tepos\t" + "\t".join(labels) + "\n"
+        + "1\t1\t100\t" + "\t".join(map(str, calls)) + "\n"
+    )
+    kwargs = dict(chromosomes=np.array(["1"]), physical_pos=np.array([[1, 100]]),
+                  ancestry_map={"0": "A", "1": "B"})
+    unordered = LocalAncestryObject(haplotypes=labels, lai=calls[None, :], **kwargs)
+    for source in (path, MSPReader(path).read(), unordered):
+        rows = run_admixture_mapping(phe, source, results_path=tmp_path / "mapped.tsv")
+        row = rows.loc[rows.ANCESTRY == "B"].iloc[0]
+        assert row.OBS_CT == len(y)
+        assert row.BETA == pytest.approx(stats.linregress(dosage, y).slope)
+
+
+def test_admixture_intervals_follow_complete_case_rank(tmp_path):
+    names = [f"s{i}" for i in range(12)]
+    g = np.tile([0, 1, 2], 4)
+    calls = np.column_stack((g > 0, g > 1)).astype(np.int8).ravel()
+    lai = np.stack([calls, calls])
+    lai[1, :2] = -1
+    obj = LocalAncestryObject(
+        haplotypes=[f"{name}.{phase}" for name in names for phase in (0, 1)],
+        lai=lai, chromosomes=np.array(["1", "1"]), physical_pos=np.array([[1, 10], [11, 20]]),
+        ancestry_map={"0": "A", "1": "B"},
+    )
+    y = g + 0.5 * np.cos(np.arange(len(g)))
+    batch = (np.arange(len(g)) == 0).astype(float)
+    cov = CovariateObject(names, np.column_stack([batch, batch]), covariate_names=["c1", "c2"])
+    rows = run_admixture_mapping(PhenotypeObject(names, y), obj, covar=cov, ci=0.95,
+                                 results_path=tmp_path / "intervals.tsv")
+    for row in rows.loc[rows.ANCESTRY == "B"].itertuples(index=False):
+        start = 0 if row.POS == 1 else 1
+        design = np.column_stack([np.ones(len(g)), g, batch])[start:]
+        df = len(design) - np.linalg.matrix_rank(design)
+        margin = stats.t.ppf(0.975, df) * row.SE
+        np.testing.assert_allclose([row.L95, row.U95], [row.BETA - margin, row.BETA + margin])

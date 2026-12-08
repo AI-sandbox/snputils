@@ -110,19 +110,71 @@ def test_remove_individuals_and_symmetric_mean_impute():
     assert np.isclose(imputed[1, 2], 0.4)
 
 
-def test_process_snpobj_handles_non_rs_ids_and_prefixed_or_sex_chromosomes():
-    snp = SNPObject(
+def test_process_snpobj_handles_non_rs_ids_and_prefixed_or_sex_chromosomes(tmp_path: Path):
+    snp_mixed = SNPObject(
         genotypes=np.zeros((2, 2, 2), dtype=np.int8),
         samples=np.array(["S1", "S2"], dtype=object),
         variants_id=np.array(["1:100:A:G", "rs42"], dtype=object),
         variants_chrom=np.array(["chr1", "chrX"], dtype=object),
         variants_pos=np.array([100, 200], dtype=np.int64),
     )
-    _, _, vids_1, _ = process_snpobj(snp, rsid_or_chrompos=1)
+    _, _, vids_1, _ = process_snpobj(snp_mixed, rsid_or_chrompos=1)
     assert vids_1 == ["1:100:A:G", 42]
 
-    _, _, vids_2, _ = process_snpobj(snp, rsid_or_chrompos=2)
-    assert vids_2 == ["1:100", "x:200"]
+    _, _, vids_mixed, _ = process_snpobj(snp_mixed, rsid_or_chrompos=2)
+    assert vids_mixed == ["1:100", "x:200"]
+
+    snp_autosome = SNPObject(
+        genotypes=np.zeros((1, 2, 2), dtype=np.int8),
+        samples=np.array(["S3", "S4"], dtype=object),
+        variants_id=np.array(["rs10"], dtype=object),
+        variants_chrom=np.array(["1"], dtype=object),
+        variants_pos=np.array([100], dtype=np.int64),
+    )
+    _, _, vids_auto, _ = process_snpobj(snp_autosome, rsid_or_chrompos=2)
+    assert vids_auto == ["1:100"]
+    assert vids_auto[0] == vids_mixed[0]
+
+    # End-to-end maasMDS with rsid_or_chrompos=2 intersecting an autosome-only input and an autosome+chrX input
+    gt_a = np.repeat(np.array([[0, 0, 1], [0, 1, 1], [1, 0, 1]], dtype=np.int8)[:, :, None], 2, axis=2)
+    gt_b = np.repeat(np.array([[0, 1, 1], [1, 0, 0], [0, 1, 0], [1, 1, 0]], dtype=np.int8)[:, :, None], 2, axis=2)
+    arr_auto = SNPObject(
+        genotypes=gt_a,
+        samples=np.array(["A1", "A2", "A3"], dtype=object),
+        variants_id=np.array(["v1", "v2", "v3"], dtype=object),
+        variants_chrom=np.array(["1", "1", "1"], dtype=object),
+        variants_pos=np.array([100, 200, 300], dtype=np.int64),
+        variants_ref=np.array(["A", "C", "G"], dtype=object),
+        variants_alt=np.array(["G", "T", "A"], dtype=object),
+    )
+    arr_with_x = SNPObject(
+        genotypes=gt_b,
+        samples=np.array(["B1", "B2", "B3"], dtype=object),
+        variants_id=np.array(["v1", "v2", "v3", "vX"], dtype=object),
+        variants_chrom=np.array(["chr1", "chr1", "chr1", "chrX"], dtype=object),
+        variants_pos=np.array([100, 200, 300, 400], dtype=np.int64),
+        variants_ref=np.array(["A", "C", "G", "T"], dtype=object),
+        variants_alt=np.array(["G", "T", "A", "C"], dtype=object),
+    )
+    labels_path = tmp_path / "labels_chrx.tsv"
+    pd.DataFrame(
+        [("A1", "P1"), ("A2", "P2"), ("A3", "P1"), ("B1", "P2"), ("B2", "P1"), ("B3", "P2")],
+        columns=["indID", "label"],
+    ).to_csv(labels_path, sep="\t", index=False)
+
+    mds = maasMDS(
+        snpobj=[arr_auto, arr_with_x],
+        is_masked=False,
+        labels_file=str(labels_path),
+        ancestry=0,
+        average_haplotypes=True,
+        min_percent_snps=0,
+        rsid_or_chrompos=2,
+    )
+    mds.fit_transform()
+    assert mds.X_new_.shape == (6, 2)
+    assert np.all(np.isfinite(mds.X_new_))
+    assert set(mds.variants_id_[0].tolist()) & set(mds.variants_id_[1].tolist()) == {"1:100", "1:200", "1:300"}
 
 
 def test_mdpca_weighted_cov_handles_single_shared_snp_pairs():

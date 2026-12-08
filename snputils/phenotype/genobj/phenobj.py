@@ -42,7 +42,7 @@ class PhenotypeObject:
         if not np.all(np.isfinite(values_f64)):
             raise ValueError("Phenotype contains non-finite values (NaN/Inf).")
 
-        if quantitative is not True:
+        if quantitative is False:
             observed = ~np.isclose(values_f64, -9.0, rtol=0.0, atol=1e-8)
             if not np.all(observed):
                 sample_ids = [sid for sid, keep in zip(sample_ids, observed.tolist()) if keep]
@@ -66,7 +66,28 @@ class PhenotypeObject:
                 values_f64 = values_f64[non_zero]
                 if len(sample_ids) == 0:
                     raise ValueError("No non-missing phenotype values available.")
-                quantitative = False
+        elif quantitative is None:
+            observed = ~np.isclose(values_f64, -9.0, rtol=0.0, atol=1e-8)
+            if not np.all(observed):
+                rem = values_f64[observed]
+                if rem.size == 0:
+                    raise ValueError("No non-missing phenotype values available.")
+                in_01 = bool(
+                    np.all(
+                        np.isclose(rem, 0.0, rtol=0.0, atol=1e-8)
+                        | np.isclose(rem, 1.0, rtol=0.0, atol=1e-8)
+                    )
+                )
+                in_12 = bool(
+                    np.all(
+                        np.isclose(rem, 1.0, rtol=0.0, atol=1e-8)
+                        | np.isclose(rem, 2.0, rtol=0.0, atol=1e-8)
+                    )
+                )
+                if in_01 or in_12:
+                    sample_ids = [sid for sid, keep in zip(sample_ids, observed.tolist()) if keep]
+                    values_f64 = rem
+                    quantitative = False
 
         trait_is_quantitative = (
             self._infer_quantitative(values_f64)

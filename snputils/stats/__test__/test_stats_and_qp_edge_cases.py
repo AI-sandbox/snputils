@@ -50,6 +50,24 @@ def test_pseudohaploid_auto_detection_scans_past_leading_missing_prefix():
     _, counts_3d = snp_3d.allele_freq(pseudohaploid=True, return_counts=True)
     np.testing.assert_array_equal(counts_3d, [3, 3])
 
+    # Boundary at 1001st called site: frequencies must not change with chunk_size (e.g. 1000 vs 1001)
+    gt_boundary = np.zeros((1005, 2), dtype=np.int8)
+    gt_boundary[:1000, 0] = 2
+    gt_boundary[1000, 0] = 1  # Heterozygote at 1001st called SNP of sample 0
+    gt_boundary[1001:, 0] = 2
+    gt_boundary[:5, 1] = -1   # Missing prefix on sample 1 forces multi-chunk scan
+    snp_boundary = SNPObject(genotypes=gt_boundary, samples=np.array(["s0", "s1"], dtype=object))
+
+    expected_freq, expected_counts = snp_boundary.allele_freq(pseudohaploid=True, return_counts=True)
+    assert np.isclose(expected_freq[5], 0.5)
+    assert expected_counts[5] == 2
+    for csize in (1, 250, 1000, 1001, 1005):
+        f_chunk, c_chunk = allele_freq_stream(
+            snp_boundary, pseudohaploid=True, chunk_size=csize, return_counts=True
+        )
+        np.testing.assert_array_equal(c_chunk, expected_counts)
+        np.testing.assert_allclose(f_chunk, expected_freq)
+
 
 def test_fstats_weighted_unequal_blocks_and_f2_self_diagonal():
     # Unequal explicit blocks of sizes [1, 2, 7]

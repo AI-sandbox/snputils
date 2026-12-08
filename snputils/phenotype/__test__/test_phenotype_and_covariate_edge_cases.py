@@ -15,7 +15,7 @@ from snputils.phenotype import (
 
 
 def test_phenobj_and_reader_handle_plink_missing_codes(tmp_path: Path):
-    # Quantitative trait with -9 missing code in automatic mode vs explicit quantitative=True
+    # Quantitative trait with legitimate -9 value and text missing tokens in automatic mode
     q_path = tmp_path / "quant.phe"
     q_path.write_text(
         "#FID IID TRAIT\n"
@@ -28,8 +28,8 @@ def test_phenobj_and_reader_handle_plink_missing_codes(tmp_path: Path):
     )
     auto_q = read_pheno(q_path)
     assert auto_q.quantitative is True
-    assert auto_q.samples == ["S1", "S3"]
-    np.testing.assert_allclose(auto_q.values, [1.25, 3.50])
+    assert auto_q.samples == ["S1", "S2", "S3"]
+    np.testing.assert_allclose(auto_q.values, [1.25, -9.0, 3.50])
 
     explicit_q = read_pheno(q_path, quantitative=True)
     assert explicit_q.quantitative is True
@@ -42,9 +42,48 @@ def test_phenobj_and_reader_handle_plink_missing_codes(tmp_path: Path):
         quantitative=None,
     )
     assert direct_q.quantitative is True
-    assert direct_q.samples == ["S1", "S3"]
+    assert direct_q.samples == ["S1", "S2", "S3"]
+    np.testing.assert_allclose(direct_q.values, [1.25, -9.0, 3.50])
 
-    # PLINK 1/2 binary trait with 0 and -9 missing codes
+    # Count trait with values {0, 1, 2} remains quantitative and preserves zero-valued rows in automatic mode
+    count_path = tmp_path / "counts.phe"
+    count_path.write_text(
+        "IID COUNT\n"
+        "S1 0\n"
+        "S2 1\n"
+        "S3 2\n"
+        "S4 0\n",
+        encoding="utf-8",
+    )
+    count_auto = read_pheno(count_path)
+    assert count_auto.quantitative is True
+    assert count_auto.samples == ["S1", "S2", "S3", "S4"]
+    np.testing.assert_allclose(count_auto.values, [0.0, 1.0, 2.0, 0.0])
+
+    count_direct = PhenotypeObject(samples=["S1", "S2", "S3"], values=[0, 1, 2], quantitative=None)
+    assert count_direct.quantitative is True
+    np.testing.assert_allclose(count_direct.values, [0.0, 1.0, 2.0])
+
+    # Binary {1, 2} trait with -9 missing code is recognized automatically
+    b_auto_path = tmp_path / "binary_auto.phe"
+    b_auto_path.write_text(
+        "IID FID CC\n"
+        "S1 F1 1\n"
+        "S2 F2 2\n"
+        "S3 F3 -9\n",
+        encoding="utf-8",
+    )
+    b_auto = read_pheno(b_auto_path)
+    assert b_auto.quantitative is False
+    assert b_auto.samples == ["S1", "S2"]
+    assert b_auto.controls == ["S1"]
+    assert b_auto.cases == ["S2"]
+
+    b_direct = PhenotypeObject(samples=["S1", "S2", "S3"], values=[0, 1, -9], quantitative=None)
+    assert b_direct.quantitative is False
+    assert b_direct.samples == ["S1", "S2"]
+
+    # Explicit binary mode (quantitative=False) strips both 0 and -9 in PLINK 1/2 encoding
     b_path = tmp_path / "binary_12.phe"
     b_path.write_text(
         "IID FID CC\n"
@@ -54,7 +93,7 @@ def test_phenobj_and_reader_handle_plink_missing_codes(tmp_path: Path):
         "S4 F4 -9\n",
         encoding="utf-8",
     )
-    binary = read_pheno(b_path)
+    binary = read_pheno(b_path, quantitative=False)
     assert binary.quantitative is False
     assert binary.samples == ["S1", "S2"]
     assert binary.controls == ["S1"]

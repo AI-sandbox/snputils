@@ -276,10 +276,13 @@ def process_beagle(beagle_file, rs_ID_dict, rsid_or_chrompos):
         for x in file:
             x_split = x.replace('\n', '').split('\t')
             if rsid_or_chrompos == 1:
-                variants_id.append(int(x_split[1][2:]))
+                s = str(x_split[1])
+                variants_id.append(int(s[2:]) if s.startswith("rs") and s[2:].isdigit() else s)
             elif rsid_or_chrompos == 2:
+                from snputils._utils.ancestry import canonical_chromosome
+
                 rs_ID_split = x_split[1].split('_')
-                variants_id.append(np.float64(rs_ID_split[0] + '.' + rs_ID_split[1][::-1]))
+                variants_id.append(f"{canonical_chromosome(rs_ID_split[0])}:{rs_ID_split[1]}")
             else:
                 sys.exit("Illegal value for rsid_or_chrompos. Choose 1 for rsID format or 2 for Chromosome_position format.")
             lis_beagle.append(x_split[2:])
@@ -435,15 +438,10 @@ def process_snpobj(snpobj, rsid_or_chrompos, variants_allele_map=None):
 
         chroms = snpobj['variants_chrom']
         positions = snpobj['variants_pos']
-        canon_chroms = [canonical_chromosome(c) for c in chroms]
-        pos_strs = [str(p) for p in positions]
-        if all(c.isdigit() for c in canon_chroms) and all(len(ps) <= 12 and ps.isdigit() for ps in pos_strs):
-            variants_id = [
-                np.float64(f"{c}.{ps[::-1]}")
-                for c, ps in zip(canon_chroms, pos_strs)
-            ]
-        else:
-            variants_id = [f"{c}:{ps}" for c, ps in zip(canon_chroms, pos_strs)]
+        variants_id = [
+            f"{canonical_chromosome(c)}:{p}"
+            for c, p in zip(chroms, positions)
+        ]
     else:
         sys.exit("Illegal value for rsid_or_chrompos. Choose 1 for rsID format or 2 for Chromosome_position format.")
 

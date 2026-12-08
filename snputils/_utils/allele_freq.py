@@ -79,24 +79,60 @@ def _observed_heterozygotes(genotypes, ploidy=None, ancestry=None, calldata_lai=
     return np.any(het, axis=0)
 
 
-def _called_observations_per_sample(genotypes, ploidy=None, ancestry=None, calldata_lai=None) -> np.ndarray:
-    """Count called diploid/selected observations per sample in a genotype block."""
+def _update_pseudohaploid_scan_state(
+    observed_het: Optional[np.ndarray],
+    called_obs: Optional[np.ndarray],
+    genotypes: np.ndarray,
+    target_len: int,
+    ploidy: Optional[np.ndarray] = None,
+    ancestry: Optional[Union[str, int]] = None,
+    calldata_lai: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, bool]:
+    """
+    Update per-sample heterozygote detection across chunks, inspecting strictly
+    each sample's first ``target_len`` called observations so classification is
+    invariant to chunk boundaries.
+    """
     gt = _genotypes_with_missing(genotypes)
     if gt.dtype.kind not in "biuf":
         gt = gt.astype(float)
+    if gt.ndim not in (2, 3):
+        raise ValueError("'genotypes' must be 2D or 3D array")
+
+    n_snps = int(gt.shape[0])
+    n_samples = int(gt.shape[1])
+    if observed_het is None or called_obs is None:
+        observed_het = np.zeros(n_samples, dtype=bool)
+        called_obs = np.zeros(n_samples, dtype=np.int64)
+
+    if n_snps == 0 or n_samples == 0:
+        done = bool(np.all(observed_het | (called_obs >= target_len)))
+        return observed_het, called_obs, done
+
     called = (gt >= 0) if gt.dtype.kind in "biu" else (np.isfinite(gt) & (gt >= 0))
     if gt.ndim == 3:
         if ancestry is not None:
-            lai = _normalize_lai_for_mask(calldata_lai, n_snps=gt.shape[0], n_samples=gt.shape[1])
-            called &= np.ma.filled(_ancestry_mask(lai, ancestry), False)
-            site_called = np.any(called, axis=2)
+            lai = _normalize_lai_for_mask(calldata_lai, n_snps=n_snps, n_samples=n_samples)
+            anc_ok = np.ma.filled(_ancestry_mask(lai, ancestry), False)
+            called_anc = called & anc_ok
+            site_called = np.any(called_anc, axis=2)
+            alt = (gt == 1) & anc_ok
+            het = site_called & (alt.sum(axis=2) == 1)
         else:
             site_called = called[..., 0] & called[..., 1]
+            het = site_called & (gt[..., 0] != gt[..., 1])
     else:
         site_called = called
         if ploidy is not None:
             site_called = site_called & (ploidy == 2)
-    return np.sum(site_called, axis=0, dtype=np.int64)
+        het = site_called & (gt == 1)
+
+    cum_called = called_obs[None, :] + np.cumsum(site_called, axis=0, dtype=np.int64)
+    within_window = site_called & (cum_called <= target_len)
+    observed_het |= np.any(het & within_window, axis=0)
+    called_obs[:] = cum_called[-1]
+    done = bool(np.all(observed_het | (called_obs >= target_len)))
+    return observed_het, called_obs, done
 
 
 def _aggregate_2d_integer_genotypes(
@@ -311,18 +347,28 @@ def aggregate_pop_allele_freq(
     if pseudohaploid is not False:
         n = _pseudohaploid_scan_length(pseudohaploid)
         if pseudohaploid is True:
-            observed_het = np.zeros(n_samples, dtype=bool)
-            called_obs = np.zeros(n_samples, dtype=np.int64)
+            observed_het: Optional[np.ndarray] = None
+            called_obs: Optional[np.ndarray] = None
             for start in range(0, n_snps, n):
                 stop = min(start + n, n_snps)
                 chunk_gt = gt[start:stop]
                 chunk_ploidy = None if calldata_ploidy is None else calldata_ploidy[start:stop]
                 chunk_lai = None if calldata_lai is None else calldata_lai[start:stop]
-                observed_het |= _observed_heterozygotes(chunk_gt, chunk_ploidy, ancestry, chunk_lai)
-                called_obs += _called_observations_per_sample(chunk_gt, chunk_ploidy, ancestry, chunk_lai)
-                if np.all(observed_het | (called_obs >= n)):
+                observed_het, called_obs, done = _update_pseudohaploid_scan_state(
+                    observed_het,
+                    called_obs,
+                    chunk_gt,
+                    n,
+                    ploidy=chunk_ploidy,
+                    ancestry=ancestry,
+                    calldata_lai=chunk_lai,
+                )
+                if done:
                     break
-            pseudohaploid_samples = (~observed_het) & (called_obs > 0)
+            if observed_het is None or called_obs is None:
+                pseudohaploid_samples = np.zeros(n_samples, dtype=bool)
+            else:
+                pseudohaploid_samples = (~observed_het) & (called_obs > 0)
         else:
             ploidy = None if calldata_ploidy is None else calldata_ploidy[:n]
             lai_prefix = None if calldata_lai is None else calldata_lai[:n]

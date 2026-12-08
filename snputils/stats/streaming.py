@@ -8,8 +8,8 @@ import numpy as np
 
 from snputils._utils.ancestry import align_lai_columns, identifier_strings, known_lai_mask
 from snputils._utils.allele_freq import (
-    _ancestry_mask, _called_observations_per_sample, _observed_heterozygotes,
-    _pseudohaploid_scan_length, _validate_allele_freq_genotypes, aggregate_pop_allele_freq,
+    _ancestry_mask, _observed_heterozygotes, _pseudohaploid_scan_length,
+    _update_pseudohaploid_scan_state, _validate_allele_freq_genotypes, aggregate_pop_allele_freq,
 )
 
 
@@ -269,25 +269,31 @@ def allele_freq_stream(
 
     grouped_output = sample_labels is not None
 
-    if SNPObject is not None and isinstance(data, SNPObject):
-        chunk_iter: Iterable[Any] = _iter_snpobject_chunks(data, chunk_size=chunk_size)
-    elif hasattr(data, "iter_read") and callable(getattr(data, "iter_read")):
-        if ancestry is not None and isinstance(data, PGENReader):
-            iter_kwargs.setdefault("assume_uniform_phase", False)
-        chunk_iter = data.iter_read(chunk_size=chunk_size, **iter_kwargs)
-    else:
-        chunk_iter = iter(data)
+    is_snpobj = SNPObject is not None and isinstance(data, SNPObject)
+    is_reader = (not is_snpobj) and hasattr(data, "iter_read") and callable(getattr(data, "iter_read"))
+    if ancestry is not None and isinstance(data, PGENReader):
+        iter_kwargs.setdefault("assume_uniform_phase", False)
+    reiterable = is_snpobj or is_reader
 
-    lai_object = None
-    lai_window_mapper: Optional[_IterWindowsLAIMapper] = None
-    if ancestry is not None and laiobj is not None:
-        lai_object, lai_window_mapper = _coerce_lai_source(
-            laiobj,
-            lai_chunk_size=lai_chunk_size,
-            lai_iter_kwargs=lai_iter_kwargs,
-        )
+    def _open_prepared_stream():
+        if is_snpobj:
+            c_iter: Iterable[Any] = _iter_snpobject_chunks(data, chunk_size=chunk_size)
+        elif is_reader:
+            c_iter = data.iter_read(chunk_size=chunk_size, **iter_kwargs)
+        else:
+            c_iter = iter(data)
 
-    prepared = _frequency_chunks_with_lai(chunk_iter, ancestry, lai_object, lai_window_mapper)
+        lai_obj = None
+        lai_mapper: Optional[_IterWindowsLAIMapper] = None
+        if ancestry is not None and laiobj is not None:
+            lai_obj, lai_mapper = _coerce_lai_source(
+                laiobj,
+                lai_chunk_size=lai_chunk_size,
+                lai_iter_kwargs=lai_iter_kwargs,
+            )
+        return _frequency_chunks_with_lai(c_iter, ancestry, lai_obj, lai_mapper)
+
+    prepared = _open_prepared_stream()
     # Keep only the detection prefix buffered, including for one-shot readers.
     pseudo_samples = None
     if pseudohaploid is not False:
@@ -296,22 +302,36 @@ def allele_freq_stream(
         if pseudohaploid is True:
             observed_het = None
             called_obs = None
+            buffered_rows = 0
+            max_buffered_rows = max(10_000, 4 * target_len)
+            overflowed_prefix = False
             for arrays in prepared:
                 gt, _, ploidy, lai = arrays
-                obs_chunk = _observed_heterozygotes(gt, ploidy, ancestry, lai)
-                cal_chunk = _called_observations_per_sample(gt, ploidy, ancestry, lai)
-                if observed_het is None:
-                    observed_het = obs_chunk.copy()
-                    called_obs = cal_chunk.copy()
-                else:
-                    observed_het |= obs_chunk
-                    called_obs += cal_chunk
-                if np.all(observed_het | (called_obs >= target_len)):
-                    prefix.append(arrays)
+                observed_het, called_obs, done = _update_pseudohaploid_scan_state(
+                    observed_het,
+                    called_obs,
+                    gt,
+                    target_len,
+                    ploidy=ploidy,
+                    ancestry=ancestry,
+                    calldata_lai=lai,
+                )
+                if done:
+                    if not overflowed_prefix:
+                        prefix.append(arrays)
                     break
-                prefix.append(tuple(None if arr is None else arr.copy() for arr in arrays))
+                buffered_rows += int(len(gt))
+                if reiterable and buffered_rows > max_buffered_rows:
+                    overflowed_prefix = True
+                    prefix.clear()
+                elif not overflowed_prefix:
+                    prefix.append(tuple(None if arr is None else arr.copy() for arr in arrays))
             if observed_het is not None and called_obs is not None:
                 pseudo_samples = (~observed_het) & (called_obs > 0)
+            if overflowed_prefix:
+                prepared = _open_prepared_stream()
+            else:
+                prepared = chain(prefix, prepared)
         else:
             remaining = target_len
             for arrays in prepared:
@@ -330,7 +350,7 @@ def allele_freq_stream(
                     break
                 # A reader can refill its buffers on the next iteration.
                 prefix.append(tuple(None if arr is None else arr.copy() for arr in arrays))
-        prepared = chain(prefix, prepared)
+            prepared = chain(prefix, prepared)
         del prefix
 
     labels = sample_labels

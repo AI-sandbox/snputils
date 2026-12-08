@@ -167,8 +167,8 @@ class PhenotypeReader(PhenotypeBaseReader):
         if values.empty:
             raise ValueError(f"Phenotype column '{target_col}' has no non-missing observations.")
 
-        if quantitative is not True:
-            observed = values != -9
+        observed = values != -9
+        if quantitative is False:
             if not observed.all():
                 iid_series = iid_series[observed]
                 values = values[observed]
@@ -179,10 +179,16 @@ class PhenotypeReader(PhenotypeBaseReader):
                 keep = values != 0
                 iid_series = iid_series[keep]
                 values = values[keep]
+                if values.empty:
+                    raise ValueError(f"Phenotype column '{target_col}' has no non-missing observations.")
+        elif quantitative is None and not observed.all():
+            levels = set(values[observed].tolist())
+            if levels <= {0, 1} or levels <= {1, 2}:
+                iid_series = iid_series[observed]
+                values = values[observed]
+                if values.empty:
+                    raise ValueError(f"Phenotype column '{target_col}' has no non-missing observations.")
                 quantitative = False
-            elif levels <= {0, 1} or levels <= {1, 2}:
-                if quantitative is False or len(levels) == 2:
-                    quantitative = False
 
         phenotype_name = str(target_col).lstrip("#")
         return PhenotypeObject(

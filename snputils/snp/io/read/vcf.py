@@ -2353,7 +2353,7 @@ class VCFReader(SNPBaseReader):
             all selected variants should be treated as ordinary diploid/autosomal; this
             skips non-diploid chromosome checks and can be faster. The default None/"auto"
             stores called haploid genotypes on X, Y and mitochondrial contigs as
-                allele copy counts with per-call ploidy in dosage mode.
+            allele copy counts with per-call ploidy in dosage mode.
         threads: Number of native GT decoder threads used for each chunk. Values
             above one require GT-only sample fields; dosage also requires
             ``chromosome_ploidy="autosomal"``.

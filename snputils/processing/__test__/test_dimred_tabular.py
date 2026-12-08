@@ -247,14 +247,15 @@ def test_transform_selects_cached_samples_and_preserves_ids(order):
 
 def test_cached_projection_uses_last_object_and_preparation_options():
     gt = np.random.default_rng(42).integers(0, 2, size=(6, 4, 2))
-    snp = SNPObject(genotypes=gt, samples=["A", "B", "C", "D"])
+    variants = dict(variants_id=[f"v{i}" for i in range(6)], variants_ref=["A"] * 6, variants_alt=["G"] * 6)
+    snp = SNPObject(genotypes=gt, samples=["A", "B", "C", "D"], **variants)
     pca = PCA().fit(snp, snps_subset=[4, 1, 5])
     reference = PCA().fit(snp, snps_subset=[4, 1, 5])
     expected = reference.transform(snp, average_haplotypes=False, samples_subset=[3, 0], snps_subset=[4, 1, 5])
 
     np.testing.assert_allclose(pca.transform(average_haplotypes=False, samples_subset=[3, 0]), expected)
     assert pca.haplotypes_ == ["D|0", "D|1", "A|0", "A|1"]
-    other = SNPObject(genotypes=gt[:, ::-1], samples=["E", "F", "G", "H"])
+    other = SNPObject(genotypes=gt[:, ::-1], samples=["E", "F", "G", "H"], **variants)
     expected = pca.transform(other, snps_subset=[4, 1, 5]).copy()
     np.testing.assert_allclose(pca.transform(samples_subset=[2, 0]), expected[[2, 0]])
     assert pca.samples_ == ["G", "E"]
@@ -376,10 +377,12 @@ def test_projection_preserves_fitted_variant_selection(fit_method):
 
 def test_projection_checks_variant_ids_across_objects():
     gt = np.array([[0, 2, 1], [1, 0, 2], [2, 1, 0]])
-    snp = SNPObject(genotypes=gt, samples=["A", "B", "C"], variants_id=["a", "b", "c"])
+    snp = SNPObject(genotypes=gt, samples=["A", "B", "C"], variants_id=["a", "b", "c"],
+                    variants_ref=["A", "A", "A"], variants_alt=["G", "G", "G"])
     pca = PCA().fit(snp, snps_subset=[2, 0])
     expected = pca.transform().copy()
-    aligned = SNPObject(genotypes=gt[[2, 0]], samples=snp.samples, variants_id=["c", "a"])
+    aligned = SNPObject(genotypes=gt[[2, 0]], samples=snp.samples, variants_id=["c", "a"],
+                        variants_ref=["A", "A"], variants_alt=["G", "G"])
     np.testing.assert_allclose(pca.transform(aligned), expected)
     with pytest.raises(ValueError, match="fitted variant order"):
         pca.transform(aligned, snps_subset=[1, 0])
@@ -461,8 +464,10 @@ def test_projection_rejects_substitution_of_duplicate_variant(metadata):
 @pytest.mark.parametrize("selected", [[1, 2], [0, 2]])
 def test_shifted_projection_requires_unique_ids_in_both_inputs(duplicate_in_fit, selected):
     gt = np.array([[0, 0, 2, 2], [2, 2, 0, 0], [0, 1, 1, 2]])
-    full = SNPObject(genotypes=gt, samples=["A", "B", "C", "D"], variants_id=["dup", "dup", "unique"])
-    small = SNPObject(genotypes=gt[[1, 2]], samples=full.samples, variants_id=["dup", "unique"])
+    full = SNPObject(genotypes=gt, samples=["A", "B", "C", "D"], variants_id=["dup", "dup", "unique"],
+                     variants_ref=["A", "A", "A"], variants_alt=["G", "G", "G"])
+    small = SNPObject(genotypes=gt[[1, 2]], samples=full.samples, variants_id=["dup", "unique"],
+                      variants_ref=["A", "A"], variants_alt=["G", "G"])
     if duplicate_in_fit:
         model = PCA().fit(full, snps_subset=selected)
         with pytest.raises(ValueError, match="fitted variant order"):
@@ -475,11 +480,34 @@ def test_shifted_projection_requires_unique_ids_in_both_inputs(duplicate_in_fit,
 
 def test_projection_disambiguates_duplicate_ids_with_coordinates():
     gt = np.array([[0, 0, 2, 2], [2, 2, 0, 0], [0, 1, 1, 2]])
-    full = SNPObject(genotypes=gt, samples=["A", "B", "C", "D"], variants_id=["dup", "dup", "unique"])
-    small = SNPObject(genotypes=gt[[1, 2]], samples=full.samples, variants_id=["dup", "unique"])
+    full = SNPObject(genotypes=gt, samples=["A", "B", "C", "D"], variants_id=["dup", "dup", "unique"],
+                     variants_ref=["A", "A", "A"], variants_alt=["G", "G", "G"])
+    small = SNPObject(genotypes=gt[[1, 2]], samples=full.samples, variants_id=["dup", "unique"],
+                      variants_ref=["A", "A"], variants_alt=["G", "G"])
     full.variants_chrom = ["1", "1", "1"]
     full.variants_pos = [10, 11, 20]
     small.variants_chrom = ["1", "1"]
     small.variants_pos = [11, 20]
     model = PCA().fit(full, snps_subset=[1, 2])
     np.testing.assert_allclose(model.transform(small), model.pca.transform(gt[[1, 2]].T))
+
+
+@pytest.mark.parametrize("fit_alleles", [False, True])
+def test_projection_matches_training_scale_across_genotype_representations(fit_alleles):
+    variants = dict(samples=["a", "b", "c"], variants_id=["v"], variants_ref=["A"], variants_alt=["G"])
+    dosage = np.array([[0, 1, 2]])
+    paired = np.array([[[0, 0], [0, 1], [1, 1]]])
+    training, projection = (paired, dosage) if fit_alleles else (dosage, paired)
+    model = PCA(n_components=1)
+    expected = model.fit_transform(SNPObject(genotypes=training, **variants))
+    np.testing.assert_allclose(model.transform(SNPObject(genotypes=projection, **variants)), expected)
+    np.testing.assert_allclose(model.transform(), expected)
+
+
+@pytest.mark.parametrize("ref", [None, ["."], [pd.NA], np.ma.array(["A"], mask=[True])])
+def test_projection_requires_allele_metadata_for_other_objects(ref):
+    dosage = np.array([[0, 1, 2]])
+    variants = dict(samples=["a", "b", "c"], variants_id=["v"])
+    model = PCA(n_components=1).fit(SNPObject(genotypes=dosage, variants_ref=["A"], variants_alt=["G"], **variants))
+    with pytest.raises(ValueError, match="fitted variant order"):
+        model.transform(SNPObject(genotypes=2 - dosage, variants_ref=ref, variants_alt=["G"], **variants))

@@ -50,6 +50,30 @@ def validate_hardcall_values(
     return numeric
 
 
+def validate_hardcall_ploidy(hardcalls: np.ndarray, ploidy: np.ndarray) -> None:
+    if hardcalls.shape != ploidy.shape or np.any((ploidy < 0) | (ploidy > 2)):
+        raise ValueError("Hard-call export requires matching haploid or diploid ploidy.")
+    if np.any((hardcalls >= 0) & ((ploidy == 0) | (hardcalls > ploidy))):
+        raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+
+
+def plink_hardcalls(
+    genotypes: np.ndarray,
+    *,
+    ploidy: Optional[np.ndarray],
+    rename_missing_values: bool,
+    before: Union[int, float, str],
+    after: Union[int, float, str],
+) -> np.ndarray:
+    hardcalls = phased_to_hardcalls(
+        genotypes, rename_missing_values=rename_missing_values, before=before, after=after,
+    )
+    if ploidy is not None:
+        validate_hardcall_ploidy(hardcalls, ploidy)
+        hardcalls[(ploidy == 1) & (hardcalls == 1)] = 2
+    return hardcalls
+
+
 def phased_to_hardcalls(
     genotypes: np.ndarray,
     *,

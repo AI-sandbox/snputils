@@ -5,6 +5,15 @@ from typing import Any, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
 
+def _genotypes_with_missing(genotypes: np.ndarray) -> np.ndarray:
+    values = np.asarray(genotypes)
+    if np.ma.is_masked(genotypes):
+        if values.dtype.kind == "u":
+            values = values.astype(np.promote_types(values.dtype, np.int8))
+        values = np.where(np.ma.getmaskarray(genotypes), -1, values)
+    return values
+
+
 def _membership_matrix(pop_indices: np.ndarray, n_pops: int, weights: Optional[np.ndarray] = None) -> np.ndarray:
     """
     Build a sample-by-population matrix for BLAS-backed population aggregation.
@@ -49,7 +58,7 @@ def _pseudohaploid_scan_length(option):
 
 def _observed_heterozygotes(genotypes, ploidy=None, ancestry=None, calldata_lai=None):
     """Detect a single observed ALT among the selected haplotypes, as in eager scans."""
-    gt = np.asarray(genotypes)
+    gt = _genotypes_with_missing(genotypes)
     if gt.dtype.kind not in "biuf":
         gt = gt.astype(float)
     if gt.ndim not in (2, 3):
@@ -58,7 +67,7 @@ def _observed_heterozygotes(genotypes, ploidy=None, ancestry=None, calldata_lai=
         alt = gt == 1
         if ancestry is not None:
             lai = _normalize_lai_for_mask(calldata_lai, n_snps=gt.shape[0], n_samples=gt.shape[1])
-            alt &= _ancestry_mask(lai, ancestry)
+            alt &= np.ma.filled(_ancestry_mask(lai, ancestry), False)
         het = alt.sum(axis=2) == 1
     else:
         het = gt == 1
@@ -152,7 +161,7 @@ def _normalize_lai_for_mask(
     """
     Normalize LAI to 3D shape (n_snps, n_samples, 2) for haplotype masking.
     """
-    lai = np.asarray(calldata_lai)
+    lai = np.asanyarray(calldata_lai)
     if lai.ndim == 2:
         try:
             lai = lai.reshape(n_snps, n_samples, 2)
@@ -251,7 +260,7 @@ def aggregate_pop_allele_freq(
         counts: int array (n_snps, n_pops) with called haplotypes per SNP and population
         pops: list of population labels in column order
     """
-    gt = np.asarray(genotypes)
+    gt = _genotypes_with_missing(genotypes)
     _validate_allele_freq_genotypes(gt, alternate_alleles, calldata_ploidy)
     phased_integer = gt.ndim == 3 and gt.dtype.kind in "iu"
 
@@ -274,7 +283,7 @@ def aggregate_pop_allele_freq(
         if calldata_lai is None:
             raise ValueError("Ancestry-specific masking requires SNP-level LAI (`calldata_lai`).")
         lai = _normalize_lai_for_mask(calldata_lai, n_snps=n_snps, n_samples=n_samples)
-        mask = _ancestry_mask(lai, ancestry)
+        mask = np.ma.filled(_ancestry_mask(lai, ancestry), False)
 
     if pseudohaploid is not False:
         n = _pseudohaploid_scan_length(pseudohaploid)

@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Optional, Sequence, Union
 
 from snputils.snp.genobj import SNPObject
-from snputils.snp.io.write._genotype_encoding import phased_to_hardcalls
+from snputils.snp.io.write._genotype_encoding import plink_hardcalls
 from snputils.snp.io.write._plink import coerce_sex_codes
 
 log = logging.getLogger(__name__)
@@ -74,8 +74,9 @@ class BEDWriter:
         """
         log.info(f"Writing .bed file: {self.__filename}")
 
-        hardcalls = phased_to_hardcalls(
+        hardcalls = plink_hardcalls(
             self.__snpobj.genotypes,
+            ploidy=self.__snpobj.calldata_ploidy,
             rename_missing_values=rename_missing_values,
             before=before,
             after=after,

@@ -472,7 +472,9 @@ append_gt_value(ByteBuffer *buf, int allele, int allele_index, int gt_type_size,
     } else {
         max_value = 0x7fffffffu;
     }
-    if (raw > max_value) {
+    if (allele == -2) {
+        raw = max_value + 2u;
+    } else if (raw > max_value) {
         PyErr_SetString(PyExc_ValueError, "Genotype allele index is too large for BCF GT encoding.");
         return -1;
     }

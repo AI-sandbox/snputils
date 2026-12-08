@@ -7,7 +7,7 @@ import zstandard as zstd
 from typing import Optional, Sequence, Union
 
 from snputils.snp.genobj.snpobj import SNPObject
-from snputils.snp.io.write._genotype_encoding import phased_to_flat_alleles, phased_to_hardcalls
+from snputils.snp.io.write._genotype_encoding import phased_to_flat_alleles, plink_hardcalls
 from snputils.snp.io.write._plink import coerce_sex_codes
 
 log = logging.getLogger(__name__)
@@ -128,7 +128,7 @@ class PGENWriter:
         n_variants: int,
         default: str = ".",
     ) -> np.ndarray:
-        if values is None:
+        if values is None or len(values) == 0:
             return np.repeat(default, n_variants)
         arr = np.asarray(values)
         if arr.shape[0] != n_variants:
@@ -183,8 +183,9 @@ class PGENWriter:
                     for variant_genotypes in flat_genotypes:
                         writer.append_alleles(variant_genotypes, all_phased=True)
         else:
-            genotypes = phased_to_hardcalls(
+            genotypes = plink_hardcalls(
                 self.__snpobj.genotypes,
+                ploidy=self.__snpobj.calldata_ploidy,
                 rename_missing_values=self.__rename_missing_values,
                 before=self.__missing_before,
                 after=self.__missing_after,

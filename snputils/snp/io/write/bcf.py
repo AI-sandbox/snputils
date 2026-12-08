@@ -11,6 +11,7 @@ from typing import Optional, Sequence, Union
 import numpy as np
 
 from snputils.snp.genobj import SNPObject
+from snputils.snp.io.write._genotype_encoding import validate_hardcall_ploidy
 
 try:
     from snputils.snp.io.write import _bcf as _native_bcf
@@ -182,6 +183,7 @@ def _normalise_genotypes(
     *,
     rename_missing_values: bool,
     before: Union[int, float, str],
+    ploidy: Optional[np.ndarray] = None,
 ) -> tuple[Optional[np.ndarray], int, int, int]:
     if genotypes is None:
         return None, 0, 0, 1
@@ -219,6 +221,16 @@ def _normalise_genotypes(
     if arr.ndim == 2:
         if np.any((gt >= 0) & ((gt < 0) | (gt > 2))):
             raise ValueError("2D BCF genotypes must contain hard-call dosages 0, 1, 2, or missing values.")
+        if ploidy is not None:
+            validate_hardcall_ploidy(gt, ploidy)
+            haploid = ploidy == 1
+            if np.any(haploid):
+                diploid_first = np.where(gt == 2, 1, np.minimum(gt, 0))
+                pairs = np.stack((
+                    np.where(haploid, gt, diploid_first),
+                    np.where(haploid, -2, np.minimum(gt, 1)),
+                ), axis=-1)
+                return np.ascontiguousarray(pairs, dtype=np.int16), 3, 2, 1
         return np.ascontiguousarray(gt, dtype=np.int16), 2, 2, 1
 
     gt_width = gt.shape[2]
@@ -689,6 +701,7 @@ class BCFWriter:
             data.genotypes,
             rename_missing_values=rename_missing_values,
             before=before,
+            ploidy=data.calldata_ploidy,
         )
         gp = _normalise_gp(data.calldata_gp, n_variants)
 

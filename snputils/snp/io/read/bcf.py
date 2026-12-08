@@ -17,6 +17,7 @@ from snputils._utils.genotypes import (
     GenotypeMode,
     _MULTIALLELIC_DOSAGE_ERROR,
     normalize_genotype_mode,
+    sum_diploid_alleles,
     sum_diploid_genotypes,
 )
 from snputils.snp.genobj.snpobj import SNPObject
@@ -184,21 +185,6 @@ def _header_has_non_diploid_contigs(header: _BCFHeader) -> bool:
         _normalized_non_diploid_chromosome(chrom) is not None
         for chrom in header.contigs.values()
     )
-
-
-def _non_diploid_contig_mask_or_none(
-    contig_ids: np.ndarray,
-    header: _BCFHeader,
-) -> Optional[np.ndarray]:
-    unique_ids = np.unique(contig_ids)
-    non_diploid_ids = {
-        int(contig_id)
-        for contig_id in unique_ids
-        if _normalized_non_diploid_chromosome(header.contigs[int(contig_id)]) is not None
-    }
-    if not non_diploid_ids:
-        return None
-    return np.isin(contig_ids, list(non_diploid_ids))
 
 
 def _normalize_chromosome_ploidy(value: Optional[str]) -> str:
@@ -832,6 +818,7 @@ def _decode_gt_array(
     require_phase: bool = False,
     phase_sample_idxs: Optional[np.ndarray] = None,
     complete_calls_only: bool = False,
+    preserve_ploidy: bool = False,
 ) -> np.ndarray:
     if type_size not in _INT_UNSIGNED_DTYPES:
         raise ValueError(f"Unsupported GT integer width in BCF FORMAT/GT: {type_size}")
@@ -844,9 +831,10 @@ def _decode_gt_array(
         offset=offset,
     ).reshape(n_samples, n_vals)
     decoded = (raw >> 1).astype(f"i{type_size}") - 1
-    decoded[raw == _INT_VECTOR_END[type_size]] = -1
+    padding = -2 if preserve_ploidy else -1
+    decoded[raw == _INT_VECTOR_END[type_size]] = padding
     if n_vals == 1:
-        padded = np.full((n_samples, 2), -1, dtype=decoded.dtype)
+        padded = np.full((n_samples, 2), padding, dtype=decoded.dtype)
         padded[:, 0] = decoded[:, 0]
         return padded
     if n_vals != 2:
@@ -1029,6 +1017,24 @@ def _probe_gp_layout(
     return None
 
 
+def _encode_dosage_ploidy(first, second):
+    dosage = sum_diploid_alleles(first, second)
+    haploid = second == -2
+    dosage[haploid] = first[haploid] - 3
+    return dosage
+
+
+def _unpack_dosage_ploidy(genotypes):
+    # Both decoders store haploid -1, 0, and 1 as -4, -3, and -2.
+    if genotypes.min(initial=0) >= -1:
+        return genotypes, None
+    haploid = genotypes < -1
+    genotypes[haploid] += 3
+    ploidy = np.full(genotypes.shape, 2, dtype=np.int8)
+    ploidy[haploid] = 1
+    return genotypes, ploidy
+
+
 def _batch_decode_gt(
     data: bytes,
     indiv_offsets: np.ndarray,
@@ -1040,6 +1046,7 @@ def _batch_decode_gt(
     sample_index_array: np.ndarray,
     return_dosage: bool,
     missing_as_haploid: Optional[Union[bool, np.ndarray]] = None,
+    preserve_ploidy: bool = False,
 ) -> np.ndarray:
     """Batch-decode GT data for all records using vectorized numpy operations.
 
@@ -1100,18 +1107,21 @@ def _batch_decode_gt(
 
         # Decode: BCF GT encoding is (allele_index + 1) << 1 | phase.
         decoded = (raw >> 1).astype(f"i{type_size}") - 1
-        decoded[raw == _INT_VECTOR_END[type_size]] = -1
+        decoded[raw == _INT_VECTOR_END[type_size]] = -2 if preserve_ploidy else -1
 
         if n_vals == 1:
             if return_dosage:
-                out[start:stop] = decoded[:, :, 0].astype(np.int8, copy=False)
+                first = decoded[:, :, 0]
+                out[start:stop] = first - 3 if preserve_ploidy else first
             else:
                 chunk = out[start:stop]
                 chunk[:, :, 0] = decoded[:, :, 0]
                 chunk[:, :, 1] = -1
             continue
 
-        if return_dosage:
+        if return_dosage and preserve_ploidy:
+            out[start:stop] = _encode_dosage_ploidy(decoded[..., 0], decoded[..., 1])
+        elif return_dosage:
             chunk_missing_as_haploid = None
             if missing_as_haploid is not None:
                 chunk_missing_as_haploid = missing_as_haploid
@@ -1208,7 +1218,9 @@ class BCFReader(SNPBaseReader):
             region: Optional genomic region, such as ``"22"`` or
                 ``"22:100000-200000"``.
             genotype_mode: ``"dosage"`` returns biallelic ALT-copy counts
-                (``0``, ``1``, or ``2``) and rejects multiallelic variants.
+                (``0``, ``1``, or ``2``) and rejects multiallelic variants. When
+                haploid calls are present, ``calldata_ploidy`` contains per-call
+                chromosome copy counts.
                 ``"phased"`` keeps phased allele columns separate and rejects
                 unphased calls. ``"auto"`` (default) preserves phased calls and
                 falls back to dosage for unphased calls.
@@ -1382,9 +1394,6 @@ class BCFReader(SNPBaseReader):
         need_gp = "GP" in selected_fields
         genotypes = None
         calldata_gp = None
-        non_diploid_chromosomes = None
-        if need_gt and detect_non_diploid:
-            non_diploid_chromosomes = _non_diploid_contig_mask_or_none(contig_ids, header)
 
         # Batch GT decode
         if need_gt and n_records > 0:
@@ -1410,7 +1419,7 @@ class BCFReader(SNPBaseReader):
                     genotypes = _batch_decode_gt(
                         data, indiv_offsets, gt_data_rel_offset, gt_n_vals, gt_type_size,
                         n_file_samples, n_records, sample_index_array, return_dosage,
-                        missing_as_haploid=non_diploid_chromosomes,
+                        preserve_ploidy=return_dosage,
                     )
                 else:
                     # Fallback: per-record GT decode
@@ -1434,16 +1443,11 @@ class BCFReader(SNPBaseReader):
                             ts,
                             require_phase=not return_dosage,
                             phase_sample_idxs=sample_index_array,
+                            preserve_ploidy=return_dosage,
                         )
                         gt = gt[sample_index_array]
                         if return_dosage:
-                            missing_as_haploid = None
-                            if non_diploid_chromosomes is not None:
-                                missing_as_haploid = bool(non_diploid_chromosomes[i])
-                            genotypes[i] = sum_diploid_genotypes(
-                                gt,
-                                missing_as_haploid=missing_as_haploid,
-                            )
+                            genotypes[i] = _encode_dosage_ploidy(gt[:, 0], gt[:, 1])
                         else:
                             genotypes[i] = gt
 
@@ -1615,8 +1619,12 @@ class BCFReader(SNPBaseReader):
                 if need_info:
                     variants_info[i] = _parse_info_string(data, offset, cur_n_info, header)
 
+        ploidy = None
+        if return_dosage and genotypes is not None:
+            genotypes, ploidy = _unpack_dosage_ploidy(genotypes)
         return SNPObject(
             genotypes=genotypes,
+            calldata_ploidy=ploidy,
             calldata_gp=calldata_gp,
             samples=samples,
             variants_ref=variants_ref,
@@ -1712,12 +1720,15 @@ class BCFReader(SNPBaseReader):
                 return_dosage,
                 threads,
                 gt_idx,
+                return_dosage,
             )
             if decoded is not None:
                 gt_buffer, n_records = decoded
                 genotypes = np.frombuffer(gt_buffer, dtype=np.int8)
+                ploidy = None
                 if return_dosage:
                     genotypes = genotypes.reshape(n_records, len(sample_index_array))
+                    genotypes, ploidy = _unpack_dosage_ploidy(genotypes)
                 else:
                     genotypes = genotypes.reshape(n_records, len(sample_index_array), 2)
                 variants_pos = None
@@ -1728,6 +1739,7 @@ class BCFReader(SNPBaseReader):
                         raise ValueError("BCF genotype and position record counts do not match.")
                 return SNPObject(
                     genotypes=genotypes,
+                    calldata_ploidy=ploidy,
                     samples=file_samples[sample_index_array] if "IID" in selected_fields else None,
                     variants_pos=variants_pos,
                 )
@@ -1807,6 +1819,7 @@ class BCFReader(SNPBaseReader):
             sample_arg,
             return_dosage,
             pass_filter_id,
+            return_dosage,
         )
         if decoded is None:
             return None
@@ -1824,8 +1837,10 @@ class BCFReader(SNPBaseReader):
         ) = decoded
 
         genotypes = np.frombuffer(gt_buffer, dtype=np.int8)
+        ploidy = None
         if return_dosage:
             genotypes = genotypes.reshape(n_records, len(sample_index_array))
+            genotypes, ploidy = _unpack_dosage_ploidy(genotypes)
         else:
             genotypes = genotypes.reshape(n_records, len(sample_index_array), 2)
 
@@ -1854,6 +1869,7 @@ class BCFReader(SNPBaseReader):
 
         return SNPObject(
             genotypes=genotypes,
+            calldata_ploidy=ploidy,
             samples=file_samples[sample_index_array] if "IID" in selected_fields else None,
             variants_ref=np.asarray(refs, dtype=object) if "REF" in selected_fields else None,
             variants_alt=np.asarray(alts, dtype=object) if "ALT" in selected_fields else None,
@@ -1958,12 +1974,6 @@ class BCFReader(SNPBaseReader):
             n_info = _U32.unpack_from(data, base + 16)[0] & 0xFFFF
             n_fmt = _U32.unpack_from(data, base + 20)[0] >> 24
             n_samples = _U32.unpack_from(data, base + 20)[0] & 0xFFFFFF
-            missing_as_haploid = None
-            if detect_non_diploid:
-                missing_as_haploid = (
-                    _normalized_non_diploid_chromosome(header.contigs[contig_id]) is not None
-                )
-
             if n_samples != n_file_samples:
                 raise ValueError(
                     f"BCF record sample count ({n_samples}) does not match header sample count "
@@ -2118,13 +2128,11 @@ class BCFReader(SNPBaseReader):
                         require_phase=not (return_dosage or complete_calls_only),
                         phase_sample_idxs=sample_index_array,
                         complete_calls_only=complete_calls_only,
+                        preserve_ploidy=return_dosage,
                     )
                     gt = gt[sample_index_array]
                     if return_dosage:
-                        genotypes[out_idx] = sum_diploid_genotypes(
-                            gt,
-                            missing_as_haploid=missing_as_haploid,
-                        )
+                        genotypes[out_idx] = _encode_dosage_ploidy(gt[:, 0], gt[:, 1])
                     else:
                         if gt.itemsize > genotypes.itemsize:
                             genotypes = _widen_gt_buffer(genotypes, gt.dtype, out_idx)
@@ -2146,8 +2154,12 @@ class BCFReader(SNPBaseReader):
         if gp_rows is not None and gp_width > 0:
             calldata_gp = self._pad_gp_rows(gp_rows, n_selected_samples, gp_width)
 
+        ploidy = None
+        if return_dosage and genotypes is not None:
+            genotypes, ploidy = _unpack_dosage_ploidy(genotypes)
         return SNPObject(
             genotypes=genotypes,
+            calldata_ploidy=ploidy,
             calldata_gp=calldata_gp,
             samples=samples,
             variants_ref=variants_ref,

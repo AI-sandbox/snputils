@@ -1152,7 +1152,7 @@ class SNPObject:
         if self.genotypes is None:
             raise ValueError("Genotype data `genotypes` is None.")
 
-        gt = np.asarray(self.genotypes)
+        gt = np.asanyarray(self.genotypes)
         if gt.ndim not in (2, 3):
             raise ValueError("'genotypes' must be 2D or 3D array")
 

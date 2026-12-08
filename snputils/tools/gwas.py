@@ -317,6 +317,7 @@ def _align_samples_to_snp_order(
     y_aligned: List[Union[int, float]] = []
     covar_aligned: List[np.ndarray] = []
     aligned_samples: List[str] = []
+    matched_ids: Set[str] = set()
 
     for snp_idx, sid in enumerate(snp_samples):
         sid_str = str(sid)
@@ -334,6 +335,12 @@ def _align_samples_to_snp_order(
             if cov_idx is None:
                 continue
 
+        if sid_str in matched_ids:
+            raise ValueError(
+                f"Genotype sample ID {sid_str!r} matches multiple samples. "
+                "GWAS requires unique matched individual IDs. Use distinct IDs in the genotype and phenotype inputs."
+            )
+        matched_ids.add(sid_str)
         snp_indexes.append(snp_idx)
         yi = y[phe_idx]
         y_aligned.append(float(yi) if quantitative else int(yi))

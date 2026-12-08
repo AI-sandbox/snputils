@@ -1548,3 +1548,54 @@ def test_gwas_uses_diploid_equivalent_haploid_dosage(tmp_path):
     y = [1.9, 0.7, 0.1, 2.2, -0.2]
     row = run_gwas(PhenotypeObject(names[:-1], y), obj, results_path=tmp_path / "x.tsv").iloc[0]
     assert row.BETA == pytest.approx(stats.linregress([2, 1, 0, 2, 0], y).slope)
+
+
+@pytest.mark.parametrize("extension", ["bed", "pgen"])
+def test_gwas_mixed_ploidy_matches_plink_exports(tmp_path, extension):
+    from snputils.snp.io.read.vcf import VCFReader
+
+    samples = [f"s{i}" for i in range(120)]
+    calls = np.repeat(["1", "0/1", "1/1"], 40)
+    source = tmp_path / "mixed.vcf"
+    source.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
+        + "\t".join(samples) + "\n"
+        "X\t20000000\trsMixed\tA\tG\t.\tPASS\t.\tGT\t" + "\t".join(calls) + "\n"
+    )
+    values = np.repeat([10., 0., 2.], 40) + np.tile(np.linspace(-.5, .5, 40), 3)
+    phenotype = PhenotypeObject(samples, values, quantitative=True)
+    snp = VCFReader(source).read(genotype_mode="dosage")
+    original = snp.genotypes.copy()
+    exported = tmp_path / f"mixed.{extension}"
+    getattr(snp, f"save_{extension}")(exported)
+    np.testing.assert_array_equal(snp.genotypes, original)
+
+    before = run_gwas(phenotype, source, results_path=tmp_path / "original.tsv")
+    after = run_gwas(phenotype, exported, results_path=tmp_path / "exported.tsv")
+    assert after.iloc[0]["A1"] == before.iloc[0]["A1"] == "G"
+    assert after.iloc[0]["OBS_CT"] == before.iloc[0]["OBS_CT"] == 120
+    np.testing.assert_allclose(after[["BETA", "SE", "P"]], before[["BETA", "SE", "P"]])
+
+
+@pytest.mark.parametrize("extension", [None, "bed", "pgen"])
+def test_gwas_rejects_ambiguous_matched_individual_ids(tmp_path, extension):
+    snp = SNPObject(
+        genotypes=np.array([[0, 1, 2, 1, 2]], dtype=np.int8),
+        samples=["a", "b", "c", "d", "a"],
+        sample_fid=["one", "one", "one", "one", "two"],
+        variants_chrom=["1"], variants_pos=[3], variants_id=["v"],
+        variants_ref=["A"], variants_alt=["G"],
+    )
+    source = snp
+    if extension is not None:
+        source = tmp_path / f"duplicates.{extension}"
+        getattr(snp, f"save_{extension}")(source)
+
+    phenotype = PhenotypeObject(["a", "b", "c", "d"], [1., 2., 5., 4.], quantitative=True)
+    with pytest.raises(ValueError, match="sample ID 'a' matches multiple samples"):
+        run_gwas(phenotype, source, results_path=tmp_path / "results.tsv")
+
+    phenotype = PhenotypeObject(["b", "c", "d"], [2., 5., 4.], quantitative=True)
+    result = run_gwas(phenotype, source, results_path=tmp_path / "results.tsv")
+    assert result.iloc[0]["OBS_CT"] == 3

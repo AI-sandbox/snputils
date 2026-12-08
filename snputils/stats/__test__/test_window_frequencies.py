@@ -99,7 +99,7 @@ def test_consumes_reader_once_and_checks_samples_across_chunks():
 
 def test_pgen_requires_phase_for_selected_heterozygotes_by_default(tmp_path):
     import pgenlib
-    from snputils import PGENReader
+    from snputils import PGENReader, allele_freq_stream
 
     prefix = tmp_path / "mixed_phase"
     with pgenlib.PgenWriter(bytes(prefix.with_suffix(".pgen")), sample_ct=2, variant_ct=1,
@@ -113,6 +113,14 @@ def test_pgen_requires_phase_for_selected_heterozygotes_by_default(tmp_path):
 
     with pytest.raises(ValueError, match="unphased heterozygous"):
         ancestry_allele_freq_stream(reader, windows(), ancestries=[2, 1])
+    with pytest.raises(ValueError, match="unphased heterozygous"):
+        allele_freq_stream(reader, laiobj=windows(), ancestry=2)
+
+    single_freq, single_counts = allele_freq_stream(
+        reader, laiobj=windows(), ancestry=2, sample_ids=["a"], return_counts=True,
+    )
+    np.testing.assert_array_equal(single_freq, [1.0])
+    np.testing.assert_array_equal(single_counts, [1])
 
     freq, counts = ancestry_allele_freq_stream(
         reader, windows(), ancestries=[2, 1], sample_ids=["a"], return_counts=True,
@@ -357,3 +365,31 @@ def test_convert_to_snp_level_generated_coordinates_skip_missing_window_ends(phy
     np.testing.assert_array_equal(converted.variants_pos, [1, 2, 3])
     np.testing.assert_array_equal(converted.variants_chrom, ["1", "1", "1"])
     np.testing.assert_array_equal(converted.calldata_lai, np.tile([[[0, 1]]], (3, 1, 1)))
+
+
+@pytest.mark.parametrize("window_chunk_size", [1, 2, 1024])
+def test_streamed_windows_match_materialized_windows(window_chunk_size, tmp_path):
+    from snputils import allele_freq_stream
+    from snputils.ancestry.io.local.read import LAIReader
+
+    path = tmp_path / "windows.msp.tsv"
+    path.write_text(
+        "#Subpopulation order/codes: A=0\tB=1\n"
+        "#chm\tspos\tepos\tsgpos\tegpos\tn snps\ta.0\ta.1\n"
+        "2\t1\t100\t0\t0\t1\t0\t1\n"
+        "2\t10\t20\t0\t0\t1\t1\t0\n"
+        "2\t10\t15\t0\t0\t1\t0\t1\n"
+        "4\t1\t10\t0\t0\t1\t1\t0\n"
+    )
+    snp = SNPObject(
+        genotypes=np.tile([[[0, 1]]], (7, 1, 1)), samples=["a"],
+        variants_chrom=np.array(["1", "2", "2", "2", "2", "3", "4"]),
+        variants_pos=np.array([5, 7, 12, 18, 30, 5, 7]),
+    )
+    observed = allele_freq_stream(
+        snp, laiobj=path, ancestry=0, return_counts=True, chunk_size=2, lai_chunk_size=window_chunk_size,
+    )
+    expected = allele_freq_stream(snp, laiobj=LAIReader(path).read(), ancestry=0, return_counts=True)
+    np.testing.assert_array_equal(observed[0], [np.nan, 0., 0., 1., 0., np.nan, 1.])
+    np.testing.assert_array_equal(observed[0], expected[0])
+    np.testing.assert_array_equal(observed[1], expected[1])

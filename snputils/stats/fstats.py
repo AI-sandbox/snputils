@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 
-from snputils._utils.allele_freq import aggregate_pop_allele_freq
+from snputils._utils.allele_freq import _genotypes_with_missing, aggregate_pop_allele_freq
 
 
 def genomic_block_labels(
@@ -339,7 +339,7 @@ def _prepare_weir_cockerham_inputs(
         if any("," in str(alt) for alt in alts if alt is not None):
             raise ValueError("method='weir_cockerham' currently supports only biallelic variants.")
 
-    genotypes = np.asarray(data.genotypes)
+    genotypes = _genotypes_with_missing(data.genotypes)
     if genotypes.ndim not in (2, 3):
         raise ValueError("method='weir_cockerham' requires a 2D or 3D genotype array.")
     if genotypes.ndim == 3 and genotypes.shape[2] != 2:

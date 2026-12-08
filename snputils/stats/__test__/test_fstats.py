@@ -1,4 +1,5 @@
 import numpy as np
+import pandas as pd
 import pytest
 
 from snputils.snp.genobj.snpobj import SNPObject
@@ -877,3 +878,18 @@ def test_f3_repeated_populations(incomplete):
     expected = f2(data, ["A"], ["B"], block_size=1).iloc[0]
     row = rows.loc["A", "B", "B"]
     np.testing.assert_allclose([row.est, row.se, row.n_snps], [expected.est, expected.se, expected.n_snps])
+
+
+@pytest.mark.parametrize("use_alleles", [False, True])
+def test_f4_respects_masked_genotypes(use_alleles):
+    gt = np.array([[0, 2, 2, 2, 0, 0, 0, 0, 0, 2, 2, v] for v in (0, 1, 2)], dtype=np.uint8)
+    mask = np.broadcast_to([False, True, True, False, True, True] + [False] * 6, gt.shape)
+    if use_alleles:
+        gt = np.stack((gt > 0, gt > 1), axis=-1).astype(np.uint8)
+        mask = np.broadcast_to(mask[..., None], gt.shape)
+    args = dict(a=["A"], b=["B"], c=["C"], d=["D"],
+                sample_labels=np.repeat(["A", "B", "C", "D"], 3), block_size=1)
+    masked = SNPObject(genotypes=np.ma.array(gt, mask=mask))
+    expected = f4(SNPObject(genotypes=np.where(mask, -1, gt.astype(np.int8))), **args)
+    pd.testing.assert_frame_equal(f4(masked, **args), expected)
+    assert expected["est"].item() == pytest.approx(5 / 6)

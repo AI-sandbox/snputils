@@ -892,7 +892,12 @@ class LocalAncestryObject(AncestryObject):
         if self.ancestry_map is not None:
             # Check if all unique ancestries in the LAI are present in the ancestry map
             for ancestry in unique_ancestries:
-                if str(ancestry) not in self.ancestry_map:
+                int_key = (
+                    str(int(ancestry))
+                    if isinstance(ancestry, (float, np.floating)) and np.isfinite(ancestry) and float(ancestry).is_integer()
+                    else str(ancestry)
+                )
+                if str(ancestry) not in self.ancestry_map and int_key not in self.ancestry_map:
                     warnings.warn(
                         f"Ancestry '{ancestry}' found in LAI data is not represented in the ancestry map."
                     )

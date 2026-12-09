@@ -66,6 +66,37 @@ def known_lai_values(lai: np.ndarray) -> np.ndarray:
     return values[known_lai_mask(arr).ravel()]
 
 
+def normalize_window_lai_codes(lai: np.ndarray) -> np.ndarray:
+    """Convert integer-valued floating-point window LAI arrays to signed integer codes (-1 for missing)."""
+    arr = np.asanyarray(lai)
+    raw = np.asarray(arr)
+    if raw.dtype.kind != "f":
+        return arr
+    known = known_lai_mask(arr)
+    known_vals = raw[known]
+    if known_vals.size and not np.all(known_vals == np.floor(known_vals)):
+        return arr
+    if known_vals.size:
+        min_val = float(np.min(known_vals))
+        max_val = float(np.max(known_vals))
+        if min_val < np.iinfo(np.int64).min or max_val > np.iinfo(np.int64).max:
+            return arr
+        min_i = int(min_val)
+        max_i = int(max_val)
+        if min_i >= np.iinfo(np.int16).min and max_i <= np.iinfo(np.int16).max:
+            out_dtype = np.int16
+        elif min_i >= np.iinfo(np.int32).min and max_i <= np.iinfo(np.int32).max:
+            out_dtype = np.int32
+        else:
+            out_dtype = np.int64
+    else:
+        out_dtype = np.int16
+    out = np.full(raw.shape, -1, dtype=out_dtype)
+    if known_vals.size:
+        out[known] = known_vals.astype(out_dtype)
+    return out
+
+
 def identifier_strings(identifiers, label):
     """Normalize byte and text identifiers without turning nulls into names."""
     import pandas as pd

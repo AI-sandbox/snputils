@@ -85,7 +85,7 @@ class FLAREWriter(LAIBaseWriter):
         if self.laiobj.samples is not None:
             return [str(sample) for sample in self.laiobj.samples]
         if self.laiobj.haplotypes is not None:
-            return [str(hap).rsplit(".", 1)[0] for hap in self.laiobj.haplotypes[0::2]]
+            return list(dict.fromkeys(str(hap).rsplit(".", 1)[0] for hap in self.laiobj.haplotypes))
         return [f"sample_{i}" for i in range(self.laiobj.n_samples)]
 
     def _ensure_path(self) -> None:
@@ -256,7 +256,12 @@ class FLAREWriter(LAIBaseWriter):
         if gt_aligned.dtype.kind == "i" and gt_aligned.size > 0 and int(gt_aligned.min()) < -1:
             gt_aligned = np.ascontiguousarray(np.where(gt_aligned < 0, -1, gt_aligned))
 
-        lai_contig = _to_native_int_array(self.laiobj.lai)
+        aligned_lai = (
+            self.laiobj._lai_for_samples(samples)
+            if (self.laiobj.samples is not None or self.laiobj.haplotypes is not None)
+            else self.laiobj.lai
+        )
+        lai_contig = _to_native_int_array(aligned_lai)
 
         ancestry_map = self.laiobj.ancestry_map
         if ancestry_map is None:

@@ -145,3 +145,96 @@ def test_ibd_restrict_to_ancestry_supports_name_lookup_chr_prefix_and_point_mark
     assert restricted.start.tolist() == [100]
     assert restricted.end.tolist() == [900]
     assert restricted.length_cm[0] > 1.5
+
+
+def test_flare_writer_aligns_reordered_haplotypes_and_float_window_lai_roundtrips(tmp_path: Path):
+    import pytest
+    from snputils.ancestry.io.local.write.flare import FLAREWriter
+    from snputils.snp.genobj.snpobj import SNPObject
+    from snputils.snp.io.write import _vcf as _write_vcf
+    from snputils.stats import allele_freq_stream, ancestry_allele_freq_stream
+
+    with pytest.raises(ValueError, match="prefix_offsets"):
+        _write_vcf.encode_flare_chunk(
+            b"x" * 1000,
+            np.array([0, 1000, 10], dtype=np.int64),
+            np.zeros((2, 1, 2), dtype=np.int8),
+            np.zeros((2, 2), dtype=np.uint8),
+            0,
+            2,
+        )
+
+    snp = SNPObject(
+        genotypes=np.array([[[0, 1], [1, 0]], [[1, 1], [0, 1]]], dtype=np.int8),
+        samples=np.array(["S1", "S2"], dtype=object),
+        variants_chrom=np.array(["1", "1"], dtype=object),
+        variants_pos=np.array([100, 200], dtype=np.int64),
+        variants_id=np.array(["rs1", "rs2"], dtype=object),
+        variants_ref=np.array(["A", "C"], dtype=object),
+        variants_alt=np.array(["G", "T"], dtype=object),
+        calldata_lai=np.array([[[0, 1], [0, 0]], [[0, 1], [0, 0]]], dtype=np.int8),
+        ancestry_map={"0": "AFR", "1": "EUR"},
+    )
+    lai_reordered = LocalAncestryObject(
+        haplotypes=["S2.0", "S2.1", "S1.0", "S1.1"],
+        samples=["S1", "S2"],
+        lai=np.array([[2, 2, 1, 1], [2, 2, 1, 1]], dtype=np.int8),
+        chromosomes=np.array(["1", "1"], dtype=object),
+        physical_pos=np.array([[100, 100], [200, 200]], dtype=np.int64),
+    )
+    flare_path = tmp_path / "aligned.anc.vcf"
+    FLAREWriter(lai_reordered, flare_path, snpobj=snp).write()
+    data_lines = [line for line in flare_path.read_text(encoding="utf-8").splitlines() if not line.startswith("#")]
+    assert data_lines[0].endswith("0|1:1:1\t1|0:2:2")
+
+    # Float window LAI from convert_to_window_level works across streaming frequencies and IBD restriction
+    win_lai = snp.convert_to_window_level(
+        physical_pos=np.array([[50, 250]], dtype=np.int64),
+        chromosomes=np.array(["1"], dtype=object),
+    )
+    freqs, counts = ancestry_allele_freq_stream(snp, win_lai, ancestries=[0, 1], return_counts=True)
+    np.testing.assert_array_equal(counts, [[3, 1], [3, 1]])
+    np.testing.assert_allclose(freqs, [[1 / 3, 1.0], [2 / 3, 1.0]])
+
+    class _FloatWindowStream:
+        def iter_windows(self, **kwargs):
+            yield {
+                "chromosomes": win_lai.chromosomes,
+                "physical_pos": win_lai.physical_pos,
+                "lai": win_lai.lai,
+                "haplotypes": win_lai.haplotypes,
+                "samples": win_lai.samples,
+            }
+
+    s_freq, s_counts = allele_freq_stream(snp, ancestry=0, laiobj=_FloatWindowStream(), return_counts=True)
+    np.testing.assert_array_equal(s_counts, [3, 3])
+    np.testing.assert_allclose(s_freq, [1 / 3, 2 / 3])
+
+    ibd = IBDObject(
+        sample_id_1=np.array(["S2"]),
+        haplotype_id_1=np.array([1]),
+        sample_id_2=np.array(["S2"]),
+        haplotype_id_2=np.array([2]),
+        chrom=np.array(["1"]),
+        start=np.array([60]),
+        end=np.array([240]),
+        length_cm=np.array([1.5]),
+    )
+    assert ibd.restrict_to_ancestry(laiobj=win_lai, ancestry=0).n_segments == 1
+    assert ibd.restrict_to_ancestry(laiobj=win_lai, ancestry="AFR").n_segments == 1
+
+    # Unsorted point markers and masked window coordinates in restrict_to_ancestry
+    unsorted_pm = LocalAncestryObject(
+        haplotypes=["S2.0", "S2.1"],
+        samples=["S2"],
+        lai=np.array([[0, 0], [0, 0], [0, 0], [1, 1]], dtype=np.int8),
+        chromosomes=np.array(["1", "1", "1", "1"], dtype=object),
+        physical_pos=np.ma.array(
+            [[200, 200], [80, 80], [150, 150], [10, 999]],
+            mask=[[0, 0], [0, 0], [0, 0], [1, 1]],
+        ),
+    )
+    clipped = ibd.restrict_to_ancestry(laiobj=unsorted_pm, ancestry=0, method="clip")
+    assert clipped.n_segments == 1
+    assert clipped.start.tolist() == [80]
+    assert clipped.end.tolist() == [200]

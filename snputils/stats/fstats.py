@@ -986,17 +986,20 @@ def f4(
     if fast is not None:
         pair_sums, corr_sums, den_block_sums = fast
         for pa, pb, pc, dpop, ia, ib, ic, id_ in indexed_quads:
-            num_block_sums = (
-                pair_sums[:, ia, ic]
-                - pair_sums[:, ia, id_]
-                - pair_sums[:, ib, ic]
-                + pair_sums[:, ib, id_]
-            )
-            overlap_weights = _f4_overlap_weights(ia, ib, ic, id_)
-            if overlap_weights:
-                assert corr_sums is not None
-                for population, weight in overlap_weights.items():
-                    num_block_sums = num_block_sums - weight * corr_sums[:, population]
+            if ia == ib or ic == id_:
+                num_block_sums = np.zeros_like(den_block_sums)
+            else:
+                num_block_sums = (
+                    pair_sums[:, ia, ic]
+                    - pair_sums[:, ia, id_]
+                    - pair_sums[:, ib, ic]
+                    + pair_sums[:, ib, id_]
+                )
+                overlap_weights = _f4_overlap_weights(ia, ib, ic, id_)
+                if overlap_weights:
+                    assert corr_sums is not None
+                    for population, weight in overlap_weights.items():
+                        num_block_sums = num_block_sums - weight * corr_sums[:, population]
             res = _weighted_jackknife_ratio_from_block_sums(num_block_sums, den_block_sums, den_block_sums)
             rows.append(
                 {
@@ -1135,12 +1138,15 @@ def d_stat(
         hetprod_sums, pair_to_idx = fast_den
         n_snps_used = int(block_lengths.sum())
         for pa, pb, pc, dpop, ia, ib, ic, id_ in indexed_quads:
-            num_block_sums = (
-                pair_sums[:, ia, ic]
-                - pair_sums[:, ia, id_]
-                - pair_sums[:, ib, ic]
-                + pair_sums[:, ib, id_]
-            )
+            if ia == ib or ic == id_:
+                num_block_sums = np.zeros(block_lengths.size, dtype=np.float64)
+            else:
+                num_block_sums = (
+                    pair_sums[:, ia, ic]
+                    - pair_sums[:, ia, id_]
+                    - pair_sums[:, ib, ic]
+                    + pair_sums[:, ib, id_]
+                )
             p_ab = pair_to_idx[(min(ia, ib), max(ia, ib))]
             p_cd = pair_to_idx[(min(ic, id_), max(ic, id_))]
             den_block_sums = hetprod_sums[:, p_ab, p_cd].copy()
@@ -1271,27 +1277,35 @@ def f4_ratio(
             ia, ib, ic, id_ = num_indexes
             ja, jb, jc, jd = den_indexes
 
-            num_block_sums = (
-                pair_sums[:, ia, ic]
-                - pair_sums[:, ia, id_]
-                - pair_sums[:, ib, ic]
-                + pair_sums[:, ib, id_]
-            )
-            den_block_sums = (
-                pair_sums[:, ja, jc]
-                - pair_sums[:, ja, jd]
-                - pair_sums[:, jb, jc]
-                + pair_sums[:, jb, jd]
-            )
-            for block_sums, indexes in (
-                (num_block_sums, num_indexes),
-                (den_block_sums, den_indexes),
-            ):
-                overlap_weights = _f4_overlap_weights(*indexes)
+            if ia == ib or ic == id_:
+                num_block_sums = np.zeros(block_lengths.size, dtype=np.float64)
+            else:
+                num_block_sums = (
+                    pair_sums[:, ia, ic]
+                    - pair_sums[:, ia, id_]
+                    - pair_sums[:, ib, ic]
+                    + pair_sums[:, ib, id_]
+                )
+                overlap_weights = _f4_overlap_weights(*num_indexes)
                 if overlap_weights:
                     assert corr_sums is not None
                     for population, weight in overlap_weights.items():
-                        block_sums -= weight * corr_sums[:, population]
+                        num_block_sums -= weight * corr_sums[:, population]
+
+            if ja == jb or jc == jd:
+                den_block_sums = np.zeros(block_lengths.size, dtype=np.float64)
+            else:
+                den_block_sums = (
+                    pair_sums[:, ja, jc]
+                    - pair_sums[:, ja, jd]
+                    - pair_sums[:, jb, jc]
+                    + pair_sums[:, jb, jd]
+                )
+                overlap_weights = _f4_overlap_weights(*den_indexes)
+                if overlap_weights:
+                    assert corr_sums is not None
+                    for population, weight in overlap_weights.items():
+                        den_block_sums -= weight * corr_sums[:, population]
             res = _weighted_jackknife_ratio_from_block_sums(
                 num_block_sums,
                 den_block_sums,

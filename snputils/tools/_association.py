@@ -290,8 +290,14 @@ def _prepare_fwl(y: np.ndarray, covar_matrix: np.ndarray) -> Tuple[np.ndarray, n
     variable = scales > 0
     u, singular, _ = np.linalg.svd(centered[:, variable] / scales[variable], full_matrices=False)
     tolerance = singular.max(initial=0) * max(centered.shape) * np.finfo(float).eps
+    u_keep = u[:, singular > tolerance]
+    if u_keep.shape[1] > 0:
+        u_keep = u_keep - np.mean(u_keep, axis=0, keepdims=True)
+        u_keep, _ = np.linalg.qr(u_keep, mode="reduced")
+        u_keep = u_keep - np.mean(u_keep, axis=0, keepdims=True)
+        u_keep, _ = np.linalg.qr(u_keep, mode="reduced")
     intercept = np.full((n_samples, 1), 1 / np.sqrt(n_samples))
-    q = np.column_stack((intercept, u[:, singular > tolerance]))
+    q = np.column_stack((intercept, u_keep))
     y_centered = y.astype(np.float64) - y[0]
     y_centered -= y_centered.mean()
     y_resid = y_centered - q @ (q.T @ y_centered)

@@ -233,3 +233,50 @@ def test_pca_and_streaming_pca_handle_nonsquare_calldata_ploidy():
     stream_scores = StreamingPCA(n_components=2).fit_transform(_ChunkReader(snp_2d), chunk_size=2)
     np.testing.assert_allclose(np.abs(stream_scores), np.abs(scores_2d), atol=1e-12)
 
+
+def test_maasmds_rsid_mode_preserves_rs_variants_with_mixed_ids(tmp_path: Path):
+    def _snp(samples, vids, gt_2d):
+        gt_2d = np.asarray(gt_2d, dtype=np.int8)
+        return SNPObject(
+            genotypes=np.repeat(gt_2d[:, :, None], 2, axis=2),
+            samples=np.asarray(samples, dtype=object),
+            variants_id=np.asarray(vids, dtype=object),
+            variants_pos=np.arange(100, 100 + len(vids), dtype=np.int64),
+            variants_chrom=np.full(len(vids), "1", dtype=object),
+            variants_ref=np.full(len(vids), "A", dtype=object),
+            variants_alt=np.full(len(vids), "G", dtype=object),
+        )
+
+    def _lai(samples):
+        return LocalAncestryObject(
+            haplotypes=[f"{s}.{p}" for s in samples for p in (0, 1)],
+            lai=np.zeros((1, len(samples) * 2), dtype=np.int16),
+            samples=list(samples),
+            ancestry_map={"0": "Target"},
+            chromosomes=np.array(["1"], dtype=object),
+            physical_pos=np.array([[1, 1000]], dtype=np.int64),
+        )
+
+    labels_path = tmp_path / "mixed_labels.tsv"
+    pd.DataFrame(
+        [("A1", "P1"), ("A2", "P2"), ("A3", "P1"), ("B1", "P2"), ("B2", "P1"), ("B3", "P2")],
+        columns=["indID", "label"],
+    ).to_csv(labels_path, sep="\t", index=False)
+    laiobjs = [_lai(["A1", "A2", "A3"]), _lai(["B1", "B2", "B3"])]
+    a_gt = [[0, 0, 1], [0, 1, 1], [1, 0, 1], [1, 1, 0]]
+    b_gt = [[0, 1, 1], [1, 0, 0], [0, 1, 0], [1, 1, 0]]
+    m_allrs = maasMDS(
+        snpobj=[_snp(["A1", "A2", "A3"], ["rs1", "rs2", "rs3", "rs4"], a_gt),
+                _snp(["B1", "B2", "B3"], ["rs1", "rs2", "rs3", "rs4"], b_gt)],
+        laiobj=laiobjs, labels_file=str(labels_path), ancestry=0,
+        average_haplotypes=True, min_percent_snps=0, rsid_or_chrompos=1,
+    )
+    m_mixed = maasMDS(
+        snpobj=[_snp(["A1", "A2", "A3"], ["1:100:A:G", "rs2", "rs3", "rs4"], a_gt),
+                _snp(["B1", "B2", "B3"], ["1:100:A:G", "rs2", "rs3", "rs4"], b_gt)],
+        laiobj=laiobjs, labels_file=str(labels_path), ancestry=0,
+        average_haplotypes=True, min_percent_snps=0, rsid_or_chrompos=1,
+    )
+    d_allrs = np.linalg.norm(m_allrs.X_new_[:, None, :] - m_allrs.X_new_[None, :, :], axis=2)
+    d_mixed = np.linalg.norm(m_mixed.X_new_[:, None, :] - m_mixed.X_new_[None, :, :], axis=2)
+    np.testing.assert_allclose(d_mixed, d_allrs, atol=1e-6)

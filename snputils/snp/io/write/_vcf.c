@@ -1312,17 +1312,24 @@ encode_flare_chunk(PyObject *self, PyObject *args)
     const char *gt_base = (const char *)gt_view.buf;
     const char *lai_base = (const char *)lai_view.buf;
     size_t used = 0;
+    size_t row_max_bytes = (size_t)n_samples * 96u + 16u;
+    int64_t prev_end = p_first;
     int bad_offsets = 0;
 
     Py_BEGIN_ALLOW_THREADS
     for (Py_ssize_t v = row_start; v < row_stop; v++) {
         int64_t p_start = offsets[v];
         int64_t p_end = offsets[v + 1];
-        if (p_start < 0 || p_end < p_start || (size_t)p_end > pref_total) {
+        if (p_start != prev_end || p_end < p_start || p_end > p_last || (size_t)p_end > pref_total) {
             bad_offsets = 1;
             break;
         }
+        prev_end = p_end;
         size_t plen = (size_t)(p_end - p_start);
+        if (plen > max_bytes - used || (n_samples > 0 && row_max_bytes > max_bytes - used - plen)) {
+            bad_offsets = 1;
+            break;
+        }
         memcpy(buf + used, pref_ptr + p_start, plen);
         used += plen;
         if (n_samples > 0) {

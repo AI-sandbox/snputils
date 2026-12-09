@@ -442,6 +442,11 @@ class IBDObject:
         # Coerce ancestry to str for robust comparisons
         anc_str = str(ancestry)
 
+        from snputils._utils.ancestry import canonical_chromosome, normalize_window_lai_codes
+        import pandas as pd
+
+        lai = normalize_window_lai_codes(lai)
+
         # Store one boolean per haplotype and window for this target ancestry.
         if lai.dtype.kind in "iu":
             # Integer codes have a unique decimal spelling. Preserve the string
@@ -492,24 +497,45 @@ class IBDObject:
         out_length_cm: List[float] = []
         out_segment_type: List[str] = [] if self.__segment_type is not None else None  # type: ignore
 
-        from snputils._utils.ancestry import canonical_chromosome
-
         # Vectorize chrom compare by canonicalizing LAI chromosome strings
         chr_lai_raw = np.asarray(chromosomes).astype(str)
         chr_lai_canon = np.asarray([canonical_chromosome(c) for c in chr_lai_raw], dtype=object)
 
+        starts_all = physical_pos[:, 0]
+        ends_all = physical_pos[:, 1]
+        invalid_windows = (
+            pd.isna(np.asarray(chromosomes))
+            | np.ma.getmask(chromosomes)
+            | pd.isna(np.asarray(starts_all))
+            | np.ma.getmask(starts_all)
+            | pd.isna(np.asarray(ends_all))
+            | np.ma.getmask(ends_all)
+        )
+        valid_window_mask = ~np.asarray(invalid_windows, dtype=bool)
+        raw_physical_pos = np.asarray(physical_pos)
+
         # Search ordered endpoints on each chromosome. Keep the original row
         # order when endpoints are unsorted, as clipping uses row adjacency.
         by_chromosome = {}
-        for chrom_key in np.unique(chr_lai_canon):
-            rows = np.flatnonzero(chr_lai_canon == chrom_key)
-            starts, ends = physical_pos[rows].T
+        for chrom_key in np.unique(chr_lai_canon[valid_window_mask]):
+            rows = np.flatnonzero(valid_window_mask & (chr_lai_canon == chrom_key))
+            starts, ends = raw_physical_pos[rows].T
+            is_point_markers = bool(starts.size > 1 and np.all(starts == ends))
             ordered = (
                 starts.dtype.kind in "iu"
                 and np.all(starts[:-1] <= starts[1:])
                 and np.all(ends[:-1] <= ends[1:])
             )
-            is_point_markers = bool(starts.size > 1 and np.all(starts == ends))
+            if is_point_markers and not ordered:
+                order_idx = np.argsort(starts.astype(np.float64), kind="stable")
+                rows = rows[order_idx]
+                starts = starts[order_idx]
+                ends = ends[order_idx]
+                ordered = bool(
+                    starts.dtype.kind in "iu"
+                    and np.all(starts[:-1] <= starts[1:])
+                    and np.all(ends[:-1] <= ends[1:])
+                )
             by_chromosome[chrom_key] = (rows, starts, ends, ordered, is_point_markers)
 
         def _approx_cm_len(

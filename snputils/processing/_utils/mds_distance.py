@@ -288,6 +288,15 @@ def build_overlap(overlap, array1_ID, array2_ID, array1, array2):
     return [array1[idx1_arr], array2[idx2_arr]]
 
 
+def _as_id_array(ids, ref_ids):
+    ref_arr = np.asarray(ref_ids)
+    if ref_arr.dtype == object:
+        arr = np.empty(len(ids), dtype=object)
+        arr[:] = list(ids)
+        return arr
+    return np.asarray(ids)
+
+
 def overlap_blocks(
     ancestry,
     ref_col,
@@ -328,15 +337,15 @@ def overlap_blocks(
         overlap.append([1] * i)
         for j in range(i, num_arrays):
             if j == 0:
-                ind = np.where(np.isin(rs_ID_list[j], np.array(binary[ref_row][ref_col])))[0]
+                ind = np.where(np.isin(rs_ID_list[j], _as_id_array(binary[ref_row][ref_col], rs_ID_list[j])))[0]
                 overlap[i].append(masks[j][ancestry][ind, :])
             elif j == i:
-                ind = np.where(np.isin(rs_ID_list[j], binary[ref_row][j]))[0]
+                ind = np.where(np.isin(rs_ID_list[j], _as_id_array(binary[ref_row][j], rs_ID_list[j])))[0]
                 overlap[i].append(masks[j][ancestry][ind, :])
             else:
                 overlap[i].append(
                     build_overlap(
-                        np.array(binary[i][j]),
+                        binary[i][j],
                         rs_ID_list[i],
                         rs_ID_list[j],
                         masks[i][ancestry],
@@ -364,8 +373,8 @@ def convert(overlap_1, overlap_2, array, rs_IDs, distance_type):
     [reg.coef_, reg.intercept_]   : conversion matrix for distance matrix.
     
     '''
-    ind1 = np.where(np.isin(rs_IDs, overlap_1))[0]
-    ind2 = np.where(np.isin(rs_IDs, overlap_2))[0]   
+    ind1 = np.where(np.isin(rs_IDs, _as_id_array(overlap_1, rs_IDs)))[0]
+    ind2 = np.where(np.isin(rs_IDs, _as_id_array(overlap_2, rs_IDs)))[0]   
     
     logging.info("--- Number of overlapping positions: --- %s", len(ind1))
     logging.info("--- array shape: %s, array[ind1] shape: %s, array[ind2] shape: %s ---",

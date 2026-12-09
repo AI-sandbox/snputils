@@ -121,7 +121,9 @@ class _IterWindowsLAIMapper:
 
     @staticmethod
     def _validate_and_align_window_chunk(chunk, samples, n_samples):
-        lai = np.asanyarray(chunk.get("lai"))
+        from snputils._utils.ancestry import normalize_window_lai_codes
+
+        lai = normalize_window_lai_codes(np.asanyarray(chunk.get("lai")))
         if lai.ndim != 2 or lai.shape[1] % 2:
             raise ValueError("LAI windows must have a 2D array with an even number of haplotype columns.")
         if lai.shape[0] == 0:
@@ -709,8 +711,15 @@ def ancestry_allele_freq_stream(
                 raise ValueError("Sample identifiers must match the genotype sample axis.")
             samples = identifier_strings(samples, "sample")
         if aligned_lai is None:
+            from snputils._utils.ancestry import normalize_window_lai_codes
+
             first_samples = samples
-            aligned_lai = align_lai_columns(laiobj.lai, laiobj.haplotypes, laiobj.samples, samples)
+            raw_lai = (
+                laiobj.lai
+                if samples is None
+                else align_lai_columns(laiobj.lai, laiobj.haplotypes, laiobj.samples, samples)
+            )
+            aligned_lai = normalize_window_lai_codes(raw_lai)
         if samples != first_samples or aligned_lai.shape[1] != 2 * gt.shape[1]:
             raise ValueError("Genotype samples must be aligned across chunks.")
         windows = laiobj._snp_window_indices(chunk.variants_chrom, chunk.variants_pos, window_groups)

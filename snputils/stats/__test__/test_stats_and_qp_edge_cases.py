@@ -259,3 +259,34 @@ def test_weir_cockerham_3d_calldata_ploidy():
     with pytest.raises(ValueError, match="requires diploid genotypes"):
         fst(snp_3d_hap, ["A"], ["B"], sample_labels=["A", "A", "B", "B"], method="weir_cockerham", block_size=1)
 
+
+def test_fstats_fast_path_degenerate_self_contrasts():
+    from snputils.stats.fstats import d_stat, f4, f4_ratio
+
+    rng = np.random.default_rng(1)
+    snp_f4 = SNPObject(
+        genotypes=np.hstack(
+            [
+                rng.binomial(2, 0.7, size=(200, 3)),
+                rng.binomial(2, 0.4, size=(200, 5)),
+                rng.binomial(2, 0.9, size=(200, 7)),
+                rng.binomial(2, 0.05, size=(200, 11)),
+            ]
+        ).astype(np.int8),
+        samples=np.array([f"S{i}" for i in range(26)]),
+        variants_chrom=np.array(["1"] * 200),
+        variants_pos=np.arange(1, 201) * 10000,
+    )
+    labels = np.array(["A"] * 3 + ["B"] * 5 + ["C"] * 7 + ["D"] * 11)
+    for fn in (f4, d_stat):
+        row = fn(snp_f4, ["A"], ["A"], ["C"], ["D"], sample_labels=labels, block_size=10).iloc[0]
+        assert row["est"] == 0.0
+        assert np.isnan(row["z"]) and np.isnan(row["p"])
+    ratio_row = f4_ratio(
+        snp_f4,
+        num=[("A", "B", "C", "D")],
+        den=[("A", "A", "C", "D")],
+        sample_labels=labels,
+        block_size=10,
+    ).iloc[0]
+    assert np.isnan(ratio_row["est"]) and np.isnan(ratio_row["z"]) and np.isnan(ratio_row["p"])

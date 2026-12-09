@@ -239,3 +239,15 @@ def test_gwas_3d_haploid_calldata_ploidy_matches_dosage(tmp_path: Path):
         run_gwas(phe, snp_3d.to_dosage(), results_path=tmp_path / "gwas_2d.tsv"),
     )
 
+
+def test_fwl_near_collinear_covariates_reorthonormalize_against_intercept():
+    from snputils.tools._association import _fit_linear_batch_with_covariates, _prepare_fwl
+
+    rng = np.random.default_rng(11)
+    c1 = rng.normal(loc=1e4, scale=1.0, size=100)
+    c2 = c1 + 1e-11 * rng.normal(size=100)
+    y_resid, q = _prepare_fwl(rng.normal(size=100), np.column_stack([c1, c2]))
+    assert np.max(np.abs(q.T @ q - np.eye(q.shape[1]))) < 1e-14
+    beta, _, _, _, err = _fit_linear_batch_with_covariates(np.full((1, 100), 2.0), y_resid, q)
+    assert err.tolist() == ["NO_VARIATION"]
+    assert np.isnan(beta[0])

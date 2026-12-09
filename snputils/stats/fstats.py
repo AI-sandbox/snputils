@@ -359,8 +359,10 @@ def _prepare_weir_cockerham_inputs(
         raise ValueError("method='weir_cockerham' does not support infinite genotype values.")
 
     missing = np.isnan(genotypes) | (genotypes < 0)
-    if data.calldata_ploidy is not None and np.any(data.calldata_ploidy[~missing] != 2):
-        raise ValueError("method='weir_cockerham' requires diploid genotypes.")
+    if data.calldata_ploidy is not None:
+        called_cells = ~np.all(missing, axis=2) if genotypes.ndim == 3 else ~missing
+        if np.any(data.calldata_ploidy[called_cells] != 2):
+            raise ValueError("method='weir_cockerham' requires diploid genotypes.")
     present_values = genotypes[~missing]
     if genotypes.ndim == 3:
         if present_values.size and not np.all(np.isin(present_values, (0, 1))):

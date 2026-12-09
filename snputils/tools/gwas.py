@@ -644,6 +644,23 @@ def _extract_chunk_arrays(
     if np.issubdtype(genotypes.dtype, np.complexfloating):
         raise ValueError("GWAS requires real-valued hard-call genotypes.")
 
+    ploidy = chunk.get("calldata_ploidy")
+    if genotypes.ndim == 3 and ploidy is not None:
+        if ploidy.shape != genotypes.shape[:2] or np.any((ploidy < 1) | (ploidy > 2)):
+            raise ValueError("GWAS requires haploid or diploid hard-call genotypes.")
+        haploid = ploidy == 1
+        if np.any(haploid):
+            second = genotypes[:, :, 1]
+            second_called = (
+                (second >= 0)
+                if genotypes.dtype.kind in "biu"
+                else (np.isfinite(second.astype(np.float64, copy=False)) & (second.astype(np.float64, copy=False) >= 0.0))
+            )
+            if np.any(haploid & second_called):
+                raise ValueError("GWAS requires haploid or diploid hard-call genotypes.")
+            genotypes = genotypes.copy()
+            genotypes[:, :, 1][haploid] = 0
+
     if genotypes.dtype == np.bool_:
         if genotypes.ndim == 3:
             dosage_uint8 = genotypes[:, :, 0].astype(np.uint8) + genotypes[:, :, 1].astype(np.uint8)
@@ -685,9 +702,8 @@ def _extract_chunk_arrays(
         dosage = rounded.sum(axis=2) if rounded.ndim == 3 else rounded
         dosage_uint8 = dosage.astype(np.uint8, copy=False)
 
-    ploidy = chunk.get("calldata_ploidy")
     if ploidy is not None:
-        if np.any((ploidy < 1) | (ploidy > 2) | (dosage_uint8 > ploidy)):
+        if ploidy.shape != dosage_uint8.shape or np.any((ploidy < 1) | (ploidy > 2) | (dosage_uint8 > ploidy)):
             raise ValueError("GWAS requires haploid or diploid hard-call genotypes.")
         dosage_uint8 = np.where(ploidy == 1, 2 * dosage_uint8, dosage_uint8)
 

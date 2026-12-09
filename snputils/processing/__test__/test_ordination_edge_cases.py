@@ -192,3 +192,44 @@ def test_mdpca_weighted_cov_handles_single_shared_snp_pairs():
     scores = model._weighted_cov_pca(x, np.ones(5), None, 2)
     assert scores.shape == (5, 2)
     assert np.all(np.isfinite(scores))
+
+
+def test_pca_and_streaming_pca_handle_nonsquare_calldata_ploidy():
+    from snputils.processing.pca import PCA
+    from snputils.processing.streaming_pca import StreamingPCA
+
+    snp_3d = SNPObject(
+        genotypes=np.array(
+            [
+                [[0, -1], [1, -1], [1, 1], [0, 1]],
+                [[1, -1], [0, -1], [0, 1], [1, 1]],
+                [[0, -1], [1, -1], [0, 0], [1, 1]],
+                [[1, -1], [1, -1], [0, 1], [0, 1]],
+                [[0, -1], [0, -1], [1, 1], [0, 0]],
+            ],
+            dtype=np.int8,
+        ),
+        calldata_ploidy=np.array([[1, 1, 2, 2]] * 5, dtype=np.uint8),
+        samples=np.array(["S0", "S1", "S2", "S3"]),
+        variants_chrom=np.array(["X"] * 5),
+        variants_pos=np.arange(1, 6) * 100,
+        variants_id=np.array([f"v{i}" for i in range(5)]),
+        variants_ref=np.array(["A"] * 5),
+        variants_alt=np.array(["G"] * 5),
+    )
+    snp_2d = snp_3d.to_dosage()
+    scores_2d = PCA(n_components=2).fit_transform(snp_2d)
+    scores_3d = PCA(n_components=2).fit_transform(snp_3d)
+    np.testing.assert_allclose(np.abs(scores_2d), 2.0 * np.abs(scores_3d), atol=1e-12)
+
+    class _ChunkReader:
+        def __init__(self, obj):
+            self._obj = obj
+
+        def iter_read(self, chunk_size=2, **kwargs):
+            for s in range(0, self._obj.n_snps, chunk_size):
+                yield self._obj.filter_variants(indexes=list(range(s, min(s + chunk_size, self._obj.n_snps))))
+
+    stream_scores = StreamingPCA(n_components=2).fit_transform(_ChunkReader(snp_2d), chunk_size=2)
+    np.testing.assert_allclose(np.abs(stream_scores), np.abs(scores_2d), atol=1e-12)
+

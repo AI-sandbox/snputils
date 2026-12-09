@@ -609,17 +609,28 @@ class PGENReader(SNPBaseReader):
                                     threads=threads,
                                     allele_idx_offsets=allele_idx_offsets,
                                 )
-                            genotypes[non_diploid_output_rows] = sum_diploid_alleles(
+                            non_diploid_dosages = sum_diploid_alleles(
                                 separate[:, :, 0],
                                 separate[:, :, 1],
                                 missing_as_haploid=True,
                             )
-                            haploid_calls = (separate[:, :, 0] >= 0) & (separate[:, :, 1] < 0)
+                            haploid_calls = (separate[:, :, 0] >= 0) ^ (separate[:, :, 1] >= 0)
                             if np.any(haploid_calls):
+                                present = np.where(
+                                    separate[:, :, 0] >= 0,
+                                    separate[:, :, 0],
+                                    separate[:, :, 1],
+                                )
+                                non_diploid_dosages = non_diploid_dosages.copy()
+                                non_diploid_dosages[haploid_calls] = present[haploid_calls].astype(
+                                    non_diploid_dosages.dtype,
+                                    copy=False,
+                                )
                                 ploidy = np.full(genotypes.shape, 2, dtype=np.uint8)
                                 ploidy[non_diploid_output_rows] = np.where(
                                     haploid_calls, np.uint8(1), np.uint8(2)
                                 )
+                            genotypes[non_diploid_output_rows] = non_diploid_dosages
                         else:
                             log.debug(
                                 "Skipping non-diploid haploid-missing correction because "

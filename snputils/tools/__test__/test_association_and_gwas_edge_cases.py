@@ -211,3 +211,31 @@ def test_admixture_mapping_validates_duplicate_samples_and_hla_spanning_window(t
         keep_hla=False,
     )
     assert set(kept["POS"].unique().tolist()) == {1_000_000}
+
+
+def test_gwas_3d_haploid_calldata_ploidy_matches_dosage(tmp_path: Path):
+    import pandas as pd
+
+    snp_3d = SNPObject(
+        genotypes=np.array(
+            [
+                [[0, -1], [1, -1], [1, 1], [0, 1]],
+                [[1, -1], [0, -1], [0, 1], [1, 1]],
+                [[0, -1], [1, -1], [0, 0], [1, 1]],
+            ],
+            dtype=np.int8,
+        ),
+        calldata_ploidy=np.array([[1, 1, 2, 2]] * 3, dtype=np.uint8),
+        samples=np.array(["M0", "M1", "F0", "F1"]),
+        variants_chrom=np.array(["X", "X", "X"]),
+        variants_pos=np.array([100, 200, 300]),
+        variants_id=np.array(["rs1", "rs2", "rs3"]),
+        variants_ref=np.array(["A", "C", "G"]),
+        variants_alt=np.array(["G", "T", "A"]),
+    )
+    phe = PhenotypeObject(samples=["M0", "M1", "F0", "F1"], values=[0.1, 0.5, 0.9, 1.3], quantitative=True)
+    pd.testing.assert_frame_equal(
+        run_gwas(phe, snp_3d, results_path=tmp_path / "gwas_3d.tsv"),
+        run_gwas(phe, snp_3d.to_dosage(), results_path=tmp_path / "gwas_2d.tsv"),
+    )
+

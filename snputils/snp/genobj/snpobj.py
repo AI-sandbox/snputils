@@ -1304,13 +1304,16 @@ class SNPObject:
 
         if gt.ndim == 3:
             if gt.shape[2] == 2:
-                called = called_entries[..., 0] & called_entries[..., 1]
                 if self.calldata_ploidy is not None:
-                    called = called | (
-                        (self.calldata_ploidy == 1) & called_entries[..., 0] & ~called_entries[..., 1]
+                    haploid = self.calldata_ploidy == 1
+                    diploid = self.calldata_ploidy == 2
+                    return (diploid & called_entries[..., 0] & called_entries[..., 1]) | (
+                        haploid & called_entries[..., 0] & ~called_entries[..., 1]
                     )
-                return called
+                return called_entries[..., 0] & called_entries[..., 1]
             return np.all(called_entries, axis=2)
+        if self.calldata_ploidy is not None:
+            return called_entries & (self.calldata_ploidy > 0)
         return called_entries
 
     def _called_mask_for_samples(
@@ -2122,11 +2125,20 @@ class SNPObject:
         gt = np.asarray(self.genotypes)
         if gt.ndim not in (2, 3):
             raise ValueError("'genotypes' must be a 2D or 3D array.")
+        ploidy_sub = None if self.calldata_ploidy is None else self.calldata_ploidy[:, sample_indexes]
 
         if gt.ndim == 3 and gt.shape[2] == 2 and gt.dtype.kind in "biu":
-            return self._integer_diploid_dosages(
+            dosages, called = self._integer_diploid_dosages(
                 gt, sample_indexes, f"{context} requires biallelic hard calls encoded as 0/1 alleles."
             )
+            if ploidy_sub is not None and np.any(ploidy_sub != 2):
+                subset = gt if (sample_indexes.size == gt.shape[1] and np.array_equal(sample_indexes, np.arange(gt.shape[1]))) else gt[:, sample_indexes, :]
+                if np.any((ploidy_sub == 1) & (subset[:, :, 1] >= 0)):
+                    raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+                non_diploid = ploidy_sub != 2
+                called = called & ~non_diploid
+                dosages[non_diploid] = np.nan
+            return dosages, called
 
         try:
             gt = gt.astype(float, copy=False)
@@ -2136,7 +2148,11 @@ class SNPObject:
         if gt.ndim == 3:
             subset = gt[:, sample_indexes, :]
             called_entries = np.isfinite(subset) & (subset >= 0)
+            if ploidy_sub is not None and gt.shape[2] == 2 and np.any((ploidy_sub == 1) & called_entries[:, :, 1]):
+                raise ValueError("A called genotype is incompatible with its recorded ploidy.")
             called = np.all(called_entries, axis=2)
+            if ploidy_sub is not None:
+                called = called & (ploidy_sub == 2)
             called_alleles = subset[called]
             if called_alleles.size and not np.all(np.isclose(called_alleles, 0) | np.isclose(called_alleles, 1)):
                 raise ValueError(f"{context} requires biallelic hard calls encoded as 0/1 alleles.")
@@ -2155,7 +2171,12 @@ class SNPObject:
         )
         if called_dosages.size and not np.all(valid_dosages):
             raise ValueError(f"{context} requires hard-call dosages encoded as 0, 1, or 2.")
-        dosages = np.where(called, np.rint(subset), np.nan)
+        rounded = np.rint(subset)
+        if ploidy_sub is not None:
+            if np.any(called & ((ploidy_sub == 0) | (rounded > ploidy_sub))):
+                raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+            called = called & (ploidy_sub == 2)
+        dosages = np.where(called, rounded, np.nan)
         return dosages, called
 
     def _diploid_dosages(
@@ -2165,6 +2186,7 @@ class SNPObject:
         context: str = "Diploid dosage calculation",
     ) -> np.ndarray:
         sample_indexes = self._sample_subset_indices(samples)
+        ploidy_sub = None if self.calldata_ploidy is None else self.calldata_ploidy[:, sample_indexes]
 
         if self.calldata_gp is not None:
             dosage = np.asarray(self.dosage(), dtype=float)
@@ -2172,6 +2194,11 @@ class SNPObject:
                 raise ValueError("Expected dosage data with shape (n_snps, n_samples).")
             subset = dosage[:, sample_indexes]
             called = np.isfinite(subset) & (subset >= 0)
+            if ploidy_sub is not None and np.any(ploidy_sub != 2):
+                if np.any(called & ((ploidy_sub < 1) | (ploidy_sub > 2) | (subset > ploidy_sub + 1e-6))):
+                    raise ValueError(f"{context} requires valid haploid or diploid dosages.")
+                scaled = np.where(called, subset * (2.0 / np.maximum(ploidy_sub, 1)), np.nan)
+                return scaled
             called_dosages = subset[called]
             if called_dosages.size and np.any((called_dosages < 0) | (called_dosages > 2)):
                 raise ValueError(f"{context} requires dosages between 0 and 2.")
@@ -2184,7 +2211,7 @@ class SNPObject:
         if gt.ndim not in (2, 3):
             raise ValueError("'genotypes' must be a 2D or 3D array.")
 
-        if gt.ndim == 3 and gt.shape[2] == 2 and gt.dtype.kind in "biu":
+        if gt.ndim == 3 and gt.shape[2] == 2 and gt.dtype.kind in "biu" and (ploidy_sub is None or not np.any(ploidy_sub != 2)):
             dosage, _ = self._integer_diploid_dosages(
                 gt, sample_indexes, f"{context} requires biallelic allele calls encoded as 0/1."
             )
@@ -2198,6 +2225,26 @@ class SNPObject:
         if gt.ndim == 3:
             subset = gt[:, sample_indexes, :]
             called_entries = np.isfinite(subset) & (subset >= 0)
+            if ploidy_sub is not None and gt.shape[2] == 2 and np.any(ploidy_sub != 2):
+                if np.any((ploidy_sub == 1) & called_entries[:, :, 1]):
+                    raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+                dip_called = (ploidy_sub == 2) & called_entries[:, :, 0] & called_entries[:, :, 1]
+                hap_called = (ploidy_sub == 1) & called_entries[:, :, 0] & ~called_entries[:, :, 1]
+                if np.any(((ploidy_sub < 1) | (ploidy_sub > 2)) & np.any(called_entries, axis=2)):
+                    raise ValueError(f"{context} requires valid haploid or diploid dosages.")
+                dip_alleles = subset[dip_called]
+                hap_alleles = subset[:, :, 0][hap_called]
+                if (
+                    (dip_alleles.size and not np.all(np.isclose(dip_alleles, 0) | np.isclose(dip_alleles, 1)))
+                    or (hap_alleles.size and not np.all(np.isclose(hap_alleles, 0) | np.isclose(hap_alleles, 1)))
+                ):
+                    raise ValueError(f"{context} requires biallelic allele calls encoded as 0/1.")
+                dosages = np.full(ploidy_sub.shape, np.nan, dtype=float)
+                if dip_alleles.size:
+                    dosages[dip_called] = dip_alleles.sum(axis=1)
+                if hap_alleles.size:
+                    dosages[hap_called] = 2.0 * hap_alleles
+                return dosages
             called = np.all(called_entries, axis=2)
             called_alleles = subset[called]
             if called_alleles.size and not np.all(np.isclose(called_alleles, 0) | np.isclose(called_alleles, 1)):
@@ -2209,6 +2256,10 @@ class SNPObject:
 
         subset = gt[:, sample_indexes]
         called = np.isfinite(subset) & (subset >= 0)
+        if ploidy_sub is not None and np.any(ploidy_sub != 2):
+            if np.any(called & ((ploidy_sub < 1) | (ploidy_sub > 2) | (subset > ploidy_sub))):
+                raise ValueError(f"{context} requires valid haploid or diploid dosages.")
+            return np.where(called, subset * (2.0 / np.maximum(ploidy_sub, 1)), np.nan)
         called_dosages = subset[called]
         if called_dosages.size and np.any((called_dosages < 0) | (called_dosages > 2)):
             raise ValueError(f"{context} requires dosages between 0 and 2.")
@@ -3641,7 +3692,9 @@ class SNPObject:
         if gt.dtype.kind == "c":
             raise ValueError("'genotypes' must contain numeric hard calls.")
 
-        if gt.ndim == 3 and gt.shape[2] != 2:
+        if (gt.ndim == 3 and gt.shape[2] != 2) or (
+            self.calldata_ploidy is not None and np.any(self.calldata_ploidy[:, sample_indexes] != 2)
+        ):
             dosages, called = self._hard_call_dosages(samples=samples, context=context)
             hom_ref = np.sum(called & (dosages == 0), axis=1, dtype=np.int64)
             hets = np.sum(called & (dosages == 1), axis=1, dtype=np.int64)
@@ -4017,7 +4070,9 @@ class SNPObject:
             raise ValueError("'genotypes' must be a 2D or 3D array.")
         if gt.dtype.kind == "c":
             raise ValueError("'genotypes' must contain numeric values.")
-        if gt.ndim == 3 and gt.shape[2] != 2:
+        if (gt.ndim == 3 and gt.shape[2] != 2) or (
+            self.calldata_ploidy is not None and np.any(self.calldata_ploidy[:, sample_indexes] != 2)
+        ):
             dosages = self._ld_dosages(samples=samples)
             n_d_snps, n_d_samples = int(dosages.shape[0]), int(dosages.shape[1])
             return (
@@ -4641,17 +4696,10 @@ class SNPObject:
         """
         Keep variants with no missing genotype calls across all samples.
 
-        Missing calls are represented as negative values in ``genotypes``.
+        Missing calls are represented as negative or non-finite values in ``genotypes``.
         """
-        if self.genotypes is None:
-            raise ValueError("Genotype data `genotypes` is None.")
-        gt = np.asarray(self.genotypes)
-        if gt.ndim == 2:
-            mask = np.all(gt >= 0, axis=1)
-        elif gt.ndim == 3:
-            mask = np.all(gt >= 0, axis=(1, 2))
-        else:
-            raise ValueError("'genotypes' must be a 2D or 3D array.")
+        called = self._called_genotype_mask()
+        mask = np.all(called, axis=1)
         return self.filter_variants(mask=mask, include=True, inplace=inplace)
 
     def filter_variable_genotypes(self, inplace: bool = False) -> Optional['SNPObject']:

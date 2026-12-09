@@ -999,7 +999,33 @@ class PCA:
         integer_pairs = genotypes.ndim == 3 and average_haplotypes and selected.dtype.kind in 'biu'
         X = (selected if integer_pairs else selected.astype(float)).swapaxes(0, 1)
 
-        if np.ma.is_masked(X) or np.any(~np.isfinite(X) | (X < 0)):
+        ploidy = getattr(snpobj, "calldata_ploidy", None)
+        ploidy_t = None
+        if ploidy is not None:
+            if isinstance(sample_index, np.ndarray) and isinstance(snp_index, np.ndarray):
+                ploidy_t = ploidy[np.ix_(snp_index, sample_index)].T
+            else:
+                ploidy_t = ploidy[snp_index, sample_index].T
+
+        if np.ma.is_masked(X):
+            raise ValueError("PCA does not support missing or non-finite genotype values.")
+
+        if snpobj.genotypes.ndim == 3 and ploidy_t is not None and np.any(ploidy_t != 2):
+            if np.any((ploidy_t < 1) | (ploidy_t > 2)):
+                raise ValueError("PCA requires valid haploid or diploid dosages.")
+            haploid = ploidy_t == 1
+            second_called = np.isfinite(X[:, :, 1]) & (X[:, :, 1] >= 0)
+            if np.any(haploid & second_called):
+                raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+            first_valid = np.isfinite(X[:, :, 0]) & (X[:, :, 0] >= 0)
+            second_valid = haploid | second_called
+            if not (np.all(first_valid) and np.all(second_valid)):
+                raise ValueError("PCA does not support missing or non-finite genotype values.")
+            if not average_haplotypes:
+                raise ValueError("Haplotype PCA requires diploid genotypes.")
+            X = X.astype(float, copy=True)
+            X[:, :, 1] = np.where(haploid, X[:, :, 0], X[:, :, 1])
+        elif np.any(~np.isfinite(X) | (X < 0)):
             raise ValueError("PCA does not support missing or non-finite genotype values.")
 
         if snpobj.variants_alt is not None:
@@ -1020,14 +1046,10 @@ class PCA:
                 X = np.transpose(X, (0, 2, 1)).reshape(-1, X.shape[1])
         elif np.any(X > 2):
             raise ValueError("PCA currently supports only biallelic dosages between 0 and 2.")
-        elif (ploidy := getattr(snpobj, "calldata_ploidy", None)) is not None:
-            if isinstance(sample_index, np.ndarray) and isinstance(snp_index, np.ndarray):
-                ploidy = ploidy[np.ix_(snp_index, sample_index)]
-            else:
-                ploidy = ploidy[snp_index, sample_index]
-            if np.any((ploidy < 1) | (ploidy > 2) | (X > ploidy.T)):
+        elif ploidy_t is not None:
+            if np.any((ploidy_t < 1) | (ploidy_t > 2) | (X > ploidy_t)):
                 raise ValueError("PCA requires valid haploid or diploid dosages.")
-            X *= 2 / ploidy.T
+            X *= 2 / ploidy_t
         
         if self.backend == "pytorch":
             torch = _require_torch()

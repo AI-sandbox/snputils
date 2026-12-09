@@ -238,3 +238,24 @@ def test_allele_freq_stream_stops_early_on_sorted_msp_windows(tmp_path: Path):
     np.testing.assert_array_equal(counts, [2])
     np.testing.assert_allclose(freq, [0.5])
     assert counting.windows_yielded <= 2
+
+
+def test_weir_cockerham_3d_calldata_ploidy():
+    from snputils.stats.fstats import fst
+
+    snp_3d_auto = SNPObject(
+        genotypes=np.array([[[0, 1], [1, 1], [0, 0], [0, 1]], [[1, 1], [0, 1], [0, 0], [0, 0]]], dtype=np.int8),
+        calldata_ploidy=np.full((2, 4), 2, dtype=np.uint8),
+        samples=np.array(["S0", "S1", "S2", "S3"]),
+    )
+    wc = fst(snp_3d_auto, ["A"], ["B"], sample_labels=["A", "A", "B", "B"], method="weir_cockerham", block_size=1)
+    assert np.isfinite(wc["est"].iloc[0])
+
+    snp_3d_hap = SNPObject(
+        genotypes=np.array([[[1, -1], [1, 1], [0, -1], [0, 1]]], dtype=np.int8),
+        calldata_ploidy=np.array([[1, 2, 1, 2]], dtype=np.uint8),
+        samples=np.array(["S0", "S1", "S2", "S3"]),
+    )
+    with pytest.raises(ValueError, match="requires diploid genotypes"):
+        fst(snp_3d_hap, ["A"], ["B"], sample_labels=["A", "A", "B", "B"], method="weir_cockerham", block_size=1)
+

@@ -37,6 +37,18 @@ decode_gt_raw_value(uint32_t raw, Py_ssize_t type_size)
 }
 
 static int
+decode_gt_second_raw_value(uint32_t raw, Py_ssize_t type_size, int preserve_ploidy)
+{
+    uint32_t vector_end = type_size == 1
+        ? 0x81u
+        : (type_size == 2 ? 0x8001u : 0x80000001u);
+    if (raw == vector_end) {
+        return preserve_ploidy ? -2 : -1;
+    }
+    return (int)(raw >> 1) - 1;
+}
+
+static int
 decode_gt_value(const unsigned char *ptr, Py_ssize_t type_size)
 {
     uint32_t raw = 0;
@@ -51,6 +63,23 @@ decode_gt_value(const unsigned char *ptr, Py_ssize_t type_size)
             | ((uint32_t)ptr[3] << 24);
     }
     return decode_gt_raw_value(raw, type_size);
+}
+
+static int
+decode_gt_second_value(const unsigned char *ptr, Py_ssize_t type_size, int preserve_ploidy)
+{
+    uint32_t raw = 0;
+    if (type_size == 1) {
+        raw = ptr[0];
+    } else if (type_size == 2) {
+        raw = ((uint32_t)ptr[0]) | ((uint32_t)ptr[1] << 8);
+    } else {
+        raw = ((uint32_t)ptr[0])
+            | ((uint32_t)ptr[1] << 8)
+            | ((uint32_t)ptr[2] << 16)
+            | ((uint32_t)ptr[3] << 24);
+    }
+    return decode_gt_second_raw_value(raw, type_size, preserve_ploidy);
 }
 
 static int
@@ -555,16 +584,17 @@ decode_gt_dosage_worker(void *argument)
                     gt, task->n_vals, task->type_size, task->preserve_ploidy);
             } else {
                 int first = decode_gt_value(gt, task->type_size);
-                int second = -1;
+                int second = task->preserve_ploidy ? -2 : -1;
                 if (task->n_vals == 2) {
                     uint32_t second_raw = read_int_value_unsigned(
                         gt + task->type_size,
                         task->type_size);
-                    second = decode_gt_raw_value(second_raw, task->type_size);
-                    if (second >= 0 && (second_raw & 1u) == 0) {
+                    int second_allele = decode_gt_raw_value(second_raw, task->type_size);
+                    if (second_allele >= 0 && (second_raw & 1u) == 0) {
                         task->failed = 1;
                         return NULL;
                     }
+                    second = decode_gt_second_raw_value(second_raw, task->type_size, task->preserve_ploidy);
                 }
                 out_row[out_sample * 2] = (char)first;
                 out_row[out_sample * 2 + 1] = (char)second;
@@ -1118,7 +1148,9 @@ decode_gt(PyObject *self, PyObject *args)
                     return NULL;
                 }
                 row[out_sample * 2] = (char)decode_gt_value(gt, type_size);
-                row[out_sample * 2 + 1] = (n_vals == 1) ? (char)-1 : (char)decode_gt_value(gt + type_size, type_size);
+                row[out_sample * 2 + 1] = (n_vals == 1)
+                    ? (char)(preserve_ploidy ? -2 : -1)
+                    : (char)decode_gt_second_value(gt + type_size, type_size, preserve_ploidy);
             }
         }
 
@@ -1483,7 +1515,9 @@ decode_core(PyObject *self, PyObject *args)
                     goto error;
                 }
                 gt_row[out_sample * 2] = (char)decode_gt_value(gt, type_size);
-                gt_row[out_sample * 2 + 1] = (n_vals == 1) ? (char)-1 : (char)decode_gt_value(gt + type_size, type_size);
+                gt_row[out_sample * 2 + 1] = (n_vals == 1)
+                    ? (char)(preserve_ploidy ? -2 : -1)
+                    : (char)decode_gt_second_value(gt + type_size, type_size, preserve_ploidy);
             }
         }
 

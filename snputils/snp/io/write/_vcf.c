@@ -963,6 +963,9 @@ write_vcf_records(PyObject *self, PyObject *args)
                     uint32_t w = lut[((a0 + 1) << 4) | (a1 + 1)];
                     memcpy(dst, &w, 4);
                     dst += 4;
+                } else if (a1 == -2) {
+                    dst = append_gt_allele(dst, a0 < 0, a0 < 0 ? 0u : (uint64_t)a0);
+                    *dst++ = '\t';
                 } else {
                     dst = append_gt_allele(dst, a0 < 0, a0 < 0 ? 0u : (uint64_t)a0);
                     *dst++ = sep_ch;
@@ -977,7 +980,10 @@ write_vcf_records(PyObject *self, PyObject *args)
                 uint64_t a0_mag, a1_mag;
                 read_int_elem(gt_row + (2 * s) * gt_itemsize, gt_itemsize, gt_unsigned, gt_bswap, &a0_neg, &a0_mag);
                 read_int_elem(gt_row + (2 * s + 1) * gt_itemsize, gt_itemsize, gt_unsigned, gt_bswap, &a1_neg, &a1_mag);
-                if ((a0_neg || a0_mag <= 9u) && (a1_neg || a1_mag <= 9u)) {
+                if (a1_neg && a1_mag == 2u) {
+                    dst = append_gt_allele(dst, a0_neg, a0_mag);
+                    *dst++ = '\t';
+                } else if ((a0_neg || a0_mag <= 9u) && (a1_neg || a1_mag <= 9u)) {
                     int idx0 = a0_neg ? 0 : (int)(a0_mag + 1u);
                     int idx1 = a1_neg ? 0 : (int)(a1_mag + 1u);
                     uint32_t w = lut[(idx0 << 4) | idx1];

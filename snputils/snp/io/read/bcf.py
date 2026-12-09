@@ -1661,8 +1661,6 @@ class BCFReader(SNPBaseReader):
         """
         if body_offset >= len(data):
             return self._empty_snpobject(list(selected_fields), file_samples, sample_index_array, return_dosage)
-        if (return_dosage or threads == 1) and detect_non_diploid and _header_has_non_diploid_contigs(header):
-            return None
 
         first_l_shared, first_l_indiv = _U32_PAIR.unpack_from(data, body_offset)
         n_fmt_n_samples = _U32.unpack_from(data, body_offset + 8 + 20)[0]
@@ -1708,7 +1706,7 @@ class BCFReader(SNPBaseReader):
             "The native BCF GT decoder is unavailable; GT decoding is falling back "
             "to the serial per-record path."
         )
-        if not return_dosage and (gt_type_size > 1 or gt_n_vals == 1):
+        if not return_dosage and gt_type_size > 1:
             fallback_warning = "Wide BCF allele indices use the serial genotype decoder."
         elif _bcf is not None:
             sample_arg = None if _all_samples_selected(sample_index_array, n_samples) else sample_index_array.tolist()
@@ -1724,7 +1722,7 @@ class BCFReader(SNPBaseReader):
                 return_dosage,
                 threads,
                 gt_idx,
-                return_dosage,
+                True,
             )
             if decoded is not None:
                 gt_buffer, n_records = decoded
@@ -1735,6 +1733,7 @@ class BCFReader(SNPBaseReader):
                     genotypes, ploidy = _unpack_dosage_ploidy(genotypes)
                 else:
                     genotypes = genotypes.reshape(n_records, len(sample_index_array), 2)
+                    ploidy = _unpack_vcf_ploidy(genotypes)
                 variants_pos = None
                 if "POS" in selected_fields:
                     record_offsets = _build_record_offsets(data, body_offset)
@@ -1784,8 +1783,6 @@ class BCFReader(SNPBaseReader):
         """Fast path for full-file GT plus core variant metadata reads."""
         if body_offset >= len(data):
             return self._empty_snpobject(selected_fields, file_samples, sample_index_array, return_dosage)
-        if detect_non_diploid and _header_has_non_diploid_contigs(header):
-            return None
 
         first_l_shared, first_l_indiv = _U32_PAIR.unpack_from(data, body_offset)
         n_fmt_n_samples = _U32.unpack_from(data, body_offset + 8 + 20)[0]
@@ -1823,7 +1820,7 @@ class BCFReader(SNPBaseReader):
             sample_arg,
             return_dosage,
             pass_filter_id,
-            return_dosage,
+            True,
         )
         if decoded is None:
             return None
@@ -1847,6 +1844,7 @@ class BCFReader(SNPBaseReader):
             genotypes, ploidy = _unpack_dosage_ploidy(genotypes)
         else:
             genotypes = genotypes.reshape(n_records, len(sample_index_array), 2)
+            ploidy = _unpack_vcf_ploidy(genotypes)
 
         variants_chrom = None
         if "#CHROM" in selected_fields:

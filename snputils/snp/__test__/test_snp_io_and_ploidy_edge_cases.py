@@ -336,3 +336,105 @@ def test_grg_haploid_ploidy_and_missing_data_handling():
     np.testing.assert_array_equal(phased_snp.genotypes, [[[1, 0], [-1, -1]]])
     dosage_snp = grg_obj.to_snpobject(genotype_mode="dosage")
     np.testing.assert_array_equal(dosage_snp.genotypes, [[1, -1]])
+
+
+def test_bcf_phased_multithreaded_and_vcf_writer_preserve_haploid_ploidy(tmp_path: Path, monkeypatch):
+    from snputils.snp.io.read import pgen as pgen_mod
+
+    for chrom in ("X", "1"):
+        phased = SNPObject(
+            genotypes=np.array([[[1, -1], [0, 1]], [[0, -1], [1, 1]]], dtype=np.int8),
+            calldata_ploidy=np.array([[1, 2], [1, 2]], dtype=np.uint8),
+            samples=np.array(["M1", "F1"], dtype=object),
+            variants_chrom=np.array([chrom, chrom], dtype=object),
+            variants_pos=np.array([100, 200], dtype=np.int64),
+            variants_id=np.array(["rs1", "rs2"], dtype=object),
+            variants_ref=np.array(["A", "C"], dtype=object),
+            variants_alt=np.array(["G", "T"], dtype=object),
+        )
+        bcf_path = tmp_path / f"hap_{chrom}.bcf"
+        BCFWriter(phased, bcf_path, phased=True).write()
+        for kwargs in (
+            {"genotype_mode": "phased"},
+            {"fields": ["GT"], "genotype_mode": "phased", "threads": 1},
+            {"fields": ["GT"], "genotype_mode": "phased", "threads": 2},
+        ):
+            loaded = BCFReader(bcf_path).read(**kwargs)
+            np.testing.assert_array_equal(loaded.genotypes, phased.genotypes)
+            np.testing.assert_array_equal(loaded.calldata_ploidy, [[1, 2], [1, 2]])
+            np.testing.assert_allclose(loaded.sample_call_rate(), [1.0, 1.0])
+
+        for suffix in (".vcf", ".vcf.gz"):
+            vcf_path = tmp_path / f"hap_{chrom}{suffix}"
+            VCFWriter(phased, vcf_path, phased=True).write()
+            reloaded = VCFReader(vcf_path).read(genotype_mode="phased")
+            np.testing.assert_array_equal(reloaded.genotypes, phased.genotypes)
+            np.testing.assert_array_equal(reloaded.calldata_ploidy, [[1, 2], [1, 2]])
+
+    bad_ploidy = SNPObject(
+        genotypes=np.array([[[1, 0]]], dtype=np.int8),
+        calldata_ploidy=np.array([[1]], dtype=np.uint8),
+        samples=np.array(["M1"], dtype=object),
+        variants_chrom=np.array(["X"], dtype=object),
+        variants_pos=np.array([100], dtype=np.int64),
+        variants_id=np.array(["rs1"], dtype=object),
+        variants_ref=np.array(["A"], dtype=object),
+        variants_alt=np.array(["G"], dtype=object),
+    )
+    with pytest.raises(ValueError, match="incompatible with its recorded ploidy"):
+        VCFWriter(bad_ploidy, tmp_path / "bad.vcf").write()
+
+    # PGENReader non-diploid single-allele haploid tuple stores copy-count 1 with ploidy 1
+    pgen_prefix = tmp_path / "pgen_chrx"
+    base_pgen = SNPObject(
+        genotypes=np.array([[[0, 1], [0, 1]]], dtype=np.int8),
+        samples=np.array(["M1", "F1"], dtype=object),
+        variants_chrom=np.array(["X"], dtype=object),
+        variants_pos=np.array([100], dtype=np.int64),
+        variants_id=np.array(["rs1"], dtype=object),
+        variants_ref=np.array(["A"], dtype=object),
+        variants_alt=np.array(["G"], dtype=object),
+    )
+    PGENWriter(base_pgen, str(pgen_prefix)).write()
+    monkeypatch.setattr(
+        pgen_mod,
+        "read_phased_alleles",
+        lambda *args, **kwargs: np.array([[[1, -9], [0, 1]]], dtype=np.int8),
+    )
+    pgen_obs = PGENReader(pgen_prefix).read(genotype_mode="dosage")
+    np.testing.assert_array_equal(pgen_obs.genotypes, [[1, 1]])
+    np.testing.assert_array_equal(pgen_obs.calldata_ploidy, [[1, 2]])
+    np.testing.assert_allclose(pgen_obs.allele_freq(), [2 / 3])
+
+
+def test_snpobject_qc_methods_respect_calldata_ploidy_across_3d_and_2d():
+    phased = SNPObject(
+        genotypes=np.array(
+            [
+                [[0, -1], [1, -1], [1, 1], [0, 1]],
+                [[1, -1], [0, -1], [0, 1], [1, 1]],
+                [[0, -1], [1, -1], [0, 0], [1, 1]],
+                [[1, -1], [1, -1], [0, 1], [0, 1]],
+                [[0, -1], [0, -1], [1, 1], [0, 0]],
+            ],
+            dtype=np.int8,
+        ),
+        calldata_ploidy=np.array([[1, 1, 2, 2]] * 5, dtype=np.uint8),
+        samples=np.array(["M0", "M1", "F0", "F1"]),
+    )
+    dosage = phased.to_dosage()
+
+    assert phased.filter_complete_genotypes(inplace=False).n_snps == 5
+    assert dosage.filter_complete_genotypes(inplace=False).n_snps == 5
+    np.testing.assert_allclose(
+        phased.sample_heterozygosity(),
+        dosage.sample_heterozygosity(),
+        equal_nan=True,
+    )
+    assert np.all(np.isnan(dosage.sample_heterozygosity()[:2]))
+    np.testing.assert_allclose(phased.hwe_pvalue(), dosage.hwe_pvalue(), equal_nan=True)
+    np.testing.assert_array_equal(
+        phased.ld_prune_mask(window_size=3, step_size=1),
+        dosage.ld_prune_mask(window_size=3, step_size=1),
+    )
+    np.testing.assert_allclose(phased.relatedness(), dosage.relatedness(), equal_nan=True)

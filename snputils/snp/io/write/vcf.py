@@ -266,9 +266,47 @@ class VCFWriter:
         data = copy(self.__snpobj)
         genotypes = np.asarray(data.genotypes)
         if data.n_samples:
-            if genotypes.ndim != 3 or genotypes.shape[2] != 2:
-                raise ValueError("VCFWriter requires diploid genotype arrays with shape (n_variants, n_samples, 2).")
-            data.genotypes = _encode_vcf_genotypes(genotypes, before, replacement)
+            ploidy = None if data.calldata_ploidy is None else np.asarray(data.calldata_ploidy)
+            if genotypes.ndim == 2 and ploidy is not None:
+                if ploidy.shape != genotypes.shape or np.any((ploidy < 1) | (ploidy > 2)):
+                    raise ValueError("VCFWriter requires matching haploid or diploid ploidy.")
+                if not np.all(ploidy == 1):
+                    raise ValueError("VCFWriter requires diploid genotype arrays with shape (n_variants, n_samples, 2).")
+                encoded_1d = _encode_vcf_genotypes(genotypes, before, replacement)
+                signed_dtype = np.promote_types(encoded_1d.dtype, np.int8)
+                padded = np.full(genotypes.shape + (2,), -2, dtype=signed_dtype)
+                padded[..., 0] = encoded_1d
+                data.genotypes = padded
+            else:
+                if genotypes.ndim != 3 or genotypes.shape[2] != 2:
+                    raise ValueError("VCFWriter requires diploid genotype arrays with shape (n_variants, n_samples, 2).")
+                if ploidy is not None:
+                    if ploidy.shape != genotypes.shape[:2] or np.any((ploidy < 1) | (ploidy > 2)):
+                        raise ValueError("VCFWriter requires matching haploid or diploid ploidy.")
+                    haploid = ploidy == 1
+                    if np.any(haploid):
+                        second_raw = genotypes[..., 1]
+                        if isinstance(before, (float, np.floating)) and np.isnan(before):
+                            second_missing = np.not_equal(second_raw, second_raw)
+                        elif np.issubdtype(second_raw.dtype, np.number) and isinstance(before, (int, float, np.integer, np.floating)) and float(before) < 0:
+                            second_missing = (second_raw < 0) | (~np.isfinite(second_raw) if second_raw.dtype.kind == "f" else False)
+                        else:
+                            decoded_before = _decode_vcf_bytes(before)
+                            second_check = np.char.decode(second_raw, "ascii") if second_raw.dtype.kind == "S" else (
+                                np.frompyfunc(_decode_vcf_bytes, 1, 1)(second_raw) if second_raw.dtype == object else second_raw
+                            )
+                            second_missing = (second_check == decoded_before) | (second_check == ".")
+                        if np.any(haploid & ~second_missing):
+                            raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+                        if replacement is None and genotypes.dtype.kind == "i" and np.any(haploid & (second_raw < 0)):
+                            genotypes = genotypes.copy()
+                            genotypes[..., 1][haploid] = 0
+                encoded = _encode_vcf_genotypes(genotypes, before, replacement)
+                if ploidy is not None and np.any(ploidy == 1):
+                    signed_dtype = np.promote_types(encoded.dtype, np.int8)
+                    encoded = np.array(encoded, dtype=signed_dtype, copy=True)
+                    encoded[..., 1][ploidy == 1] = -2
+                data.genotypes = encoded
             _validate_vcf_allele_bounds(data)
         elif genotypes.ndim not in (2, 3):
             raise ValueError("Sampleless VCF writes require an empty genotype array with a variant axis.")

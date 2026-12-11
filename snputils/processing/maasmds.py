@@ -671,6 +671,18 @@ class maasMDS:
         )
 
     @staticmethod
+    def _as_variant_id_array(values) -> np.ndarray:
+        if isinstance(values, np.ndarray):
+            return values
+        seq = list(values)
+        if seq:
+            has_str = any(isinstance(v, str) for v in seq)
+            has_non_str = any(not isinstance(v, str) for v in seq)
+            if has_str and has_non_str:
+                return np.asarray(seq, dtype=object)
+        return np.asarray(seq)
+
+    @staticmethod
     def _coerce_loaded_value(value):
         if isinstance(value, np.ndarray) and value.dtype == object:
             if value.shape == ():
@@ -704,7 +716,7 @@ class maasMDS:
             haplotypes_list = maasMDS._coerce_loaded_value(mask_files[haplotypes_key])
             return (
                 masks,
-                [np.asarray(x) for x in variants_id_list],
+                [maasMDS._as_variant_id_array(x) for x in variants_id_list],
                 [np.asarray(x) for x in haplotypes_list],
                 groups,
                 weights,
@@ -717,7 +729,7 @@ class maasMDS:
         haplotypes_key = 'haplotypes' if 'haplotypes' in mask_files else 'ind_ID_list'
         variants_id = maasMDS._coerce_loaded_value(mask_files[variants_key])
         haplotypes = maasMDS._coerce_loaded_value(mask_files[haplotypes_key])
-        return [mask], [np.asarray(variants_id)], [np.asarray(haplotypes)], groups, weights
+        return [mask], [maasMDS._as_variant_id_array(variants_id)], [np.asarray(haplotypes)], groups, weights
 
     @staticmethod
     def _save_masks_file(masks_file, masks, variants_id_list, haplotypes_list, groups, weights):
@@ -734,7 +746,7 @@ class maasMDS:
             single_mask = np.empty((), dtype=object)
             single_mask[()] = masks[0]
             save_payload['mask'] = single_mask
-            save_payload['variants_id'] = np.asarray(variants_id_list[0])
+            save_payload['variants_id'] = maasMDS._as_variant_id_array(variants_id_list[0])
             save_payload['haplotypes'] = np.asarray(haplotypes_list[0])
         np.savez_compressed(masks_file, **save_payload)
 
@@ -786,7 +798,7 @@ class maasMDS:
                 self.masks_file,
             )
             masks.append(mask)
-            variants_id_list.append(np.asarray(variants_id))
+            variants_id_list.append(self._as_variant_id_array(variants_id))
             haplotypes_list.append(np.asarray(haplotypes))
             groups.append(np.asarray(current_groups))
             weights.append(np.asarray(current_weights))
@@ -941,7 +953,11 @@ class maasMDS:
 
         self.X_new_ = transformed
         self.haplotypes_ = haplotypes
-        self.variants_id_ = variants_id_list[0] if num_arrays == 1 else [np.asarray(x) for x in variants_id_list]
+        self.variants_id_ = (
+            variants_id_list[0]
+            if num_arrays == 1
+            else [self._as_variant_id_array(x) for x in variants_id_list]
+        )
         self.array_labels_ = np.asarray(array_labels)
 
         from .dimred_tabular import try_save_embedding_table

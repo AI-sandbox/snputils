@@ -37,7 +37,7 @@ def _normalized_non_diploid_chromosome(chrom: Any) -> Optional[str]:
         value = value[3:]
     elif value.startswith("chm"):
         value = value[3:]
-    if value in {"x", "y", "m", "mt", "mitochondria", "mitochondrial", "mitochondrion"}:
+    if value in {"x", "y", "xy", "par1", "par2", "m", "mt", "mitochondria", "mitochondrial", "mitochondrion", "23", "24", "25", "26"}:
         return value
     return None
 
@@ -171,7 +171,14 @@ def _read_phased_parallel(
     require_phase: bool = False,
 ) -> np.ndarray:
     """Decode ordered phased alleles with independent pgenlib readers."""
-    genotypes = np.empty((num_variants, num_samples, 2), dtype=np.int8)
+    out_dtype = np.int8
+    if allele_idx_offsets is not None and num_variants > 0:
+        max_allele_idx = int(np.max(allele_idx_offsets[variant_idxs + 1] - allele_idx_offsets[variant_idxs])) - 1
+        if max_allele_idx > np.iinfo(np.int16).max:
+            out_dtype = np.int32
+        elif max_allele_idx > np.iinfo(np.int8).max:
+            out_dtype = np.int16
+    genotypes = np.empty((num_variants, num_samples, 2), dtype=out_dtype)
     if num_variants == 0 or num_samples == 0:
         return genotypes
 
@@ -450,6 +457,7 @@ class PGENReader(SNPBaseReader):
             psam, sample_idxs, sample_order = select_samples(psam, sample_ids, sample_idxs)
             num_samples = file_num_samples if sample_idxs is None else sample_idxs.size
 
+        ploidy = None
         if "GT" in fields:
             log.info(f"Reading {filename_noext}.pgen")
             try:
@@ -601,11 +609,28 @@ class PGENReader(SNPBaseReader):
                                     threads=threads,
                                     allele_idx_offsets=allele_idx_offsets,
                                 )
-                            genotypes[non_diploid_output_rows] = sum_diploid_alleles(
+                            non_diploid_dosages = sum_diploid_alleles(
                                 separate[:, :, 0],
                                 separate[:, :, 1],
                                 missing_as_haploid=True,
                             )
+                            haploid_calls = (separate[:, :, 0] >= 0) ^ (separate[:, :, 1] >= 0)
+                            if np.any(haploid_calls):
+                                present = np.where(
+                                    separate[:, :, 0] >= 0,
+                                    separate[:, :, 0],
+                                    separate[:, :, 1],
+                                )
+                                non_diploid_dosages = non_diploid_dosages.copy()
+                                non_diploid_dosages[haploid_calls] = present[haploid_calls].astype(
+                                    non_diploid_dosages.dtype,
+                                    copy=False,
+                                )
+                                ploidy = np.full(genotypes.shape, 2, dtype=np.uint8)
+                                ploidy[non_diploid_output_rows] = np.where(
+                                    haploid_calls, np.uint8(1), np.uint8(2)
+                                )
+                            genotypes[non_diploid_output_rows] = non_diploid_dosages
                         else:
                             log.debug(
                                 "Skipping non-diploid haploid-missing correction because "
@@ -618,6 +643,8 @@ class PGENReader(SNPBaseReader):
 
         if genotypes is not None and sample_order is not None:
             genotypes = np.take(genotypes, sample_order, axis=1)
+        if ploidy is not None and sample_order is not None:
+            ploidy = np.take(ploidy, sample_order, axis=1)
 
         log.info("Constructing SNPObject")
 
@@ -630,6 +657,7 @@ class PGENReader(SNPBaseReader):
 
         snpobj = SNPObject(
             genotypes=genotypes if "GT" in fields else None,
+            calldata_ploidy=ploidy if "GT" in fields else None,
             samples=psam.get_column("IID").to_numpy() if "IID" in fields and "IID" in psam.columns else None,
             sample_fid=fid_col,
             sample_sex=sex_col,

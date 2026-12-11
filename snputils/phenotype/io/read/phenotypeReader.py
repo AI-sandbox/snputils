@@ -41,6 +41,9 @@ class PhenotypeReader(PhenotypeBaseReader):
       - Must include `IID` (optionally preceded by `FID`)
       - Must include one or more phenotype columns after `IID`
       - If multiple phenotype columns are present, select one explicitly
+      - For binary traits, -9 marks a missing phenotype. Automatic detection
+        recognizes this code when the other values use a supported binary encoding.
+        Explicit quantitative mode preserves numeric measurements of -9.
     """
 
     def __init__(self, file: Union[str, Path]) -> None:
@@ -80,7 +83,8 @@ class PhenotypeReader(PhenotypeBaseReader):
 
         has_iid_header = self._has_header_with_iid(file_path)
         if has_iid_header:
-            phen_df = pd.read_csv(file_path, sep=r"\s+", dtype=str)
+            with _open_text(file_path) as handle:
+                phen_df = pd.read_csv(handle, sep=r"\s+", dtype=str)
         else:
             warnings.warn(
                 (
@@ -90,7 +94,8 @@ class PhenotypeReader(PhenotypeBaseReader):
                 UserWarning,
                 stacklevel=2,
             )
-            legacy = pd.read_csv(file_path, header=None, sep=r"\s+", dtype=str)
+            with _open_text(file_path) as handle:
+                legacy = pd.read_csv(handle, header=None, sep=r"\s+", dtype=str)
             if legacy.shape[1] < 3:
                 raise ValueError(
                     "Legacy phenotype parsing expects at least 3 columns: FID IID PHENO."
@@ -105,8 +110,13 @@ class PhenotypeReader(PhenotypeBaseReader):
         normalized_columns = [col.lstrip("#").upper() for col in columns]
         if "IID" not in normalized_columns:
             raise ValueError("Phenotype file must include an IID column in the header.")
-        iid_col = columns[normalized_columns.index("IID")]
-        phenotype_candidates = columns[normalized_columns.index("IID") + 1 :]
+        iid_idx = normalized_columns.index("IID")
+        iid_col = columns[iid_idx]
+        phenotype_candidates = [
+            col
+            for col, norm in zip(columns[iid_idx + 1 :], normalized_columns[iid_idx + 1 :])
+            if norm != "FID"
+        ]
         if not phenotype_candidates:
             raise ValueError(
                 "Phenotype file must include at least one phenotype column after IID."
@@ -140,13 +150,45 @@ class PhenotypeReader(PhenotypeBaseReader):
                 )
             target_col = phenotype_candidates[0]
 
-        values = pd.to_numeric(phen_df[target_col], errors="coerce")
-        if values.isna().any():
-            bad_examples = phen_df.loc[values.isna(), target_col].astype(str).head(5).tolist()
+        raw_series = phen_df[target_col]
+        missing_tokens = {"", ".", "NA", "NAN", "NONE", "NULL"}
+        token_missing = raw_series.isna() | raw_series.astype(str).str.strip().str.upper().isin(missing_tokens)
+        values = pd.to_numeric(raw_series.where(~token_missing), errors="coerce")
+        invalid_mask = values.isna() & ~token_missing
+        if invalid_mask.any():
+            bad_examples = raw_series.loc[invalid_mask].astype(str).head(5).tolist()
             raise ValueError(
                 f"Phenotype column '{target_col}' contains non-numeric or missing values: "
                 f"{bad_examples}"
             )
+        if token_missing.any():
+            iid_series = iid_series[~token_missing]
+            values = values[~token_missing]
+        if values.empty:
+            raise ValueError(f"Phenotype column '{target_col}' has no non-missing observations.")
+
+        observed = values != -9
+        if quantitative is False:
+            if not observed.all():
+                iid_series = iid_series[observed]
+                values = values[observed]
+                if values.empty:
+                    raise ValueError(f"Phenotype column '{target_col}' has no non-missing observations.")
+            levels = set(values.tolist())
+            if 2 in levels and 0 in levels and levels <= {0, 1, 2}:
+                keep = values != 0
+                iid_series = iid_series[keep]
+                values = values[keep]
+                if values.empty:
+                    raise ValueError(f"Phenotype column '{target_col}' has no non-missing observations.")
+        elif quantitative is None and not observed.all():
+            levels = set(values[observed].tolist())
+            if levels <= {0, 1} or levels <= {1, 2}:
+                iid_series = iid_series[observed]
+                values = values[observed]
+                if values.empty:
+                    raise ValueError(f"Phenotype column '{target_col}' has no non-missing observations.")
+                quantitative = False
 
         phenotype_name = str(target_col).lstrip("#")
         return PhenotypeObject(

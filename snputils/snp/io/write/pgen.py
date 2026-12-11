@@ -7,7 +7,7 @@ import zstandard as zstd
 from typing import Optional, Sequence, Union
 
 from snputils.snp.genobj.snpobj import SNPObject
-from snputils.snp.io.write._genotype_encoding import phased_to_flat_alleles, phased_to_hardcalls
+from snputils.snp.io.write._genotype_encoding import phased_to_flat_alleles, plink_hardcalls
 from snputils.snp.io.write._plink import coerce_sex_codes
 
 log = logging.getLogger(__name__)
@@ -128,7 +128,7 @@ class PGENWriter:
         n_variants: int,
         default: str = ".",
     ) -> np.ndarray:
-        if values is None:
+        if values is None or len(values) == 0:
             return np.repeat(default, n_variants)
         arr = np.asarray(values)
         if arr.shape[0] != n_variants:
@@ -170,19 +170,42 @@ class PGENWriter:
                 before=self.__missing_before,
                 after=self.__missing_after,
             )
+            if num_alleles == 2:
+                pairs = flat_genotypes.reshape(num_variants, num_samples, 2)
+                ploidy = self.__snpobj.calldata_ploidy
+                if ploidy is not None:
+                    if ploidy.shape != (num_variants, num_samples) or np.any((ploidy < 0) | (ploidy > 2)):
+                        raise ValueError("Hard-call export requires matching haploid or diploid ploidy.")
+                    if np.any(((ploidy == 1) & (pairs[..., 1] >= 0)) | ((ploidy == 0) & ((pairs[..., 0] >= 0) | (pairs[..., 1] >= 0)))):
+                        raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+                    haploid = (ploidy == 1) & (pairs[..., 0] >= 0) & (pairs[..., 1] < 0)
+                    if np.any(haploid):
+                        flat_genotypes = flat_genotypes.copy()
+                        pairs = flat_genotypes.reshape(num_variants, num_samples, 2)
+                        pairs[..., 1][haploid] = pairs[..., 0][haploid]
+                partial_missing = (pairs[..., 0] < 0) ^ (pairs[..., 1] < 0)
+                if np.any(partial_missing):
+                    flat_genotypes = flat_genotypes.copy()
+                    pairs = flat_genotypes.reshape(num_variants, num_samples, 2)
+                    missing_vals = np.minimum(pairs[..., 0][partial_missing], pairs[..., 1][partial_missing])
+                    pairs[..., 0][partial_missing] = missing_vals
+                    pairs[..., 1][partial_missing] = missing_vals
             with pg.PgenWriter(
                 filename=f"{self.__filename}.pgen".encode('utf-8'),
                 sample_ct=num_samples,
                 variant_ct=num_variants,
                 hardcall_phase_present=True,
             ) as writer:
-                for variant_index in range(num_variants):
-                    writer.append_alleles(
-                        flat_genotypes[variant_index], all_phased=True
-                    )
+                append_batch = getattr(writer, "append_alleles_batch", None)
+                if append_batch is not None and flat_genotypes.flags.c_contiguous and num_alleles == 2:
+                    append_batch(flat_genotypes, all_phased=True)
+                else:
+                    for variant_genotypes in flat_genotypes:
+                        writer.append_alleles(variant_genotypes, all_phased=True)
         else:
-            genotypes = phased_to_hardcalls(
+            genotypes = plink_hardcalls(
                 self.__snpobj.genotypes,
+                ploidy=self.__snpobj.calldata_ploidy,
                 rename_missing_values=self.__rename_missing_values,
                 before=self.__missing_before,
                 after=self.__missing_after,
@@ -194,6 +217,9 @@ class PGENWriter:
                 variant_ct=num_variants,
                 hardcall_phase_present=False,
             ) as writer:
-                for variant_index in range(num_variants):
-                    variant_genotypes = genotypes[variant_index].astype(np.int8, copy=False)
-                    writer.append_biallelic(np.ascontiguousarray(variant_genotypes))
+                append_batch = getattr(writer, "append_biallelic_batch", None)
+                if append_batch is not None and genotypes.flags.c_contiguous:
+                    append_batch(genotypes)
+                else:
+                    for variant_genotypes in genotypes:
+                        writer.append_biallelic(np.ascontiguousarray(variant_genotypes))

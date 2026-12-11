@@ -14,6 +14,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING
 
 __all__ = [
+    "StreamingPCA",
     "TorchPCA",
     "PCA",
     "maasMDS",
@@ -29,6 +30,7 @@ __all__ = [
 
 
 if TYPE_CHECKING:
+    from .streaming_pca import StreamingPCA
     from .maasmds import maasMDS
     from .mdpca import mdPCA
     from .pca import PCA, TorchPCA
@@ -44,6 +46,8 @@ if TYPE_CHECKING:
 
 
 def __getattr__(name):
+    if name == "StreamingPCA":
+        return import_module(".streaming_pca", __name__).StreamingPCA
     if name in {"TorchPCA", "PCA"}:
         module = import_module(".pca", __name__)
         return getattr(module, name)

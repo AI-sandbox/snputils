@@ -95,6 +95,11 @@ sources = ["snputils/snp/io/write/_bcf.c"]
 libraries = ["z"]
 
 [[tool.setuptools.ext-modules]]
+name = "snputils.snp.io.write._vcf"
+sources = ["snputils/snp/io/write/_vcf.c"]
+libraries = ["z", "pthread"]
+
+[[tool.setuptools.ext-modules]]
 name = "snputils.snp.io._bgen"
 sources = ["snputils/snp/io/_bgen.c"]
 libraries = ["z", "pthread"]

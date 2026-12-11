@@ -295,3 +295,92 @@ def test_flare_zst(tmp_path: Path):
     np.testing.assert_array_equal(loaded.lai, laiobj.lai)
     np.testing.assert_array_equal(loaded_auto.lai, laiobj.lai)
     assert loaded.ancestry_map == laiobj.ancestry_map
+
+
+def test_flare_writer_parallel_bgzf_zst_big_endian_float32_qual_and_nan(tmp_path: Path):
+    import gzip
+    import zstandard as zstd
+    from snputils.ancestry.io.local.read import read_flare
+    from snputils.ancestry.io.local.write import FLAREWriter
+
+    rng = np.random.default_rng(3030)
+    n_windows, n_samples = 140, 160
+    samples = [f"S{i:04d}" for i in range(n_samples)]
+    gt = rng.integers(0, 2, size=(n_windows, n_samples, 2), dtype=np.int16)
+    gt[rng.random((n_windows, n_samples)) < 0.03] = -1
+    lai = rng.integers(0, 4, size=(n_windows, 2 * n_samples), dtype=np.int16)
+    lai[3, :4] = np.array([10, 11, 2, 10], dtype=np.int16)
+    gt[3, 0] = np.array([2, 10], dtype=np.int16)
+
+    pos = np.arange(1000, 1000 + n_windows * 50, 50, dtype=np.int64)
+    alt_10 = ",".join(["C", "G", "T", "AA", "AC", "AG", "AT", "CA", "CC", "CG"])
+    alts = np.full(n_windows, "C", dtype=object)
+    alts[3] = alt_10
+    quals = np.full(n_windows, np.nan, dtype=np.float32)
+    quals[0] = np.float32(30.1)
+
+    snpobj_be = SNPObject(
+        samples=np.array(samples, dtype=object),
+        genotypes=gt.astype(">i2"),
+        variants_chrom=np.full(n_windows, "1", dtype=object),
+        variants_pos=pos,
+        variants_id=np.array([f"rs{i}" for i in range(n_windows)], dtype=object),
+        variants_ref=np.full(n_windows, "A", dtype=object),
+        variants_alt=alts,
+        variants_qual=quals,
+    )
+    laiobj_be = LocalAncestryObject(
+        haplotypes=[f"{s}.{h}" for s in samples for h in (0, 1)],
+        samples=samples,
+        ancestry_map={str(k): f"POP{k}" for k in range(12)},
+        chromosomes=np.full(n_windows, "1", dtype=object),
+        physical_pos=np.column_stack([pos, pos]),
+        lai=lai.astype(">i4"),
+    )
+
+    p_vcf = tmp_path / "native.anc.vcf"
+    p_gz1 = tmp_path / "native1.anc.vcf.gz"
+    p_gz4 = tmp_path / "native4.anc.vcf.gz"
+    p_zst = tmp_path / "native.anc.vcf.zst"
+    FLAREWriter(laiobj_be, p_vcf, snpobj=snpobj_be, n_jobs=1).write()
+    FLAREWriter(laiobj_be, p_gz1, snpobj=snpobj_be, n_jobs=1).write()
+    FLAREWriter(laiobj_be, p_gz4, snpobj=snpobj_be, n_jobs=4).write()
+    FLAREWriter(laiobj_be, p_zst, snpobj=snpobj_be).write()
+
+    raw = p_vcf.read_bytes()
+    assert len(raw) > 140_000
+    assert p_gz1.read_bytes() == p_gz4.read_bytes()
+    assert gzip.decompress(p_gz4.read_bytes()) == raw
+    with zstd.open(p_zst, "rb") as fh:
+        assert fh.read() == raw
+
+    data_lines = [ln for ln in raw.decode("utf-8").splitlines() if not ln.startswith("#")]
+    assert data_lines[0].split("\t")[5] == "30.1"
+    assert data_lines[1].split("\t")[5] == "."
+    assert data_lines[3].split("\t")[9:11] == ["2|10:10:11", f"{'.' if gt[3,1,0]<0 else gt[3,1,0]}|{'.' if gt[3,1,1]<0 else gt[3,1,1]}:2:10"]
+
+    loaded = read_flare(p_gz4)
+    np.testing.assert_array_equal(loaded.lai, lai)
+
+    # NaN / Inf in float ancestry array must raise instead of writing INT64_MIN
+    bad_lai = LocalAncestryObject(
+        haplotypes=["S0000.0", "S0000.1"],
+        samples=["S0000"],
+        ancestry_map={"0": "POP0", "1": "POP1"},
+        chromosomes=np.array(["1"], dtype=object),
+        physical_pos=np.array([[1000, 1000]], dtype=np.int64),
+        lai=np.array([[np.nan, 0.0]], dtype=np.float64),
+    )
+    snp_1 = SNPObject(
+        samples=np.array(["S0000"], dtype=object),
+        genotypes=np.array([[[0, 1]]], dtype=np.int8),
+        variants_chrom=np.array(["1"], dtype=object),
+        variants_pos=np.array([1000], dtype=np.int64),
+        variants_id=np.array(["rs0"], dtype=object),
+        variants_ref=np.array(["A"], dtype=object),
+        variants_alt=np.array(["C"], dtype=object),
+    )
+    nan_path = tmp_path / "bad_nan.anc.vcf"
+    with pytest.raises(ValueError, match="NaN"):
+        FLAREWriter(bad_lai, nan_path, snpobj=snp_1).write()
+    assert not nan_path.exists()

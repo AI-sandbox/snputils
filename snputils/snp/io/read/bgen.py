@@ -128,13 +128,28 @@ def _read_len_prefixed_text(handle, len_size: int, context: str) -> str:
 def _read_sample_file(sample_path: Union[str, bytes, Path], n_samples: int) -> np.ndarray:
     samples: list[str] = []
     with _open_textfile(str(sample_path), "rt") as handle:
+        header_line = next(handle, None)
         next(handle, None)
-        next(handle, None)
+        header_parts = header_line.split() if header_line is not None else []
+        upper_parts = [part.lstrip("#").upper() for part in header_parts]
+        if "ID_2" in upper_parts:
+            sample_col = upper_parts.index("ID_2")
+        elif "IID" in upper_parts:
+            sample_col = upper_parts.index("IID")
+        elif "ID" in upper_parts:
+            sample_col = upper_parts.index("ID")
+        elif "ID_1" in upper_parts:
+            sample_col = upper_parts.index("ID_1")
+        elif len(header_parts) >= 2 and upper_parts[1] != "MISSING":
+            sample_col = 1
+        else:
+            sample_col = 0
         for line in handle:
             line = line.strip()
             if not line:
                 continue
-            samples.append(line.split()[0])
+            parts = line.split()
+            samples.append(parts[sample_col] if sample_col < len(parts) else parts[0])
     if len(samples) != n_samples:
         raise ValueError("BGEN sample file contains an inconsistent number of samples.")
     return np.asarray(samples, dtype=object)
@@ -164,11 +179,16 @@ class _DirectBGENFile:
             raise NotImplementedError("Native BGENReader currently supports BGEN layout 2 files.")
         if self.header.compression not in (0, 1, 2):
             raise ValueError("Unsupported BGEN compression flag.")
-        if self.header.has_sample_ids:
-            self.samples = self._read_embedded_samples(self.header.n_samples)
-        elif self.sample_path:
+        embedded_samples = (
+            self._read_embedded_samples(self.header.n_samples)
+            if self.header.has_sample_ids
+            else None
+        )
+        if self.sample_path:
             resolved_sample_path = _resolve_compressed_path(self.sample_path)
             self.samples = _read_sample_file(resolved_sample_path, self.header.n_samples)
+        elif embedded_samples is not None:
+            self.samples = embedded_samples
         else:
             self.samples = np.asarray([str(idx) for idx in range(self.header.n_samples)], dtype=object)
 
@@ -393,17 +413,23 @@ class BGENReader(SNPBaseReader):
 
         native_bulk_gp_request = genotype_mode is None and self._is_native_bulk_gp_request(
             fields_set=fields_set,
+            threads=threads,
             sample_path=sample_path,
             sample_ids=sample_ids,
             sample_idxs=sample_idxs,
             variant_ids=variant_ids,
             variant_idxs=variant_idxs,
         )
-        native_bulk_gp = native_bulk_gp_request and _native_bgen is not None
+        exact_probabilities = fields_set != {"GP"}
+        native_bulk_gp = native_bulk_gp_request and _native_bgen is not None and (
+            not exact_probabilities or hasattr(_native_bgen, "read_file_probabilities_exact")
+        )
+        bulk_probabilities = None
         if native_bulk_gp:
             try:
-                calldata_gp = self._read_native_bulk_gp(threads=threads)
-                return SNPObject(genotypes=None, calldata_gp=calldata_gp)
+                bulk_probabilities = self._read_native_bulk_gp(threads=threads, exact=exact_probabilities)
+                if not exact_probabilities:
+                    return SNPObject(genotypes=None, calldata_gp=bulk_probabilities)
             except (NotImplementedError, ValueError) as exc:
                 zstd_fallback = _native_zstd_unavailable(exc)
                 if threads != 1 and not zstd_fallback:
@@ -416,6 +442,7 @@ class BGENReader(SNPBaseReader):
                 )
                 if (
                     isinstance(exc, ValueError)
+                    and not exact_probabilities
                     and not any(message in str(exc) for message in fallback_messages)
                 ):
                     raise
@@ -445,6 +472,7 @@ class BGENReader(SNPBaseReader):
             )
 
         need_ploidy = genotype_mode == "dosage" and (ploidy_flags is None or b"\x01" in ploidy_flags)
+        record_fields = fields_set if bulk_probabilities is None else fields_set - {"GP"}
         log.info("Reading %s", self.filename)
         with _DirectBGENFile(self.filename, sample_path=sample_path) as bfile:
             assert bfile.header is not None
@@ -456,7 +484,7 @@ class BGENReader(SNPBaseReader):
             )
             records = self._load_records(
                 bfile=bfile,
-                fields_set=fields_set,
+                fields_set=record_fields,
                 sample_indices=sample_indices,
                 variant_ids=variant_ids,
                 variant_idxs=requested_variant_idxs,
@@ -465,7 +493,11 @@ class BGENReader(SNPBaseReader):
             )
             samples = bfile.samples[sample_indices] if "IID" in fields_set else None
 
-        metadata, calldata_gp = self._records_to_arrays(records, sample_indices, fields_set)
+        metadata, calldata_gp = self._records_to_arrays(records, sample_indices, record_fields)
+        if bulk_probabilities is not None:
+            if bulk_probabilities.shape[:2] != (len(records), len(sample_indices)):
+                raise ValueError("BGEN genotype probabilities and metadata have inconsistent dimensions.")
+            calldata_gp = bulk_probabilities
         ploidy = None
         if genotype_mode == "phased":
             genotypes = self._records_to_phased_hardcalls(records, len(sample_indices))
@@ -576,6 +608,7 @@ class BGENReader(SNPBaseReader):
     def _is_native_bulk_gp_request(
         *,
         fields_set: set[str],
+        threads: int,
         sample_path: Optional[Union[str, bytes]],
         sample_ids: Optional[Sequence[str]],
         sample_idxs: Optional[Sequence[int]],
@@ -583,7 +616,8 @@ class BGENReader(SNPBaseReader):
         variant_idxs: Optional[Sequence[int]],
     ) -> bool:
         return (
-            fields_set == {"GP"}
+            "GP" in fields_set
+            and (threads == 1 or fields_set == {"GP"})
             and sample_path is None
             and sample_ids is None
             and sample_idxs is None
@@ -591,12 +625,10 @@ class BGENReader(SNPBaseReader):
             and variant_idxs is None
         )
 
-    def _read_native_bulk_gp(self, *, threads: int = 1) -> np.ndarray:
+    def _read_native_bulk_gp(self, *, threads: int = 1, exact: bool = False) -> np.ndarray:
         assert _native_bgen is not None
-        buffer, n_variants, n_samples, width = _native_bgen.read_file_probabilities(
-            str(self.filename),
-            threads,
-        )
+        decode = _native_bgen.read_file_probabilities_exact if exact else _native_bgen.read_file_probabilities
+        buffer, n_variants, n_samples, width = decode(str(self.filename), threads)
         if isinstance(buffer, np.ndarray):
             return buffer.astype(np.float32, copy=False).reshape(n_variants, n_samples, width)
         return np.frombuffer(buffer, dtype=np.float32).reshape(n_variants, n_samples, width)
@@ -636,6 +668,9 @@ class BGENReader(SNPBaseReader):
         ploidy_flags: Optional[bytes] = None,
     ) -> list[_BGENRecord]:
         read_gp = "GP" in fields_set
+        if variant_ids is None and variant_idxs is None and not read_gp and not read_ploidy:
+            return list(bfile.records(read_probabilities=False))
+
         by_index: dict[int, _BGENRecord] = {}
         selected: list[_BGENRecord] = []
         requested_ids = {str(value) for value in np.asarray(variant_ids, dtype=object).ravel()} if variant_ids is not None else None

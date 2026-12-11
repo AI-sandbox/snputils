@@ -1,4 +1,5 @@
 import numpy as np
+import pandas as pd
 import pytest
 
 from snputils.snp.genobj.snpobj import SNPObject
@@ -815,3 +816,80 @@ def test_fst_and_f2_pseudohaploid():
     # With n=2, correction is larger, so corrected f2 is smaller.
     assert res_f2_false.est.iloc[0] != res_f2_true.est.iloc[0]
     assert res_f2_true.est.iloc[0] < res_f2_false.est.iloc[0]
+
+
+@pytest.mark.parametrize("order", [[0, 1, 2, 3, 4], [1, 0, 2, 3, 4]])
+def test_ancestry_specific_f4_is_invariant_to_named_lai_order(order):
+    from snputils.ancestry.genobj.local import LocalAncestryObject
+
+    samples = np.array(["a0", "a1", "b", "c", "d"])
+    gt = np.tile([[[1, 1], [0, 0], [1, 0], [1, 1], [0, 0]]], (8, 1, 1))
+    gt[::2, 3, 1] = 0
+    obj = SNPObject(samples=samples, genotypes=gt, variants_chrom=np.repeat("1", 8), variants_pos=np.arange(1, 9))
+    lai = LocalAncestryObject(
+        samples=samples[order], haplotypes=[f"{sid}.{h}" for sid in samples[order] for h in (0, 1)],
+        lai=np.repeat(np.array([0, 1, 0, 0, 0])[order], 2)[None, :],
+        chromosomes=np.array(["1"]), physical_pos=np.array([[1, 8]]),
+    )
+    row = f4(obj, ["A"], ["B"], ["C"], ["D"], sample_labels=["A", "A", "B", "C", "D"],
+             ancestry=0, laiobj=lai, block_size=1).iloc[0]
+    # A contributes its ALT homozygote at all eight SNPs.
+    assert row.est == pytest.approx(.375)
+    assert row.p == pytest.approx(2.067065818078214e-15, rel=1e-10, abs=0)
+
+
+@pytest.mark.parametrize("block_size", [1, 2])
+@pytest.mark.parametrize("with_missing", [False, True])
+def test_f4_ratio_retains_numerator_when_local_denominator_is_zero(block_size, with_missing):
+    af = np.tile([[0, .5, .5, 1, 0], [.75, 1, .5, 1, 0]], (4, 1))
+    if with_missing:
+        af = np.vstack([af, np.full(5, np.nan)])
+    data = (af, np.full_like(af, 20), ["X", "A", "O", "C", "D"])
+    row = f4_ratio(data, [("X", "O", "C", "D")], [("A", "O", "C", "D")], block_size=block_size).iloc[0]
+    assert row.n_snps == 8
+    assert row.est == pytest.approx(-0.125 / 0.25)
+    num = (af[:8, 0] - af[:8, 2]).reshape(-1, block_size).sum(axis=1)
+    den = (af[:8, 1] - af[:8, 2]).reshape(-1, block_size).sum(axis=1)
+    loo = (num.sum() - num) / (den.sum() - den)
+    assert row.se == pytest.approx(np.sqrt((len(loo) - 1) * np.var(loo)))
+
+
+def test_f4_ratio_with_undefined_leave_one_out_retains_full_estimate():
+    af = np.array([[0, .5, .5, 1, 0], [.75, 1, .5, 1, 0]])
+    data = (af, np.full_like(af, 20), ["X", "A", "O", "C", "D"])
+    row = f4_ratio(data, [("X", "O", "C", "D")], [("A", "O", "C", "D")], block_size=1).iloc[0]
+    assert row.est == -.5 and row.n_blocks == 2 and row.n_snps == 2
+    assert np.isnan(row.se) and np.isnan(row.p)
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_f3_repeated_populations(incomplete):
+    afs, counts, pops = _toy_data()
+    if incomplete:
+        counts[0, 0] = 1
+        counts[1, 1] = 0
+        afs[1, 1] = np.nan
+    data = afs, counts, pops
+    rows = f3(data, block_size=1).set_index(["target", "ref1", "ref2"])
+    for triple in [("A", "A", "B"), ("A", "B", "A"), ("A", "A", "A")]:
+        row = rows.loc[triple]
+        assert row.est == row.se == 0
+        assert np.isnan(row.p)
+    expected = f2(data, ["A"], ["B"], block_size=1).iloc[0]
+    row = rows.loc["A", "B", "B"]
+    np.testing.assert_allclose([row.est, row.se, row.n_snps], [expected.est, expected.se, expected.n_snps])
+
+
+@pytest.mark.parametrize("use_alleles", [False, True])
+def test_f4_respects_masked_genotypes(use_alleles):
+    gt = np.array([[0, 2, 2, 2, 0, 0, 0, 0, 0, 2, 2, v] for v in (0, 1, 2)], dtype=np.uint8)
+    mask = np.broadcast_to([False, True, True, False, True, True] + [False] * 6, gt.shape)
+    if use_alleles:
+        gt = np.stack((gt > 0, gt > 1), axis=-1).astype(np.uint8)
+        mask = np.broadcast_to(mask[..., None], gt.shape)
+    args = dict(a=["A"], b=["B"], c=["C"], d=["D"],
+                sample_labels=np.repeat(["A", "B", "C", "D"], 3), block_size=1)
+    masked = SNPObject(genotypes=np.ma.array(gt, mask=mask))
+    expected = f4(SNPObject(genotypes=np.where(mask, -1, gt.astype(np.int8))), **args)
+    pd.testing.assert_frame_equal(f4(masked, **args), expected)
+    assert expected["est"].item() == pytest.approx(5 / 6)

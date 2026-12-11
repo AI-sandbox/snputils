@@ -51,6 +51,19 @@ def test_convert_to_window_level_uses_per_chromosome_positions():
     )
 
 
+def test_integer_ancestry_windows_choose_the_smallest_label_in_a_tie():
+    snpobj = SNPObject(
+        samples=np.array(["S1", "S2"]),
+        variants_chrom=np.array(["1", "1"]),
+        variants_pos=np.array([10, 20]),
+        calldata_lai=np.array([[[-1, 2], [3, 3]], [[1, 2], [0, 1]]], dtype=np.int16),
+    )
+
+    windowed = snpobj.convert_to_window_level(window_size=2)
+
+    np.testing.assert_array_equal(windowed.lai, [[-1, 2, 0, 1]])
+
+
 @pytest.mark.parametrize("window_size", [5, np.uint32(5)])
 def test_convert_to_window_level_when_chrom_has_fewer_snps_than_window_size(window_size):
     snpobj = _multi_chrom_snpobj()

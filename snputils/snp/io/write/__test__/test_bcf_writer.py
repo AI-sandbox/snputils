@@ -351,3 +351,28 @@ def test_bcf_writer_outputs_bgzf_with_eof_marker(tmp_path):
         b"BC\x02\x00\x1b\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00"
     )
     assert _read_bgzf_or_gzip(output_path).startswith(b"BCF\x02\x02")
+
+
+@pytest.mark.parametrize("chromosome", ["1", "X"])
+def test_bcf_dosage_roundtrip_preserves_call_ploidy(tmp_path, chromosome):
+    genotypes = np.array([[1, 0, 1, 2, -1, -1], [0, 1, 2, 0, 1, -1]], dtype=np.int8)
+    ploidy = np.array([[1, 1, 2, 2, 1, 2], [2, 1, 2, 1, 2, 1]], dtype=np.int8)
+    source = SNPObject(
+        genotypes=genotypes, calldata_ploidy=ploidy, samples=[f"s{i}" for i in range(6)],
+        variants_chrom=[chromosome, chromosome], variants_pos=[3, 4],
+        variants_id=["v1", "v2"], variants_ref=["A", "C"], variants_alt=["G", "T"],
+    )
+    path = tmp_path / "mixed.bcf"
+    source.save_bcf(path)
+    reader = BCFReader(path)
+    for options in (
+        {"genotype_mode": "dosage"},
+        {"genotype_mode": "auto"},
+        {"genotype_mode": "dosage", "variant_idxs": [0, 1]},
+        {"genotype_mode": "dosage", "fields": ["GT"]},
+        {"genotype_mode": "dosage", "fields": ["GT"], "chromosome_ploidy": "autosomal", "threads": 2},
+    ):
+        observed = reader.read(**options)
+        np.testing.assert_array_equal(observed.genotypes, genotypes)
+        np.testing.assert_array_equal(observed.calldata_ploidy, ploidy)
+        np.testing.assert_allclose(observed.allele_freq(), source.allele_freq())

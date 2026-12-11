@@ -21,8 +21,9 @@ from ._association import (
     _coerce_covar_source,
     _confidence_interval_label,
     _enforce_memory_budget,
-    _fit_linear_batch,
+    _finalize_chrom_column,
     _fit_linear_batch_with_covariates,
+    _fit_linear_dosage_batch,
     _fit_logistic_batch,
     _fit_logistic_batch_with_covariates,
     _get_process_rss_mb,
@@ -30,6 +31,7 @@ from ._association import (
     _odds_ratio_batch,
     _open_tsv_for_write,
     _prepare_fwl,
+    _prepare_logistic_covar_state,
     _read_sample_list,
     _resolve_output_path,
 )
@@ -233,7 +235,7 @@ def _remove_hla_windows(lai_obj) -> int:
             continue
         start_pos = int(lai_obj.physical_pos[i, 0])
         end_pos = int(lai_obj.physical_pos[i, 1])
-        if (HLA_START <= start_pos <= HLA_END) or (HLA_START <= end_pos <= HLA_END):
+        if int(start_pos) <= HLA_END and int(end_pos) >= HLA_START:
             indexes_to_remove.append(i)
 
     if indexes_to_remove:
@@ -278,7 +280,7 @@ def _iter_laiobj_windows(
     chunk_size: int,
     sample_indices: Optional[np.ndarray] = None,
 ):
-    lai = np.asarray(laiobj.lai)
+    lai = laiobj._lai_for_samples(laiobj.samples)
     if lai.ndim != 2:
         raise ValueError("LocalAncestryObject.lai must be a 2D array.")
     if lai.shape[1] % 2 != 0:
@@ -334,12 +336,19 @@ def _align_samples(
     covar_samples: Optional[Sequence[str]] = None,
     covar_matrix: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, List[str], Optional[np.ndarray]]:
-    sample_to_idx = {sample_id: idx for idx, sample_id in enumerate(lai_samples)}
+    sample_to_idx: Dict[str, int] = {}
+    duplicate_lai_ids: Set[str] = set()
+    for idx, sample_id in enumerate(lai_samples):
+        sid_key = str(sample_id)
+        if sid_key in sample_to_idx:
+            duplicate_lai_ids.add(sid_key)
+        else:
+            sample_to_idx[sid_key] = idx
     covar_to_idx: Optional[Dict[str, int]] = None
     if covar_samples is not None:
         if covar_matrix is None:
             raise ValueError("Internal error: covariate samples provided without covariate matrix.")
-        covar_to_idx = {sample_id: idx for idx, sample_id in enumerate(covar_samples)}
+        covar_to_idx = {str(sample_id): idx for idx, sample_id in enumerate(covar_samples)}
 
     lai_indexes: List[int] = []
     y_aligned: list = []
@@ -347,23 +356,29 @@ def _align_samples(
     aligned_samples: List[str] = []
 
     for sid, yi in zip(phe_samples, y):
-        if keep_ids is not None and sid not in keep_ids:
+        sid_str = str(sid)
+        if keep_ids is not None and sid_str not in keep_ids:
             continue
-        if remove_ids is not None and sid in remove_ids:
+        if remove_ids is not None and sid_str in remove_ids:
             continue
 
-        idx = sample_to_idx.get(sid)
+        idx = sample_to_idx.get(sid_str)
         if idx is None:
             continue
+        if sid_str in duplicate_lai_ids:
+            raise ValueError(
+                f"Local ancestry sample ID {sid_str!r} matches multiple samples. "
+                "Admixture mapping requires unique matched individual IDs."
+            )
         if covar_to_idx is not None:
-            cov_idx = covar_to_idx.get(sid)
+            cov_idx = covar_to_idx.get(sid_str)
             if cov_idx is None:
                 continue
         lai_indexes.append(idx)
         y_aligned.append(float(yi) if quantitative else int(yi))
         if covar_to_idx is not None and covar_matrix is not None:
             covar_aligned.append(covar_matrix[cov_idx].astype(np.float64, copy=False))
-        aligned_samples.append(sid)
+        aligned_samples.append(sid_str)
 
     if not lai_indexes:
         raise ValueError("No overlapping samples between phenotype and LAI source.")
@@ -393,29 +408,45 @@ def _compute_group_counts_from_lai(
     ancestry_code: int,
     y_binary: np.ndarray,
     called_samples: Optional[np.ndarray] = None,
+    h0_cases: Optional[np.ndarray] = None,
+    h1_cases: Optional[np.ndarray] = None,
+    n_cases_const: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Compute group (dosage-bin) counts directly from haplotype arrays.
-
-    Avoids materializing the full dosage array by computing counts directly
-    from the haplotype_0/haplotype_1 match indicators.
-    """
+    """Compute group (dosage-bin) counts directly from haplotype arrays."""
     if called_samples is None:
+        n_samp = int(haplotype_0.shape[1])
         m = haplotype_0 == ancestry_code
         p = haplotype_1 == ancestry_code
-        samples_total: Union[int, np.ndarray] = haplotype_0.shape[1]
-    else:
-        m = called_samples & (haplotype_0 == ancestry_code)
-        p = called_samples & (haplotype_1 == ancestry_code)
-        samples_total = np.sum(called_samples, axis=1, dtype=np.int64)
+        both = m & p
+        n2 = np.sum(both, axis=1, dtype=np.int64)
+        n1 = np.sum(m, axis=1, dtype=np.int64) + np.sum(p, axis=1, dtype=np.int64) - 2 * n2
+        n0 = n_samp - n1 - n2
 
+        if h0_cases is None or h1_cases is None or n_cases_const is None:
+            case_idx = np.flatnonzero(y_binary != 0)
+            n_cases_const = int(case_idx.size)
+            h0_cases = haplotype_0[:, case_idx]
+            h1_cases = haplotype_1[:, case_idx]
+
+        mc = h0_cases == ancestry_code
+        pc = h1_cases == ancestry_code
+        bc = mc & pc
+        c2 = np.sum(bc, axis=1, dtype=np.int64)
+        c1 = np.sum(mc, axis=1, dtype=np.int64) + np.sum(pc, axis=1, dtype=np.int64) - 2 * c2
+        c0 = n_cases_const - c1 - c2
+        return (
+            np.stack([n0, n1, n2], axis=1).astype(np.float64),
+            np.stack([c0, c1, c2], axis=1).astype(np.float64),
+        )
+
+    m = called_samples & (haplotype_0 == ancestry_code)
+    p = called_samples & (haplotype_1 == ancestry_code)
+    samples_total = np.sum(called_samples, axis=1, dtype=np.int64)
     y_int = y_binary.astype(np.int64, copy=False)
-    cases_total: Union[int, np.ndarray] = (
-        int(np.sum(y_int)) if called_samples is None else called_samples @ y_int
-    )
+    cases_total = called_samples @ y_int
 
     sum_m = np.sum(m, axis=1, dtype=np.int64)
     sum_p = np.sum(p, axis=1, dtype=np.int64)
-
     both = m & p
     n2 = np.sum(both, axis=1, dtype=np.int64)
     c2 = both @ y_int
@@ -423,7 +454,6 @@ def _compute_group_counts_from_lai(
 
     n1 = sum_m + sum_p - 2 * n2
     n0 = samples_total - n1 - n2
-
     cm = m @ y_int
     cp = p @ y_int
     c1 = cm + cp - 2 * c2
@@ -451,80 +481,11 @@ def _compute_dosage_from_lai(
     return np.where(called_samples, signed_dosage, np.int8(-1))
 
 
-def _compute_linear_stats_from_lai(
-    haplotype_0: np.ndarray,
-    haplotype_1: np.ndarray,
-    ancestry_code: int,
-    y: np.ndarray,
-    called_samples: Optional[np.ndarray] = None,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute sufficient statistics for OLS on dosage groups directly from haplotype arrays.
-
-    For each window and dosage group k in {0, 1, 2}, computes:
-      - n[w, k]:      count of samples with dosage k
-      - sum_y[w, k]:  sum of y for those samples
-      - sum_y2[w, k]: sum of y^2 for those samples
-
-    These three arrays are sufficient to perform closed-form OLS.
-    """
-    if called_samples is None:
-        m = haplotype_0 == ancestry_code
-        p = haplotype_1 == ancestry_code
-        samples_total: Union[int, np.ndarray] = haplotype_0.shape[1]
-    else:
-        m = called_samples & (haplotype_0 == ancestry_code)
-        p = called_samples & (haplotype_1 == ancestry_code)
-        samples_total = np.sum(called_samples, axis=1, dtype=np.int64)
-
-    both = m & p
-    n2 = np.sum(both, axis=1, dtype=np.int64)
-
-    sum_m = np.sum(m, axis=1, dtype=np.int64)
-    sum_p = np.sum(p, axis=1, dtype=np.int64)
-    n1 = sum_m + sum_p - 2 * n2
-    n0 = samples_total - n1 - n2
-
-    y_f64 = y.astype(np.float64, copy=False)
-    y_sq = y_f64 * y_f64
-
-    if called_samples is None:
-        sum_y_total: Union[float, np.ndarray] = float(np.sum(y_f64))
-        sum_y2_total: Union[float, np.ndarray] = float(np.sum(y_sq))
-    else:
-        called_f64 = called_samples.astype(np.float64)
-        sum_y_total = called_f64 @ y_f64
-        sum_y2_total = called_f64 @ y_sq
-
-    # dosage=2: both haplotype_0 and haplotype_1 match
-    sy2 = both.astype(np.float64) @ y_f64
-    sy2_sq = both.astype(np.float64) @ y_sq
-    del both
-
-    # dosage>=1 via haplotype_0 or haplotype_1 match
-    sy_m = m.astype(np.float64) @ y_f64
-    sy_p = p.astype(np.float64) @ y_f64
-    sy_m_sq = m.astype(np.float64) @ y_sq
-    sy_p_sq = p.astype(np.float64) @ y_sq
-
-    # dosage=1: exactly one haplotype matches
-    sy1 = sy_m + sy_p - 2.0 * sy2
-    sy1_sq = sy_m_sq + sy_p_sq - 2.0 * sy2_sq
-
-    # dosage=0: the remainder
-    sy0 = sum_y_total - sy1 - sy2
-    sy0_sq = sum_y2_total - sy1_sq - sy2_sq
-
-    n_counts = np.stack([n0, n1, n2], axis=1).astype(np.float64)
-    sum_y = np.stack([sy0, sy1, sy2], axis=1)
-    sum_y2 = np.stack([sy0_sq, sy1_sq, sy2_sq], axis=1)
-    return n_counts, sum_y, sum_y2
-
-
 def _fit_linear_with_covariates_complete_cases(
     dosage_batch: np.ndarray,
     y: np.ndarray,
     covar_matrix: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Fit windows after excluding samples whose ancestry dosage is missing."""
     n_windows = dosage_batch.shape[0]
     beta = np.full(n_windows, np.nan, dtype=np.float64)
@@ -535,28 +496,31 @@ def _fit_linear_with_covariates_complete_cases(
     called = dosage_batch >= 0
     obs_ct = np.sum(called, axis=1, dtype=np.int64)
 
+    df = np.zeros(n_windows, dtype=np.int64)
     masks, inverse = np.unique(called, axis=0, return_inverse=True)
     for group_index, sample_mask in enumerate(masks):
         window_indexes = np.flatnonzero(inverse == group_index)
-        if int(np.sum(sample_mask)) <= 2 + covar_matrix.shape[1]:
+        if np.count_nonzero(sample_mask) <= 2:
             continue
         y_subset = y[sample_mask]
         covar_subset = covar_matrix[sample_mask]
         y_resid, q = _prepare_fwl(y_subset, covar_subset)
+        df[window_indexes] = len(y_subset) - q.shape[1] - 1
         fitted = _fit_linear_batch_with_covariates(
             dosage_batch[window_indexes][:, sample_mask],
             y_resid,
             q,
-            n_covar=covar_matrix.shape[1],
         )
         beta[window_indexes], se[window_indexes], t_stat[window_indexes], p[window_indexes], errcode[window_indexes] = fitted
-    return beta, se, t_stat, p, errcode, obs_ct
+    return beta, se, t_stat, p, errcode, obs_ct, df
 
 
 def _fit_logistic_with_covariates_complete_cases(
     dosage_batch: np.ndarray,
     y_binary: np.ndarray,
     covar_matrix: np.ndarray,
+    *,
+    memory_mib: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Fit windows after excluding samples whose ancestry dosage is missing."""
     n_windows = dosage_batch.shape[0]
@@ -576,6 +540,7 @@ def _fit_logistic_with_covariates_complete_cases(
             dosage_batch[window_indexes][:, sample_mask],
             y_binary[sample_mask],
             covar_matrix[sample_mask],
+            memory_mib=memory_mib,
         )
         beta[window_indexes], se[window_indexes], z_stat[window_indexes], p[window_indexes], test[window_indexes], errcode[window_indexes] = fitted
     return beta, se, z_stat, p, test, errcode, obs_ct
@@ -652,11 +617,12 @@ def run_admixture_mapping(
     if isinstance(lai_source, LocalAncestryObject):
         laiobj = lai_source
         lai_reader = None
-        lai_samples = (
-            list(laiobj.samples)
-            if laiobj.samples is not None
-            else [str(hap)[:-2] for hap in laiobj.haplotypes[0::2]]
-        )
+        if laiobj.samples is not None:
+            lai_samples = [str(s) for s in laiobj.samples]
+        elif laiobj.haplotypes is not None:
+            lai_samples = [str(hap)[:-2] for hap in laiobj.haplotypes[0::2]]
+        else:
+            raise ValueError("LocalAncestryObject must include sample or haplotype identifiers.")
         ancestry_map = laiobj.ancestry_map
     else:
         laiobj = None
@@ -686,6 +652,7 @@ def run_admixture_mapping(
         memory_mib=memory,
         covariates_present=covariates_present,
         quantitative=trait_is_quantitative,
+        n_covar=n_covar,
     )
     if laiobj is not None:
         ancestries = _resolve_ancestries(laiobj)
@@ -727,17 +694,38 @@ def run_admixture_mapping(
     covar_f64: Optional[np.ndarray] = None
     y_resid: Optional[np.ndarray] = None
     q_fwl: Optional[np.ndarray] = None
+    y_centered: Optional[np.ndarray] = None
+    syy_total = 0.0
+    case_idx: Optional[np.ndarray] = None
+    n_cases_const: Optional[int] = None
+    logistic_cov_state = None
     if trait_is_quantitative:
         y_f64 = y_aligned.astype(np.float64, copy=False)
         if covariates_present:
             covar_f64 = covar_aligned.astype(np.float64, copy=False)
             y_resid, q_fwl = _prepare_fwl(y_f64, covar_f64)
+        else:
+            if obs_ct > 0:
+                y_centered = y_f64 - float(np.mean(y_f64))
+                y_centered = y_centered - float(np.mean(y_centered))
+            else:
+                y_centered = y_f64
+            syy_total = float(np.dot(y_centered, y_centered))
     else:
         y_binary = y_aligned.astype(np.int64, copy=False)
         if covariates_present:
             covar_f64 = covar_aligned.astype(np.float64, copy=False)
+            logistic_cov_state = _prepare_logistic_covar_state(y_binary, covar_f64, memory_mib=memory)
+        else:
+            case_idx = np.flatnonzero(y_binary != 0)
+            n_cases_const = int(case_idx.size)
 
-    records: List[Dict[str, object]] = [] if return_results else []
+    col_chunks: Optional[Dict[str, List[np.ndarray]]] = (
+        {col: [] for col in columns_without_adjust if col != "REF"}
+        if return_results
+        else None
+    )
+    total_rows_emitted = 0
     collected_p_values: Optional[List[float]] = [] if adjust else None
     kept_window_counter: Dict[int, int] = {int(code): 0 for code, _ in ancestries}
     removed_hla_windows_total = 0
@@ -786,7 +774,7 @@ def run_admixture_mapping(
                         chrom_int = _chromosome_as_int(chrom)
                         if chrom_int != 6:
                             continue
-                        if (HLA_START <= int(chunk_starts[i]) <= HLA_END) or (HLA_START <= int(chunk_ends[i]) <= HLA_END):
+                        if int(chunk_starts[i]) <= HLA_END and int(chunk_ends[i]) >= HLA_START:
                             keep_mask[i] = False
 
                     removed_hla_windows_total += int((~keep_mask).sum())
@@ -800,13 +788,20 @@ def run_admixture_mapping(
 
                 _enforce_memory_budget(memory, rss_baseline_mb, context="chunk loading")
 
-                haplotype_0 = chunk_lai[:, 0::2]
-                haplotype_1 = chunk_lai[:, 1::2]
+                haplotype_0 = np.ascontiguousarray(chunk_lai[:, 0::2])
+                haplotype_1 = np.ascontiguousarray(chunk_lai[:, 1::2])
                 if np.issubdtype(chunk_lai.dtype, np.unsignedinteger):
                     called_samples = None
                 else:
                     called_mask = known_lai_mask(haplotype_0) & known_lai_mask(haplotype_1)
                     called_samples = None if np.all(called_mask) else called_mask
+
+                h0_cases: Optional[np.ndarray] = None
+                h1_cases: Optional[np.ndarray] = None
+                if not trait_is_quantitative and not covariates_present and called_samples is None and case_idx is not None:
+                    h0_cases = np.ascontiguousarray(haplotype_0[:, case_idx])
+                    h1_cases = np.ascontiguousarray(haplotype_1[:, case_idx])
+
                 n_windows_in_chunk = chunk_lai.shape[0]
                 n_win_processed = n_windows_in_chunk
 
@@ -814,11 +809,15 @@ def run_admixture_mapping(
                     print(f"  Chunk {chunk_index}: {n_windows_in_chunk} windows (total so far: {n_windows_processed_total + n_win_processed:,})", flush=True)
                 chunk_index += 1
                 chunk_chrom_norm = [_normalize_chromosome(chunk_chrom[i]) for i in range(n_windows_in_chunk)]
+                chunk_chrom_arr = np.asarray(chunk_chrom_norm, dtype=object) if col_chunks is not None else None
                 chunk_starts_int = chunk_starts.tolist()
                 chunk_ends_int = chunk_ends.tolist()
+                ref_list = ["N"] * n_windows_in_chunk
 
                 for ancestry_code, ancestry_label in ancestries:
                     ancestry_code_int = int(ancestry_code)
+                    anc_list = [ancestry_label] * n_windows_in_chunk
+                    anc_arr = np.full(n_windows_in_chunk, ancestry_label, dtype=object) if col_chunks is not None else None
 
                     if trait_is_quantitative:
                         if covariates_present:
@@ -835,72 +834,99 @@ def run_admixture_mapping(
                                     dosage_batch,
                                     y_resid,
                                     q_fwl,
-                                    n_covar=n_covar,
                                 )
                                 obs_ct_arr = np.full(n_windows_in_chunk, obs_ct, dtype=np.int64)
+                                df_linear = float(obs_ct - q_fwl.shape[1] - 1)
                             else:
-                                beta_arr, se_arr, t_arr, p_arr, errcode_arr, obs_ct_arr = _fit_linear_with_covariates_complete_cases(
+                                beta_arr, se_arr, t_arr, p_arr, errcode_arr, obs_ct_arr, df_linear = _fit_linear_with_covariates_complete_cases(
                                     dosage_batch,
                                     y_f64,
                                     covar_f64,
                                 )
-                            df_linear: Union[float, np.ndarray] = obs_ct_arr - (2 + n_covar)
                         else:
-                            n_batch, sy_batch, sy2_batch = _compute_linear_stats_from_lai(
+                            assert y_centered is not None
+                            dosage_batch = _compute_dosage_from_lai(
                                 haplotype_0,
                                 haplotype_1,
                                 ancestry_code_int,
-                                y_f64,
                                 called_samples,
                             )
-                            beta_arr, se_arr, t_arr, p_arr, errcode_arr = _fit_linear_batch(
-                                n_batch, sy_batch, sy2_batch,
+                            beta_arr, se_arr, t_arr, p_arr, errcode_arr = _fit_linear_dosage_batch(
+                                dosage_batch, y_centered, syy_total, called_samples=called_samples,
                             )
-                            obs_ct_arr = np.sum(n_batch, axis=1, dtype=np.float64).astype(np.int64)
-                            df_linear = obs_ct_arr - 2
+                            if called_samples is None:
+                                obs_ct_arr = np.full(n_windows_in_chunk, obs_ct, dtype=np.int64)
+                                df_linear = float(obs_ct - 2)
+                            else:
+                                obs_ct_arr = np.count_nonzero(called_samples, axis=1)
+                                df_linear = obs_ct_arr - 2
 
                         if ci is not None:
-                            ci_low_arr = np.full(n_windows_in_chunk, np.nan, dtype=np.float64)
-                            ci_high_arr = np.full(n_windows_in_chunk, np.nan, dtype=np.float64)
-                            for df_value in np.unique(df_linear):
-                                same_df = df_linear == df_value
-                                ci_low_arr[same_df], ci_high_arr[same_df] = _compute_linear_ci_beta(
-                                    beta_arr[same_df],
-                                    se_arr[same_df],
-                                    ci=ci,
-                                    df=float(df_value),
+                            if isinstance(df_linear, float):
+                                ci_low_arr, ci_high_arr = _compute_linear_ci_beta(
+                                    beta_arr, se_arr, ci=ci, df=df_linear,
                                 )
+                            else:
+                                ci_low_arr = np.full(n_windows_in_chunk, np.nan, dtype=np.float64)
+                                ci_high_arr = np.full(n_windows_in_chunk, np.nan, dtype=np.float64)
+                                for df_value in np.unique(df_linear):
+                                    same_df = df_linear == df_value
+                                    ci_low_arr[same_df], ci_high_arr[same_df] = _compute_linear_ci_beta(
+                                        beta_arr[same_df],
+                                        se_arr[same_df],
+                                        ci=ci,
+                                        df=float(df_value),
+                                    )
                         else:
                             ci_low_arr = ci_high_arr = None
 
                         current_index = kept_window_counter[ancestry_code_int]
-                        rows_buf: List[List[object]] = []
-                        for i in range(n_windows_in_chunk):
-                            row_values = [
-                                chunk_chrom_norm[i],
-                                chunk_starts_int[i],
-                                chunk_ends_int[i],
-                                f"w{current_index + i + 1}_{ancestry_label}",
-                                "N",
-                                ancestry_label,
-                                ancestry_label,
-                                ancestry_label,
-                                "LINEAR",
-                                int(obs_ct_arr[i]),
-                                beta_arr[i],
-                                se_arr[i],
-                                t_arr[i],
-                                p_arr[i],
-                            ]
+                        win_ids = [f"w{current_index + i + 1}_{ancestry_label}" for i in range(n_windows_in_chunk)]
+                        test_list = ["LINEAR"] * n_windows_in_chunk
+                        obs_list = obs_ct_arr.tolist()
+                        b_list = beta_arr.tolist()
+                        se_list = se_arr.tolist()
+                        t_list = t_arr.tolist()
+                        p_list = p_arr.tolist()
+                        err_list = errcode_arr.tolist()
+                        if ci is not None and ci_low_arr is not None and ci_high_arr is not None:
+                            writer.writerows(
+                                zip(
+                                    chunk_chrom_norm, chunk_starts_int, chunk_ends_int, win_ids,
+                                    ref_list, anc_list, anc_list, anc_list, test_list, obs_list,
+                                    b_list, se_list, t_list, p_list,
+                                    ci_low_arr.tolist(), ci_high_arr.tolist(), err_list,
+                                )
+                            )
+                        else:
+                            writer.writerows(
+                                zip(
+                                    chunk_chrom_norm, chunk_starts_int, chunk_ends_int, win_ids,
+                                    ref_list, anc_list, anc_list, anc_list, test_list, obs_list,
+                                    b_list, se_list, t_list, p_list, err_list,
+                                )
+                            )
+
+                        if col_chunks is not None:
+                            assert chunk_chrom_arr is not None and anc_arr is not None
+                            col_chunks["#CHROM"].append(chunk_chrom_arr)
+                            col_chunks["POS"].append(chunk_starts)
+                            col_chunks["END"].append(chunk_ends)
+                            col_chunks["ID"].append(np.asarray(win_ids, dtype=object))
+                            col_chunks["ALT"].append(anc_arr)
+                            col_chunks["A1"].append(anc_arr)
+                            col_chunks["ANCESTRY"].append(anc_arr)
+                            col_chunks["OBS_CT"].append(obs_ct_arr)
+                            col_chunks["BETA"].append(beta_arr)
+                            col_chunks["SE"].append(se_arr)
+                            col_chunks["T_STAT"].append(t_arr)
+                            col_chunks["P"].append(p_arr)
                             if ci is not None and ci_low_arr is not None and ci_high_arr is not None:
-                                row_values.extend([ci_low_arr[i], ci_high_arr[i]])
-                            row_values.append(errcode_arr[i])
-                            rows_buf.append(row_values)
-                            if return_results:
-                                records.append(dict(zip(columns_without_adjust, row_values)))
-                            if collected_p_values is not None:
-                                collected_p_values.append(float(p_arr[i]))
-                        writer.writerows(rows_buf)
+                                col_chunks[ci_cols[0]].append(ci_low_arr)
+                                col_chunks[ci_cols[1]].append(ci_high_arr)
+                            col_chunks["ERRCODE"].append(errcode_arr)
+                        if collected_p_values is not None:
+                            collected_p_values.extend(p_list)
                     else:
                         if covariates_present:
                             if covar_f64 is None:
@@ -916,6 +942,7 @@ def run_admixture_mapping(
                                     dosage_batch,
                                     y_binary,
                                     covar_f64,
+                                    precomputed=logistic_cov_state,
                                 )
                                 obs_ct_arr = np.full(n_windows_in_chunk, obs_ct, dtype=np.int64)
                             else:
@@ -923,6 +950,7 @@ def run_admixture_mapping(
                                     dosage_batch,
                                     y_binary,
                                     covar_f64,
+                                    memory_mib=memory,
                                 )
                         else:
                             n_counts_batch, c_counts_batch = _compute_group_counts_from_lai(
@@ -931,6 +959,9 @@ def run_admixture_mapping(
                                 ancestry_code_int,
                                 y_binary,
                                 called_samples,
+                                h0_cases=h0_cases,
+                                h1_cases=h1_cases,
+                                n_cases_const=n_cases_const,
                             )
                             beta_arr, se_arr, z_arr, p_arr, test_arr, errcode_arr = _fit_logistic_batch(
                                 n_counts_batch, c_counts_batch,
@@ -943,36 +974,58 @@ def run_admixture_mapping(
                             ci_low_arr = ci_high_arr = None
 
                         current_index = kept_window_counter[ancestry_code_int]
-                        rows_buf = []
-                        for i in range(n_windows_in_chunk):
-                            row_values = [
-                                chunk_chrom_norm[i],
-                                chunk_starts_int[i],
-                                chunk_ends_int[i],
-                                f"w{current_index + i + 1}_{ancestry_label}",
-                                "N",
-                                ancestry_label,
-                                ancestry_label,
-                                ancestry_label,
-                                test_arr[i],
-                                int(obs_ct_arr[i]),
-                                beta_arr[i],
-                                or_arr[i],
-                                se_arr[i],
-                                z_arr[i],
-                                p_arr[i],
-                            ]
+                        win_ids = [f"w{current_index + i + 1}_{ancestry_label}" for i in range(n_windows_in_chunk)]
+                        test_list = test_arr.tolist()
+                        obs_list = obs_ct_arr.tolist()
+                        b_list = beta_arr.tolist()
+                        or_list = or_arr.tolist()
+                        se_list = se_arr.tolist()
+                        z_list = z_arr.tolist()
+                        p_list = p_arr.tolist()
+                        err_list = errcode_arr.tolist()
+                        if ci is not None and ci_low_arr is not None and ci_high_arr is not None:
+                            writer.writerows(
+                                zip(
+                                    chunk_chrom_norm, chunk_starts_int, chunk_ends_int, win_ids,
+                                    ref_list, anc_list, anc_list, anc_list, test_list, obs_list,
+                                    b_list, or_list, se_list, z_list, p_list,
+                                    ci_low_arr.tolist(), ci_high_arr.tolist(), err_list,
+                                )
+                            )
+                        else:
+                            writer.writerows(
+                                zip(
+                                    chunk_chrom_norm, chunk_starts_int, chunk_ends_int, win_ids,
+                                    ref_list, anc_list, anc_list, anc_list, test_list, obs_list,
+                                    b_list, or_list, se_list, z_list, p_list, err_list,
+                                )
+                            )
+
+                        if col_chunks is not None:
+                            assert chunk_chrom_arr is not None and anc_arr is not None
+                            col_chunks["#CHROM"].append(chunk_chrom_arr)
+                            col_chunks["POS"].append(chunk_starts)
+                            col_chunks["END"].append(chunk_ends)
+                            col_chunks["ID"].append(np.asarray(win_ids, dtype=object))
+                            col_chunks["ALT"].append(anc_arr)
+                            col_chunks["A1"].append(anc_arr)
+                            col_chunks["ANCESTRY"].append(anc_arr)
+                            col_chunks["TEST"].append(test_arr)
+                            col_chunks["OBS_CT"].append(obs_ct_arr)
+                            col_chunks["BETA"].append(beta_arr)
+                            col_chunks["OR"].append(or_arr)
+                            col_chunks["LOG(OR)_SE"].append(se_arr)
+                            col_chunks["Z_STAT"].append(z_arr)
+                            col_chunks["P"].append(p_arr)
                             if ci is not None and ci_low_arr is not None and ci_high_arr is not None:
-                                row_values.extend([ci_low_arr[i], ci_high_arr[i]])
-                            row_values.append(errcode_arr[i])
-                            rows_buf.append(row_values)
-                            if return_results:
-                                records.append(dict(zip(columns_without_adjust, row_values)))
-                            if collected_p_values is not None:
-                                collected_p_values.append(float(p_arr[i]))
-                        writer.writerows(rows_buf)
+                                col_chunks[ci_cols[0]].append(ci_low_arr)
+                                col_chunks[ci_cols[1]].append(ci_high_arr)
+                            col_chunks["ERRCODE"].append(errcode_arr)
+                        if collected_p_values is not None:
+                            collected_p_values.extend(p_list)
 
                     kept_window_counter[ancestry_code_int] = current_index + n_windows_in_chunk
+                    total_rows_emitted += n_windows_in_chunk
                     _enforce_memory_budget(memory, rss_baseline_mb, context=f"ancestry {ancestry_label}")
 
                 n_windows_processed_total += n_win_processed
@@ -989,23 +1042,34 @@ def run_admixture_mapping(
     if not keep_hla:
         log.info("Removed %s HLA windows.", removed_hla_windows_total)
 
+    if return_results and col_chunks is not None and total_rows_emitted > 0:
+        df_dict: Dict[str, object] = {}
+        for col in columns_without_adjust:
+            if col == "#CHROM":
+                df_dict[col] = _finalize_chrom_column(col_chunks[col])
+            elif col == "REF":
+                df_dict[col] = np.full(total_rows_emitted, "N", dtype=object)
+            elif col == "TEST" and trait_is_quantitative:
+                df_dict[col] = np.full(total_rows_emitted, "LINEAR", dtype=object)
+            else:
+                df_dict[col] = np.concatenate(col_chunks[col])
+        results = pd.DataFrame(df_dict)
+    else:
+        results = pd.DataFrame(columns=final_columns)
+
     if adjust:
         if collected_p_values is None:
             raise ValueError("Internal error: adjusted p-values requested but collection is unavailable.")
         _apply_multiple_testing_adjustment(output_file, collected_p_values)
-        if return_results and records:
+        if return_results and len(results) > 0:
             bonf_arr, fdr_arr = _compute_multiple_testing_adjustments(
                 np.asarray(collected_p_values, dtype=np.float64)
             )
-            for rec, bonf_val, fdr_val in zip(records, bonf_arr.tolist(), fdr_arr.tolist()):
-                rec["BONF"] = bonf_val
-                rec["FDR_BH"] = fdr_val
+            results["BONF"] = bonf_arr
+            results["FDR_BH"] = fdr_arr
 
     if return_results:
-        results = pd.DataFrame.from_records(records)
         results = results.reindex(columns=final_columns)
-    else:
-        results = pd.DataFrame(columns=final_columns)
     log.info("Admixture mapping results written to %s", output_file)
     return results
 

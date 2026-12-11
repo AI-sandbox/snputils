@@ -28,24 +28,32 @@ class MultiPhenReader(PhenotypeBaseReader):
         file_extension = _format_suffix(self.file)
         log.info("Reading '%s' file from '%s'...", file_extension, self.file)
 
+        id_dtype = {"IID": str, "#IID": str, "iid": str, "#iid": str, "FID": str, "#FID": str, "fid": str, "#fid": str}
         if file_extension == ".xlsx":
             if self.file.suffix.lower() in _COMPRESSION_SUFFIXES:
                 raise ValueError("Outer gzip/Zstandard compression is not supported for .xlsx files.")
-            return pd.read_excel(self.file, header=header, index_col=None)
+            return pd.read_excel(self.file, header=header, index_col=None, dtype=id_dtype)
         if file_extension == ".csv":
-            return pd.read_csv(self.file, sep=sep, header=header)
+            with _open_text(self.file) as handle:
+                return pd.read_csv(handle, sep=sep, header=header, dtype=id_dtype)
         if file_extension in [".map", ".smap"]:
-            return pd.read_csv(self.file, sep=sep, header=header)
+            with _open_text(self.file) as handle:
+                return pd.read_csv(handle, sep=sep, header=header, dtype=id_dtype)
         if file_extension == ".tsv":
-            return pd.read_csv(self.file, sep="\t", header=header)
+            with _open_text(self.file) as handle:
+                return pd.read_csv(handle, sep="\t", header=header, dtype=id_dtype)
         if file_extension in [".txt", ".phe", ".pheno"]:
-            return pd.read_csv(self.file, sep=r"\s+", header=header)
+            with _open_text(self.file) as handle:
+                return pd.read_csv(handle, sep=r"\s+", header=header, dtype=id_dtype)
         if file_extension == ".phen":
             with _open_text(self.file) as handle:
                 contents = [line.split() for line in handle if line.strip()]
             if len(contents) < 2:
                 raise ValueError("Empty phenotype file.")
-            return pd.DataFrame(contents[1:], columns=["IID", "PHENO"])
+            header_cols = contents[0]
+            if any(len(row) != len(header_cols) for row in contents[1:]):
+                raise ValueError("Inconsistent column counts in .phen file.")
+            return pd.DataFrame(contents[1:], columns=header_cols)
         raise ValueError(
             f"Unsupported file extension {file_extension}. Supported extensions: {SUPPORTED_EXTENSIONS}."
         )
@@ -93,10 +101,14 @@ class MultiPhenReader(PhenotypeBaseReader):
             )
 
         iid_col = columns[iid_idx]
-        phenotype_candidates = columns[iid_idx + 1 :]
+        phenotype_candidates = [
+            col
+            for idx, (col, norm) in enumerate(zip(columns, normalized_columns))
+            if idx != iid_idx and norm != "FID"
+        ]
         if not phenotype_candidates:
             raise ValueError(
-                "Phenotype file must include at least one phenotype column after IID."
+                "Phenotype file must include at least one phenotype column."
             )
 
         out_df = phen_df.loc[:, [iid_col] + phenotype_candidates].copy()

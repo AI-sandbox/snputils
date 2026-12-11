@@ -10,6 +10,17 @@ import operator
 
 import numpy as np
 import polars as pl
+
+try:
+    from snputils.snp.io.read._vcf import decode_phased_rows
+except ImportError:
+    decode_phased_rows = None
+
+try:
+    from snputils.snp.io.read._vcf import decode_dosage_rows
+except ImportError:
+    decode_dosage_rows = None
+
 from snputils._utils.genotypes import (
     ExplicitGenotypeMode,
     GenotypeMode,
@@ -55,7 +66,7 @@ def _normalized_non_diploid_chromosome(chrom: Any) -> Optional[str]:
         value = value[3:]
     elif value.startswith("chm"):
         value = value[3:]
-    if value in {"x", "y", "m", "mt", "mitochondria", "mitochondrial", "mitochondrion"}:
+    if value in {"x", "y", "xy", "par1", "par2", "m", "mt", "mitochondria", "mitochondrial", "mitochondrion", "23", "24", "25", "26"}:
         return value
     return None
 
@@ -685,6 +696,41 @@ def _complete_biallelic_pairs(sample_bytes: bytes, fmt: bytes, delimiter: bytes,
     ], dtype=np.int8)
 
 
+# In dosage buffers, a missing second slot differs from an explicit missing allele.
+_VECTOR_END = -2
+
+
+def _vcf_dosage(
+    first: np.ndarray, second: np.ndarray, non_diploid: Optional[Union[bool, np.ndarray]],
+) -> np.ndarray:
+    dosage = sum_diploid_alleles(first, second, missing_as_haploid=non_diploid)
+    if non_diploid is not None:
+        haploid = (second == _VECTOR_END) & np.asarray(non_diploid)[..., None] & (first >= 0)
+        # Carry called haploid REF/ALT as -2/-3 until the SNPObject is constructed.
+        dosage[haploid] = -2 - first[haploid]
+    return dosage
+
+
+def _unpack_vcf_ploidy(genotypes: np.ndarray) -> Optional[np.ndarray]:
+    """Restore ALT copy counts or haploid padding in place and return ploidy for mixed-ploidy reads."""
+    if genotypes.ndim == 2:
+        if genotypes.min(initial=0) >= -1:
+            return None
+        haploid = genotypes < -1
+        genotypes[haploid] = -2 - genotypes[haploid]
+        return np.where(haploid, np.uint8(1), np.uint8(2))
+    if genotypes.ndim == 3 and genotypes.shape[2] == 2:
+        second = genotypes[..., 1]
+        if second.min(initial=0) >= -1:
+            return None
+        haploid = second == _VECTOR_END
+        if not np.any(haploid):
+            return None
+        second[haploid] = -1
+        return np.where(haploid, np.uint8(1), np.uint8(2))
+    return None
+
+
 def _parse_gt_sample_bytes(
     sample_bytes: bytes,
     *,
@@ -728,7 +774,7 @@ def _parse_gt_sample_bytes(
         )
         first, second = genotype.T
     if return_dosage:
-        return sum_diploid_alleles(first, second, missing_as_haploid=non_diploid_chromosome)
+        return _vcf_dosage(first, second, non_diploid_chromosome)
     return np.stack((first, second), axis=-1)
 
 
@@ -767,10 +813,12 @@ def _parse_gt_token(value: Union[str, bytes], *, require_phase: bool) -> tuple[i
             raise ValueError(_UNPHASED_VCF_PHASED_ERROR)
         gt = gt.replace("/", "|")
     # VCF 4.4 allows an explicit phase indicator before the first allele.
-    first, _, second = gt.removeprefix("|").partition("|")
+    first, separator, second = gt.removeprefix("|").partition("|")
     missing = ("", ".", "-", "-1")
     first_allele = -1 if first in missing else int(first)
     second_allele = -1 if second in missing else int(second)
+    if not separator:
+        second_allele = _VECTOR_END
     return first_allele, second_allele
 
 
@@ -819,7 +867,9 @@ def _parse_gt_sample_matrix(
         if not return_dosage:
             _raise_if_unphased_vcf_gt_separator(fixed[:, :, 1])
         genotype[simple, :, 0] = _ascii_gt_to_int(fixed[:, :, 0])
-        genotype[simple, :, 1] = np.where(haploid[simple], -1, _ascii_gt_to_int(fixed[:, :, 2]))
+        genotype[simple, :, 1] = np.where(
+            haploid[simple], _VECTOR_END, _ascii_gt_to_int(fixed[:, :, 2])
+        )
     for row in np.flatnonzero(~simple):
         calls = _parse_gt_row(
             sample_values[row], _format_gt_index(format_values[row]), require_phase=not return_dosage,
@@ -828,8 +878,8 @@ def _parse_gt_sample_matrix(
             genotype = genotype.astype(calls.dtype)
         genotype[row] = calls
     if return_dosage:
-        return sum_diploid_alleles(
-            genotype[:, :, 0], genotype[:, :, 1], missing_as_haploid=non_diploid_chromosomes,
+        return _vcf_dosage(
+            genotype[:, :, 0], genotype[:, :, 1], non_diploid_chromosomes,
         )
     return genotype
 
@@ -854,7 +904,7 @@ def _decode_gt_fields(
     first_bytes = raw[np.minimum(starts, last)]
     first = _ascii_gt_to_int(first_bytes)
     second = _ascii_gt_to_int(raw[last])
-    second[~diploid] = -1
+    second[~diploid] = _VECTOR_END
     # Single-byte haploids are complete. Parse complex GT tokens individually.
     haploid = (widths == 1) & _single_allele_byte(first_bytes)
     for idx in zip(*np.nonzero(~(diploid | haploid))):
@@ -883,6 +933,24 @@ def _sample_field_bounds(
     return starts, ends
 
 
+_GT_CALLS_PER_BATCH = 131_072
+# Scanning all tabs in NumPy is faster than nine bytes.find calls per row
+# at moderate widths. On wide, full blocks the prefix scan avoids indexing
+# thousands of sample delimiters per row.
+_PHASED_PREFIX_MIN_SAMPLES = 1_536
+_PHASED_PREFIX_MIN_CALLS = 131_072
+
+
+def _try_decode_fixed_gt(
+    raw: np.ndarray, tabs: np.ndarray, ends: np.ndarray, out: np.ndarray, decode_rows,
+) -> bool:
+    """Decode a full set of fixed-width sample fields."""
+    if not np.all(ends - tabs[:, 8] == 4 * out.shape[1]):
+        return False
+    starts = np.ascontiguousarray(tabs[:, 8] + 1, dtype=np.int64)
+    return decode_rows(raw, starts, out)
+
+
 def _write_gt_block(
     raw: np.ndarray,
     tabs: np.ndarray,
@@ -897,16 +965,26 @@ def _write_gt_block(
     if not _field_matches_value(raw, tabs[:, 7] + 1, tabs[:, 8], "GT"):
         raise ValueError("The block fast path requires GT-only sample fields.")
 
-    # Bound the temporary arrays even for blocks containing millions of calls.
-    rows_per_batch = max(1, 131_072 // sample_idxs.size)
+    # Check independent batches so one irregular call only forces general
+    # decoding for its batch. The general parser overwrites partial output.
+    decode_rows = decode_dosage_rows if return_dosage else decode_phased_rows
+    fixed_gt = (
+        decode_rows is not None and non_diploid_chromosomes is None
+        and sample_idxs.size == n_samples and np.array_equal(sample_idxs, np.arange(n_samples))
+    )
+    rows_per_batch = max(1, _GT_CALLS_PER_BATCH // sample_idxs.size)
     for lo in range(0, len(ends), rows_per_batch):
         hi = min(lo + rows_per_batch, len(ends))
+        target = slice(offset + lo, offset + hi)
+        if fixed_gt and out.dtype == np.int8 and _try_decode_fixed_gt(
+            raw, tabs[lo:hi], ends[lo:hi], out[target], decode_rows,
+        ):
+            continue
         starts, field_ends = _sample_field_bounds(tabs[lo:hi], ends[lo:hi], n_samples, sample_idxs)
         first, second = _decode_gt_fields(raw, starts, field_ends, require_phase=not return_dosage)
-        target = slice(offset + lo, offset + hi)
         if return_dosage:
             non_diploid = None if non_diploid_chromosomes is None else non_diploid_chromosomes[lo:hi]
-            out[target] = sum_diploid_alleles(first, second, missing_as_haploid=non_diploid)
+            out[target] = _vcf_dosage(first, second, non_diploid)
         else:
             if first.itemsize > out.itemsize:
                 out = _widen_gt_buffer(out, first.dtype, offset + lo)
@@ -987,8 +1065,10 @@ class VCFReader(SNPBaseReader):
             if "FILTER" in arrays
             else np.array([])
         )
+        ploidy = _unpack_vcf_ploidy(genotypes)
         return SNPObject(
             genotypes=genotypes,
+            calldata_ploidy=ploidy,
             samples=np.asarray(sample_columns),
             variants_ref=arrays.get("REF", np.array([])),
             variants_alt=arrays.get("ALT", np.array([])),
@@ -1718,7 +1798,14 @@ class VCFReader(SNPBaseReader):
 
             row = 0
             remainder = first_line
-            # Wide blocks need a tab offset for every sample field.
+            # For wide, unfiltered phased reads the native decoder checks each
+            # sample delimiter itself. Only the metadata tab offsets are needed.
+            try_phased_tail = (
+                n_samples_total >= _PHASED_PREFIX_MIN_SAMPLES and n_selected == n_samples_total
+                and not return_dosage and region_filter is None and decode_phased_rows is not None
+                and np.array_equal(sample_idxs, np.arange(n_samples_total))
+            )
+            # Bound the tab index for blocks that need the general decoder.
             block_size = (1 if n_samples_total > 128 else 8) * 1024 * 1024
 
             while True:
@@ -1752,9 +1839,27 @@ class VCFReader(SNPBaseReader):
                     if region_filter is None and row + height > n_records:
                         raise ValueError("VCF contains more records than counted.")
 
+                    tabs = None
+                    decoded = False
                     if n_samples_total > 128 and not n_selected:
                         tabs = _first_tabs_by_line(block, line_starts, 9)
-                    else:
+                    elif try_phased_tail and genotypes.dtype == np.int8 and height * n_selected > _PHASED_PREFIX_MIN_CALLS:
+                        try:
+                            prefix = _first_tabs_by_line(block, line_starts, 9)
+                        except ValueError:
+                            pass  # The full parser handles malformed column counts.
+                        else:
+                            if _field_matches_value(raw, prefix[:, 7] + 1, prefix[:, 8], "GT"):
+                                decoded = _try_decode_fixed_gt(
+                                    raw, prefix, content_ends, genotypes[lo:lo + height], decode_phased_rows,
+                                )
+                                if decoded:
+                                    tabs = prefix
+                        # Mixed layouts need per-sample offsets. Use those and
+                        # keep decoding fixed-width batches in the general path.
+                        if not decoded:
+                            try_phased_tail = False
+                    if tabs is None:
                         tabs = np.flatnonzero(raw == ord("\t"))
                         if tabs.size != height * tabs_per_record:
                             raise ValueError("VCF records do not all have the expected number of tab-delimited columns.")
@@ -1787,7 +1892,7 @@ class VCFReader(SNPBaseReader):
                             tabs[:, 4],
                         )
 
-                    if n_selected:
+                    if n_selected and not decoded:
                         non_diploid_chromosomes = (
                             _non_diploid_chromosome_mask_or_none(
                                 _decode_fields(raw, line_starts, tabs[:, 0])
@@ -2059,7 +2164,8 @@ class VCFReader(SNPBaseReader):
                 Optional hint for chromosome-specific dosage conversion. Use "autosomal" when
                 all selected variants should be treated as ordinary diploid/autosomal; this
                 skips non-diploid chromosome checks and can be faster. The default None/"auto"
-                preserves existing behavior.
+                stores called haploid genotypes on X, Y and mitochondrial contigs as
+                allele copy counts with per-call ploidy in dosage mode.
             separator: Optional column separator. If omitted, the separator is
                 detected from the VCF header. Tab-delimited files use optimized
                 byte parsers when possible; other separators use the pandas
@@ -2246,7 +2352,8 @@ class VCFReader(SNPBaseReader):
             Optional hint for chromosome-specific dosage conversion. Use "autosomal" when
             all selected variants should be treated as ordinary diploid/autosomal; this
             skips non-diploid chromosome checks and can be faster. The default None/"auto"
-            preserves existing behavior.
+            stores called haploid genotypes on X, Y and mitochondrial contigs as
+            allele copy counts with per-call ploidy in dosage mode.
         threads: Number of native GT decoder threads used for each chunk. Values
             above one require GT-only sample fields; dosage also requires
             ``chromosome_ploidy="autosomal"``.
@@ -2523,11 +2630,15 @@ def _extract_columns(names: List[str], fields: List[str], exclude_fields: List[s
     if samples is not None:
         if len(samples) == 0:
             sample_columns = []
-        elif type(samples[0]) is int:
+        elif isinstance(samples[0], (int, np.integer)):
             sample_columns = list(np.array(sample_columns)[samples])
         else:
-            selected_samples = set(samples)
-            sample_columns = [col for col in sample_columns if col in selected_samples]
+            available_samples = set(sample_columns)
+            requested_samples = [str(col) for col in samples]
+            missing = [col for col in requested_samples if col not in available_samples]
+            if missing:
+                raise ValueError(f"The following specified samples were not found: {missing}")
+            sample_columns = requested_samples
 
     # Create a dictionary mapping column names to their indices
     column_idx_map = {name: index for index, name in enumerate(names)}
@@ -2597,7 +2708,8 @@ class VCFReaderPolars(SNPBaseReader):
         pairs = gt.select(token.str.strip_prefix("|").str.splitn("|", 2))
         alleles = []
         for field in ("field_0", "field_1"):
-            values = pl.all().struct.field(field).replace([".", "-", ""], "-1").fill_null("-1")
+            padding = str(_VECTOR_END) if field == "field_1" else "-1"
+            values = pl.all().struct.field(field).replace([".", "-", ""], "-1").fill_null(padding)
             try:
                 allele = pairs.select(values.cast(pl.Int8).name.keep()).to_numpy()
             except pl.exceptions.InvalidOperationError:
@@ -2606,10 +2718,8 @@ class VCFReaderPolars(SNPBaseReader):
             alleles.append(allele)
         genotypes = np.stack(alleles, axis=2)
         if return_dosage:
-            genotypes = sum_diploid_alleles(
-                genotypes[:, :, 0],
-                genotypes[:, :, 1],
-                missing_as_haploid=non_diploid_chromosomes,
+            genotypes = _vcf_dosage(
+                genotypes[:, :, 0], genotypes[:, :, 1], non_diploid_chromosomes,
             )
 
         return genotypes
@@ -2647,8 +2757,10 @@ class VCFReaderPolars(SNPBaseReader):
             non_diploid_chromosomes=non_diploid_chromosomes,
         )
 
+        ploidy = _unpack_vcf_ploidy(genotypes)
         return SNPObject(
             genotypes=genotypes,
+            calldata_ploidy=ploidy,
             samples=np.asarray(sample_columns),
             variants_ref=vcf["REF"].to_numpy() if "REF" in field_columns else np.array([]),
             variants_alt=vcf["ALT"].to_numpy() if "ALT" in field_columns else np.array([]),
@@ -2705,7 +2817,8 @@ class VCFReaderPolars(SNPBaseReader):
                 Optional hint for chromosome-specific dosage conversion. Use "autosomal" when
                 all selected variants should be treated as ordinary diploid/autosomal; this
                 skips non-diploid chromosome checks and can be faster. The default None/"auto"
-                preserves existing behavior.
+                stores called haploid genotypes on X, Y and mitochondrial contigs as
+                allele copy counts with per-call ploidy in dosage mode.
             separator: Separator used in the pvar file. If None, the separator is automatically detected.
                 If the automatic detection fails, please specify the separator manually.
             threads: Number of CSV parser threads on Polars 1.x. None lets Polars
@@ -2874,7 +2987,8 @@ class VCFReaderPolars(SNPBaseReader):
             Optional hint for chromosome-specific dosage conversion. Use "autosomal" when
             all selected variants should be treated as ordinary diploid/autosomal; this
             skips non-diploid chromosome checks and can be faster. The default None/"auto"
-            preserves existing behavior.
+            stores called haploid genotypes on X, Y and mitochondrial contigs as
+            allele copy counts with per-call ploidy in dosage mode.
         """
         genotype_mode = normalize_genotype_mode(genotype_mode, allow_auto=False)
         return_dosage = genotype_mode == "dosage"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 from collections.abc import Mapping
+from decimal import Decimal, InvalidOperation
 import logging
 import operator
 from pathlib import Path
@@ -30,6 +31,51 @@ def _is_missing_variant_id(value: Any) -> bool:
     if isinstance(value, (float, np.floating)) and np.isnan(value):
         return True
     return str(value).strip() in {"", "."}
+
+
+def _flipped_variant_info(info, dropped):
+    """Reorient standard biallelic fields, preserving their original cohort."""
+    if isinstance(info, bytes):
+        info = info.decode()
+    if isinstance(info, Mapping):
+        fields = dict(info)
+    elif info is None or str(info) in {"", "."}:
+        return info
+    else:
+        fields = {}
+        for item in str(info).split(";"):
+            key, sep, value = item.partition("=")
+            fields[key] = value if sep else None
+
+    result = {}
+    for key, value in fields.items():
+        if key in {"AN", "DP", "NS", "DB", "H2", "H3", "1000G", "R2", "DR2"}:
+            result[key] = value
+        elif key in {"AC", "AF"}:
+            if isinstance(value, str) and value == ".":
+                result[key] = "."
+                continue
+            try:
+                if key == "AC":
+                    count, total = int(value), int(fields["AN"])
+                    if 0 <= count <= total:
+                        result[key] = total - count
+                        continue
+                else:
+                    frequency = Decimal(str(value))
+                    if frequency.is_finite() and 0 <= frequency <= 1:
+                        result[key] = str(1 - frequency)
+                        continue
+            except (TypeError, ValueError, KeyError, InvalidOperation):
+                pass
+            dropped.add(key)
+        else:
+            # SNPObject has no INFO header schema to reorient custom annotations.
+            dropped.add(key)
+
+    if isinstance(info, Mapping):
+        return result
+    return ";".join(key if value is None else f"{key}={value}" for key, value in result.items()) or "."
 
 
 def _paired_common_indices(
@@ -358,13 +404,18 @@ class SNPObject:
         self.__calldata_gp = calldata_gp
         if calldata_ploidy is not None:
             calldata_ploidy = np.asarray(calldata_ploidy)
-            if genotypes is None or calldata_ploidy.ndim != 2 or calldata_ploidy.shape != genotypes.shape:
-                raise ValueError("calldata_ploidy must match the shape of the 2D genotype dosages.")
+            if (
+                genotypes is None
+                or np.asarray(genotypes).ndim not in (2, 3)
+                or calldata_ploidy.ndim != 2
+                or calldata_ploidy.shape != np.asarray(genotypes).shape[:2]
+            ):
+                raise ValueError("calldata_ploidy must match the (n_snps, n_samples) shape of `genotypes`.")
             if calldata_ploidy.dtype.kind not in "ui" or np.any((calldata_ploidy < 0) | (calldata_ploidy > 63)):
                 raise ValueError("calldata_ploidy must contain integer copy counts between 0 and 63.")
             self.calldata_ploidy = calldata_ploidy
         self.__ancestry_map = ancestry_map
-        self.__sample_fid = None if sample_fid is None else np.asarray(sample_fid)
+        self.__sample_fid = None if sample_fid is None else np.asanyarray(sample_fid)
         self.__sample_sex = None if sample_sex is None else np.asarray(sample_sex)
 
         self._sanity_check()
@@ -480,7 +531,7 @@ class SNPObject:
         """
         Update `samples`.
         """
-        self.__samples = np.asarray(x)
+        self.__samples = np.asanyarray(x)
         if (
             self.__sample_fid is not None
             and self.__samples is not None
@@ -509,7 +560,7 @@ class SNPObject:
 
     @sample_fid.setter
     def sample_fid(self, x: Optional[Union[List, np.ndarray]]):
-        self.__sample_fid = None if x is None else np.asarray(x)
+        self.__sample_fid = None if x is None else np.asanyarray(x)
         if self.__sample_fid is not None and self.__samples is not None:
             if len(self.__sample_fid) != len(self.__samples):
                 raise ValueError(
@@ -900,6 +951,63 @@ class SNPObject:
         """
         return [attr.replace('_SNPObject__', '') for attr in vars(self)]
 
+    def _non_diploid_variant_mask(self, n_snps: int) -> Optional[np.ndarray]:
+        if self.variants_chrom is None:
+            return None
+        chroms = np.asarray(self.variants_chrom)
+        if chroms.ndim != 1 or chroms.shape[0] != n_snps:
+            return None
+        non_diploid_names = {
+            "x", "y", "xy", "par1", "par2", "m", "mt",
+            "mitochondria", "mitochondrial", "mitochondrion",
+            "23", "24", "25", "26",
+        }
+        mask = np.empty(n_snps, dtype=bool)
+        for idx, chrom in enumerate(chroms):
+            value = str(chrom).strip().lower()
+            if value.startswith("chrom"):
+                value = value[5:]
+            elif value.startswith("chr"):
+                value = value[3:]
+            elif value.startswith("chm"):
+                value = value[3:]
+            mask[idx] = value in non_diploid_names
+        return mask if np.any(mask) else None
+
+    def _hardcall_dosage_and_ploidy(self) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        if self.genotypes is None:
+            raise ValueError("SNPObject requires either `calldata_gp` or `genotypes` to compute dosage.")
+        gt = np.asarray(self.genotypes)
+        if gt.ndim not in (2, 3):
+            raise ValueError("`genotypes` must be a 2D dosage or 3D allele-call array.")
+        validate_biallelic_hard_calls(
+            gt if gt.ndim == 3 else np.empty(0, dtype=np.int8), alternate_alleles=self.variants_alt
+        )
+        ploidy = self.calldata_ploidy
+        if gt.ndim == 2:
+            dosage = gt.astype(np.float32, copy=True)
+        else:
+            gt_num = gt.astype(np.uint8) if gt.dtype == bool else gt
+            dosage = sum_diploid_genotypes(gt_num, dtype=np.float32, missing_value=-1.0)
+            if gt_num.shape[2] == 2 and ploidy is not None:
+                first = gt_num[..., 0]
+                second = gt_num[..., 1]
+                if gt_num.dtype.kind in "biu":
+                    if np.any((ploidy == 1) & (second >= 0)):
+                        raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+                    haploid = (ploidy == 1) & (first >= 0) & (second < 0)
+                else:
+                    if np.any((ploidy == 1) & np.isfinite(second) & (second >= 0)):
+                        raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+                    haploid = (
+                        (ploidy == 1)
+                        & np.isfinite(first) & (first >= 0)
+                        & (~np.isfinite(second) | (second < 0))
+                    )
+                if np.any(haploid):
+                    dosage[haploid] = first[haploid].astype(np.float32)
+        return dosage, ploidy
+
     def dosage(self, allele: Union[str, int] = "ALT") -> np.ndarray:
         """
         Return expected allele dosages as a 2D ``(n_snps, n_samples)`` array.
@@ -912,29 +1020,23 @@ class SNPObject:
         rejected because a single dosage value cannot identify the counted ALT allele.
 
         Args:
-            allele: Allele to dosage. Currently only ``"ALT"`` or ``1`` is
-                supported for BGEN probability data.
+            allele: Count ALT (1) or REF (0). Missing calls retain their missing value.
 
         Returns:
             A float32 dosage matrix.
         """
+        selector = allele.upper() if isinstance(allele, str) else allele
+        if selector not in ("REF", "ALT", 0, 1):
+            raise ValueError("allele must be REF, ALT, 0, or 1.")
+        reference = selector in ("REF", 0)
         if self.calldata_gp is not None:
-            return self._bgen_alt_dosage(allele=allele)
+            dosage, ploidy = self._bgen_alt_dosage(with_ploidy=reference)
+        else:
+            dosage, ploidy = self._hardcall_dosage_and_ploidy()
 
-        if self.genotypes is None:
-            raise ValueError("SNPObject requires either `calldata_gp` or `genotypes` to compute dosage.")
-
-        gt = np.asarray(self.genotypes)
-        validate_biallelic_hard_calls(
-            np.empty(0, dtype=np.int8),
-            alternate_alleles=self.variants_alt,
-        )
-        if gt.ndim == 2:
-            return gt.astype(np.float32, copy=True)
-        if gt.ndim == 3:
-            validate_biallelic_hard_calls(gt)
-            return sum_diploid_genotypes(gt, dtype=np.float32, missing_value=-1.0)
-        raise ValueError("`genotypes` must be a 2D dosage array or 3D allele-call array.")
+        if reference:
+            np.subtract(2 if ploidy is None else ploidy, dosage, out=dosage, where=dosage >= 0)
+        return dosage
 
     def to_dosage(self, inplace: bool = False) -> Optional['SNPObject']:
         """
@@ -948,22 +1050,16 @@ class SNPObject:
             inplace: If True, modifies ``self`` and returns None. If False,
                 returns a copy with ``genotypes`` set to dosages.
         """
-        dosage = self.dosage()
-        if inplace:
-            self.genotypes = dosage
-            return None
+        target = self if inplace else self.copy()
+        if self.calldata_gp is None:
+            dosage, ploidy = self._hardcall_dosage_and_ploidy()
+            target.genotypes = dosage
+            target.calldata_ploidy = ploidy
+        else:
+            target.genotypes, target.calldata_ploidy = self._bgen_alt_dosage(with_ploidy=True)
+        return None if inplace else target
 
-        snpobj = self.copy()
-        snpobj.genotypes = dosage
-        return snpobj
-
-    def _bgen_alt_dosage(self, allele: Union[str, int] = "ALT") -> np.ndarray:
-        if isinstance(allele, str):
-            if allele.upper() != "ALT":
-                raise NotImplementedError("Only ALT allele dosage is currently supported for BGEN probabilities.")
-        elif int(allele) != 1:
-            raise NotImplementedError("Only allele index 1 (ALT) dosage is currently supported for BGEN probabilities.")
-
+    def _bgen_alt_dosage(self, *, with_ploidy: bool) -> Tuple[np.ndarray, Optional[np.ndarray]]:
         if self.calldata_gp is None:
             raise ValueError("Genotype probability data `calldata_gp` is None.")
 
@@ -983,6 +1079,7 @@ class SNPObject:
 
         n_snps, n_samples, n_probabilities = gp.shape
         dosage = np.empty((n_snps, n_samples), dtype=np.float32)
+        ploidy = None
         weights = np.arange(n_probabilities, dtype=np.float32)
         probability_target = 64_000_000
         chunk_size = max(1, min(n_snps, probability_target // max(1, n_samples * n_probabilities)))
@@ -1013,6 +1110,10 @@ class SNPObject:
                         if np.any(phased):
                             block_dosage[phased] = block[phased, :, 1] + block[phased, :, 3]
                         dosage[start:stop] = block_dosage
+                        if with_ploidy:
+                            if ploidy is None:
+                                ploidy = np.full(dosage.shape, 2, dtype=np.uint8)
+                            ploidy[start:stop] = np.where(phased[:, None], 2, 3)
                     continue
 
             finite = np.isfinite(block)
@@ -1025,13 +1126,14 @@ class SNPObject:
                 )
 
             block_dosage = np.nansum(block * weights, axis=2, dtype=np.float32)
-            if n_probabilities % 2 == 0:
-                phased = np.zeros(block.shape[0], dtype=bool)
+            phased = np.zeros(block.shape[0], dtype=bool)
+            if n_probabilities >= 2:
                 observed = widths > 0
                 even_widths = np.all((widths % 2 == 0) | ~observed, axis=1)
                 even_indices = np.flatnonzero(even_widths)
                 if even_indices.size:
-                    pairs = block[even_indices].reshape(
+                    paired_width = 2 * (n_probabilities // 2)
+                    pairs = block[even_indices, :, :paired_width].reshape(
                         even_indices.size,
                         n_samples,
                         n_probabilities // 2,
@@ -1047,7 +1149,14 @@ class SNPObject:
                     block_dosage[phased] = np.nansum(block[phased, :, 1::2], axis=2, dtype=np.float32)
             block_dosage[widths == 0] = np.nan
             dosage[start:stop] = block_dosage
-        return dosage
+            if with_ploidy:
+                copies = np.where(phased[:, None], widths // 2, widths - 1)
+                copies[widths == 0] = 2
+                if np.any(copies != 2):
+                    if ploidy is None:
+                        ploidy = np.full(dosage.shape, 2, dtype=np.uint8)
+                    ploidy[start:stop] = copies
+        return dosage, ploidy
 
     @staticmethod
     def _bgen_biallelic_rows_look_phased(probabilities: np.ndarray, widths: np.ndarray) -> bool:
@@ -1094,7 +1203,7 @@ class SNPObject:
         if self.genotypes is None:
             raise ValueError("Genotype data `genotypes` is None.")
 
-        gt = np.asarray(self.genotypes)
+        gt = np.asanyarray(self.genotypes)
         if gt.ndim not in (2, 3):
             raise ValueError("'genotypes' must be 2D or 3D array")
 
@@ -1114,14 +1223,13 @@ class SNPObject:
 
         calldata_lai = None
         if ancestry is not None:
-            if self.calldata_lai is not None:
+            if laiobj is not None:
+                converted_lai = laiobj.convert_to_snp_level(
+                    snpobject=self, lai_format="3D", inplace=False
+                )
+                calldata_lai = converted_lai.calldata_lai
+            elif self.calldata_lai is not None:
                 calldata_lai = self.calldata_lai
-            elif laiobj is not None:
-                try:
-                    converted_lai = laiobj.convert_to_snp_level(snpobject=self, lai_format="3D")
-                    calldata_lai = getattr(converted_lai, "calldata_lai", None)
-                except Exception:
-                    calldata_lai = None
 
             if calldata_lai is None:
                 raise ValueError(
@@ -1132,6 +1240,7 @@ class SNPObject:
         afs, counts, pops = aggregate_pop_allele_freq(
             genotypes=gt,
             sample_labels=labels,
+            calldata_ploidy=self.calldata_ploidy,
             alternate_alleles=self.variants_alt,
             ancestry=ancestry,
             calldata_lai=calldata_lai,
@@ -1189,12 +1298,22 @@ class SNPObject:
             raise ValueError("'genotypes' must be a 2D or 3D array.")
 
         try:
-            called_entries = np.isfinite(gt) & (gt >= 0)
+            called_entries = gt >= 0 if gt.dtype.kind in "biu" else np.isfinite(gt) & (gt >= 0)
         except TypeError as exc:
             raise ValueError("'genotypes' must contain numeric values.") from exc
 
         if gt.ndim == 3:
+            if gt.shape[2] == 2:
+                if self.calldata_ploidy is not None:
+                    haploid = self.calldata_ploidy == 1
+                    diploid = self.calldata_ploidy == 2
+                    return (diploid & called_entries[..., 0] & called_entries[..., 1]) | (
+                        haploid & called_entries[..., 0] & ~called_entries[..., 1]
+                    )
+                return called_entries[..., 0] & called_entries[..., 1]
             return np.all(called_entries, axis=2)
+        if self.calldata_ploidy is not None:
+            return called_entries & (self.calldata_ploidy > 0)
         return called_entries
 
     def _called_mask_for_samples(
@@ -1886,18 +2005,20 @@ class SNPObject:
         degenerate = (row_missing == 0) | (row_called == 0)
         p_values[degenerate] = 1.0
 
-        for variant_idx in np.flatnonzero(~degenerate):
-            table = np.vstack(
-                [missing_counts[variant_idx], called_counts[variant_idx]]
-            ).astype(int, copy=False)
-            result = fisher_exact(table)
-            if hasattr(result, "statistic"):
-                statistics[variant_idx] = float(result.statistic)
-                p_values[variant_idx] = float(result.pvalue)
-            else:
-                odds_ratio, p_value = result
-                statistics[variant_idx] = float(odds_ratio)
-                p_values[variant_idx] = float(p_value)
+        # Variants with identical contingency tables share the same exact test.
+        valid = ~degenerate
+        tables, inverse = np.unique(
+            np.column_stack([missing_counts[valid], called_counts[valid]]),
+            axis=0,
+            return_inverse=True,
+        )
+        inverse = inverse.reshape(-1)
+        fisher_p = np.empty(len(tables), dtype=float)
+        fisher_stat = np.empty(len(tables), dtype=float)
+        for index, table in enumerate(tables):
+            fisher_stat[index], fisher_p[index] = fisher_exact(table.reshape(2, 2))
+        p_values[valid] = fisher_p[inverse]
+        statistics[valid] = fisher_stat[inverse]
 
         return p_values, statistics
 
@@ -1968,6 +2089,29 @@ class SNPObject:
 
         return pd.DataFrame(data)
 
+    @staticmethod
+    def _integer_diploid_dosages(
+        gt: np.ndarray,
+        sample_indexes: np.ndarray,
+        error_message: str,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Convert paired integer alleles to dosages with NaN for missing calls."""
+        if (
+            sample_indexes.size == gt.shape[1]
+            and np.array_equal(sample_indexes, np.arange(gt.shape[1]))
+        ):
+            subset = gt
+        else:
+            subset = gt[:, sample_indexes, :]
+        left, right = subset[:, :, 0], subset[:, :, 1]
+        called = (left >= 0) & (right >= 0)
+        # Validate only complete genotypes, as in the general dosage path.
+        if subset.max(initial=0) > 1 and np.any(called & ((left > 1) | (right > 1))):
+            raise ValueError(error_message)
+        dosage = np.full(called.shape, np.nan, dtype=float)
+        np.add(left, right, out=dosage, dtype=float, where=called)
+        return dosage, called
+
     def _hard_call_dosages(
         self,
         samples: Optional[Union[str, Sequence[str], np.ndarray]] = None,
@@ -1981,6 +2125,20 @@ class SNPObject:
         gt = np.asarray(self.genotypes)
         if gt.ndim not in (2, 3):
             raise ValueError("'genotypes' must be a 2D or 3D array.")
+        ploidy_sub = None if self.calldata_ploidy is None else self.calldata_ploidy[:, sample_indexes]
+
+        if gt.ndim == 3 and gt.shape[2] == 2 and gt.dtype.kind in "biu":
+            dosages, called = self._integer_diploid_dosages(
+                gt, sample_indexes, f"{context} requires biallelic hard calls encoded as 0/1 alleles."
+            )
+            if ploidy_sub is not None and np.any(ploidy_sub != 2):
+                subset = gt if (sample_indexes.size == gt.shape[1] and np.array_equal(sample_indexes, np.arange(gt.shape[1]))) else gt[:, sample_indexes, :]
+                if np.any((ploidy_sub == 1) & (subset[:, :, 1] >= 0)):
+                    raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+                non_diploid = ploidy_sub != 2
+                called = called & ~non_diploid
+                dosages[non_diploid] = np.nan
+            return dosages, called
 
         try:
             gt = gt.astype(float, copy=False)
@@ -1990,7 +2148,11 @@ class SNPObject:
         if gt.ndim == 3:
             subset = gt[:, sample_indexes, :]
             called_entries = np.isfinite(subset) & (subset >= 0)
+            if ploidy_sub is not None and gt.shape[2] == 2 and np.any((ploidy_sub == 1) & called_entries[:, :, 1]):
+                raise ValueError("A called genotype is incompatible with its recorded ploidy.")
             called = np.all(called_entries, axis=2)
+            if ploidy_sub is not None:
+                called = called & (ploidy_sub == 2)
             called_alleles = subset[called]
             if called_alleles.size and not np.all(np.isclose(called_alleles, 0) | np.isclose(called_alleles, 1)):
                 raise ValueError(f"{context} requires biallelic hard calls encoded as 0/1 alleles.")
@@ -2009,7 +2171,12 @@ class SNPObject:
         )
         if called_dosages.size and not np.all(valid_dosages):
             raise ValueError(f"{context} requires hard-call dosages encoded as 0, 1, or 2.")
-        dosages = np.where(called, np.rint(subset), np.nan)
+        rounded = np.rint(subset)
+        if ploidy_sub is not None:
+            if np.any(called & ((ploidy_sub == 0) | (rounded > ploidy_sub))):
+                raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+            called = called & (ploidy_sub == 2)
+        dosages = np.where(called, rounded, np.nan)
         return dosages, called
 
     def _diploid_dosages(
@@ -2019,6 +2186,7 @@ class SNPObject:
         context: str = "Diploid dosage calculation",
     ) -> np.ndarray:
         sample_indexes = self._sample_subset_indices(samples)
+        ploidy_sub = None if self.calldata_ploidy is None else self.calldata_ploidy[:, sample_indexes]
 
         if self.calldata_gp is not None:
             dosage = np.asarray(self.dosage(), dtype=float)
@@ -2026,6 +2194,11 @@ class SNPObject:
                 raise ValueError("Expected dosage data with shape (n_snps, n_samples).")
             subset = dosage[:, sample_indexes]
             called = np.isfinite(subset) & (subset >= 0)
+            if ploidy_sub is not None and np.any(ploidy_sub != 2):
+                if np.any(called & ((ploidy_sub < 1) | (ploidy_sub > 2) | (subset > ploidy_sub + 1e-6))):
+                    raise ValueError(f"{context} requires valid haploid or diploid dosages.")
+                scaled = np.where(called, subset * (2.0 / np.maximum(ploidy_sub, 1)), np.nan)
+                return scaled
             called_dosages = subset[called]
             if called_dosages.size and np.any((called_dosages < 0) | (called_dosages > 2)):
                 raise ValueError(f"{context} requires dosages between 0 and 2.")
@@ -2038,6 +2211,12 @@ class SNPObject:
         if gt.ndim not in (2, 3):
             raise ValueError("'genotypes' must be a 2D or 3D array.")
 
+        if gt.ndim == 3 and gt.shape[2] == 2 and gt.dtype.kind in "biu" and (ploidy_sub is None or not np.any(ploidy_sub != 2)):
+            dosage, _ = self._integer_diploid_dosages(
+                gt, sample_indexes, f"{context} requires biallelic allele calls encoded as 0/1."
+            )
+            return dosage
+
         try:
             gt = gt.astype(float, copy=False)
         except (TypeError, ValueError) as exc:
@@ -2046,6 +2225,26 @@ class SNPObject:
         if gt.ndim == 3:
             subset = gt[:, sample_indexes, :]
             called_entries = np.isfinite(subset) & (subset >= 0)
+            if ploidy_sub is not None and gt.shape[2] == 2 and np.any(ploidy_sub != 2):
+                if np.any((ploidy_sub == 1) & called_entries[:, :, 1]):
+                    raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+                dip_called = (ploidy_sub == 2) & called_entries[:, :, 0] & called_entries[:, :, 1]
+                hap_called = (ploidy_sub == 1) & called_entries[:, :, 0] & ~called_entries[:, :, 1]
+                if np.any(((ploidy_sub < 1) | (ploidy_sub > 2)) & np.any(called_entries, axis=2)):
+                    raise ValueError(f"{context} requires valid haploid or diploid dosages.")
+                dip_alleles = subset[dip_called]
+                hap_alleles = subset[:, :, 0][hap_called]
+                if (
+                    (dip_alleles.size and not np.all(np.isclose(dip_alleles, 0) | np.isclose(dip_alleles, 1)))
+                    or (hap_alleles.size and not np.all(np.isclose(hap_alleles, 0) | np.isclose(hap_alleles, 1)))
+                ):
+                    raise ValueError(f"{context} requires biallelic allele calls encoded as 0/1.")
+                dosages = np.full(ploidy_sub.shape, np.nan, dtype=float)
+                if dip_alleles.size:
+                    dosages[dip_called] = dip_alleles.sum(axis=1)
+                if hap_alleles.size:
+                    dosages[hap_called] = 2.0 * hap_alleles
+                return dosages
             called = np.all(called_entries, axis=2)
             called_alleles = subset[called]
             if called_alleles.size and not np.all(np.isclose(called_alleles, 0) | np.isclose(called_alleles, 1)):
@@ -2057,6 +2256,10 @@ class SNPObject:
 
         subset = gt[:, sample_indexes]
         called = np.isfinite(subset) & (subset >= 0)
+        if ploidy_sub is not None and np.any(ploidy_sub != 2):
+            if np.any(called & ((ploidy_sub < 1) | (ploidy_sub > 2) | (subset > ploidy_sub))):
+                raise ValueError(f"{context} requires valid haploid or diploid dosages.")
+            return np.where(called, subset * (2.0 / np.maximum(ploidy_sub, 1)), np.nan)
         called_dosages = subset[called]
         if called_dosages.size and np.any((called_dosages < 0) | (called_dosages > 2)):
             raise ValueError(f"{context} requires dosages between 0 and 2.")
@@ -2154,7 +2357,7 @@ class SNPObject:
             total += prob
 
         probs /= total
-        p_value = probs[probs <= probs[obs_hets] + 1e-12].sum()
+        p_value = probs[probs <= probs[obs_hets] * (1.0 + 1e-12)].sum()
         return min(1.0, float(p_value))
 
     def _ld_dosages(
@@ -2279,9 +2482,10 @@ class SNPObject:
             standardized = (block - (2.0 * allele_freq[:, None])) / scale[:, None]
             standardized[~called] = 0.0
 
-            called_int = called.astype(np.int64, copy=False)
+            # Integer matmul bypasses BLAS. Float64 counts stay exact below 2**53.
+            called_float = called.astype(np.float64)
             numerator += standardized.T @ standardized
-            counts += called_int.T @ called_int
+            counts += (called_float.T @ called_float).astype(np.int64)
 
         relatedness = np.full(numerator.shape, np.nan, dtype=float)
         valid = counts >= min_variants
@@ -3005,10 +3209,13 @@ class SNPObject:
         if called.shape[1] != group_ids.shape[0]:
             raise ValueError("Internal error: group labels and selected samples are misaligned.")
 
-        group_one_hot = np.zeros((group_ids.shape[0], n_groups), dtype=np.int64)
-        group_one_hot[np.arange(group_ids.shape[0]), group_ids] = 1
-        missing_counts = (~called).astype(np.int64, copy=False) @ group_one_hot
-        called_counts = called.astype(np.int64, copy=False) @ group_one_hot
+        # Group sample columns once and count each group with one reduction.
+        group_sizes = np.bincount(group_ids, minlength=n_groups)
+        group_starts = np.r_[0, group_sizes.cumsum()[:-1]]
+        if np.any(group_ids[1:] < group_ids[:-1]):
+            called = called[:, np.argsort(group_ids, kind="stable")]
+        called_counts = np.add.reduceat(called, group_starts, axis=1, dtype=np.int64)
+        missing_counts = group_sizes - called_counts
 
         chi2_p, chi2_stat, expected_min = self._chi2_missingness_stats(
             missing_counts,
@@ -3038,11 +3245,11 @@ class SNPObject:
             )
             if np.any(use_fisher):
                 fisher_p, fisher_stat = self._fisher_missingness_stats(
-                    missing_counts,
-                    called_counts,
+                    missing_counts[use_fisher],
+                    called_counts[use_fisher],
                 )
-                p_values[use_fisher] = fisher_p[use_fisher]
-                statistics[use_fisher] = fisher_stat[use_fisher]
+                p_values[use_fisher] = fisher_p
+                statistics[use_fisher] = fisher_stat
                 method_names[use_fisher] = "fisher"
 
         return self._format_differential_missingness_output(
@@ -3182,34 +3389,26 @@ class SNPObject:
         )
         columns.extend(["relationship", "kinship", *metric_columns])
 
-        records = []
-        n_samples = sample_indexes.size
-        for first in range(n_samples):
-            for second in range(first + 1, n_samples):
-                value = kinship[first, second]
-                if not np.isfinite(value) or value < threshold:
-                    continue
-                record = {
-                    "sample_index_1": int(sample_indexes[first]),
-                    "sample_index_2": int(sample_indexes[second]),
-                    "relationship": float(relationship[first, second]),
-                    "kinship": float(value),
-                }
-                if include_names:
-                    record["sample_1"] = sample_names[sample_indexes[first]]
-                    record["sample_2"] = sample_names[sample_indexes[second]]
-                for column in metric_columns:
-                    metric_value = extra_metrics[column][first, second]
-                    if column in {"n_variants", "n_segments"}:
-                        metric_value = int(metric_value)
-                    else:
-                        metric_value = float(metric_value)
-                    record[column] = metric_value
-                records.append(record)
+        related = np.triu(np.isfinite(kinship) & (kinship >= threshold), k=1)
+        first, second = np.nonzero(related)
+        first_indexes = np.asarray(sample_indexes)[first]
+        second_indexes = np.asarray(sample_indexes)[second]
+        data = {
+            "sample_index_1": first_indexes.astype(np.int64),
+            "sample_index_2": second_indexes.astype(np.int64),
+            "relationship": relationship[first, second].astype(float),
+            "kinship": kinship[first, second].astype(float),
+        }
+        if include_names:
+            data["sample_1"] = sample_names[first_indexes]
+            data["sample_2"] = sample_names[second_indexes]
+        for column in metric_columns:
+            metric_dtype = np.int64 if column in {"n_variants", "n_segments"} else float
+            data[column] = np.asarray(extra_metrics[column])[first, second].astype(metric_dtype)
 
         import pandas as pd
 
-        return pd.DataFrame.from_records(records, columns=columns)
+        return pd.DataFrame(data, columns=columns)
 
     def prune_related_samples(
         self,
@@ -3477,6 +3676,336 @@ class SNPObject:
             }
         return pd.DataFrame(data)
 
+    def _hwe_genotype_counts(
+        self,
+        samples: Optional[Union[str, Sequence[str], np.ndarray]] = None,
+        *,
+        context: str = "HWE exact test",
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if self.genotypes is None:
+            raise ValueError("Genotype data `genotypes` is None.")
+
+        sample_indexes = self._sample_subset_indices(samples)
+        gt = np.asarray(self.genotypes)
+        if gt.ndim not in (2, 3):
+            raise ValueError("'genotypes' must be a 2D or 3D array.")
+        if gt.dtype.kind == "c":
+            raise ValueError("'genotypes' must contain numeric hard calls.")
+
+        if (gt.ndim == 3 and gt.shape[2] != 2) or (
+            self.calldata_ploidy is not None and np.any(self.calldata_ploidy[:, sample_indexes] != 2)
+        ):
+            dosages, called = self._hard_call_dosages(samples=samples, context=context)
+            hom_ref = np.sum(called & (dosages == 0), axis=1, dtype=np.int64)
+            hets = np.sum(called & (dosages == 1), axis=1, dtype=np.int64)
+            hom_alt = np.sum(called & (dosages == 2), axis=1, dtype=np.int64)
+            return hets, hom_ref, hom_alt
+
+        n_snps = int(gt.shape[0])
+        n_sel = int(sample_indexes.shape[0])
+        all_samples_inorder = (
+            samples is None
+            and n_sel == int(gt.shape[1])
+        )
+
+        hom_ref = np.zeros(n_snps, dtype=np.int64)
+        hets = np.zeros(n_snps, dtype=np.int64)
+        hom_alt = np.zeros(n_snps, dtype=np.int64)
+
+        if n_snps == 0 or n_sel == 0:
+            if gt.dtype.kind not in "biuf":
+                try:
+                    gt.astype(float, copy=False)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("'genotypes' must contain numeric hard calls.") from exc
+            return hets, hom_ref, hom_alt
+
+        width_factor = 2 if gt.ndim == 3 else 1
+        block_rows = max(64, min(2048, (4 * 1024 * 1024) // max(1, n_sel * width_factor)))
+
+        if gt.dtype == np.bool_ or gt.dtype.kind in "iu":
+            for start in range(0, n_snps, block_rows):
+                stop = min(start + block_rows, n_snps)
+                if gt.ndim == 3:
+                    sub = gt[start:stop] if all_samples_inorder else gt[start:stop, sample_indexes, :]
+                    a0 = sub[:, :, 0]
+                    a1 = sub[:, :, 1]
+                    if sub.dtype == np.bool_:
+                        n_called = np.full(stop - start, n_sel, dtype=np.int64)
+                        hr = np.sum(~a0 & ~a1, axis=1, dtype=np.int64)
+                        ha = np.sum(a0 & a1, axis=1, dtype=np.int64)
+                        hom_ref[start:stop] = hr
+                        hom_alt[start:stop] = ha
+                        hets[start:stop] = n_called - hr - ha
+                    elif sub.dtype.kind == "u":
+                        if int(sub.max()) > 1:
+                            raise ValueError(f"{context} requires biallelic hard calls encoded as 0/1 alleles.")
+                        n_called = np.full(stop - start, n_sel, dtype=np.int64)
+                        hr = np.sum((a0 == 0) & (a1 == 0), axis=1, dtype=np.int64)
+                        ha = np.sum((a0 == 1) & (a1 == 1), axis=1, dtype=np.int64)
+                        hom_ref[start:stop] = hr
+                        hom_alt[start:stop] = ha
+                        hets[start:stop] = n_called - hr - ha
+                    else:
+                        max_val = int(sub.max())
+                        if sub.dtype == np.int8 and sub.flags.c_contiguous:
+                            pairs = sub.view(np.uint16)[:, :, 0]
+                            called = (pairs & np.uint16(0x8080)) == 0
+                            if max_val > 1:
+                                if np.any(called & ((a0 > 1) | (a1 > 1))):
+                                    raise ValueError(f"{context} requires biallelic hard calls encoded as 0/1 alleles.")
+                            hr = np.sum(pairs == np.uint16(0x0000), axis=1, dtype=np.int64)
+                            ha = np.sum(pairs == np.uint16(0x0101), axis=1, dtype=np.int64)
+                            n_called = np.sum(called, axis=1, dtype=np.int64)
+                        else:
+                            called = (a0 >= 0) & (a1 >= 0)
+                            if max_val > 1:
+                                if np.any(called & ((a0 > 1) | (a1 > 1))):
+                                    raise ValueError(f"{context} requires biallelic hard calls encoded as 0/1 alleles.")
+                                hr = np.sum(called & (a0 == 0) & (a1 == 0), axis=1, dtype=np.int64)
+                                ha = np.sum(called & (a0 == 1) & (a1 == 1), axis=1, dtype=np.int64)
+                            else:
+                                hr = np.sum((a0 == 0) & (a1 == 0), axis=1, dtype=np.int64)
+                                ha = np.sum((a0 == 1) & (a1 == 1), axis=1, dtype=np.int64)
+                            n_called = np.sum(called, axis=1, dtype=np.int64)
+                        hom_ref[start:stop] = hr
+                        hom_alt[start:stop] = ha
+                        hets[start:stop] = n_called - hr - ha
+                else:
+                    sub = gt[start:stop] if all_samples_inorder else gt[start:stop, sample_indexes]
+                    if sub.dtype == np.bool_:
+                        hom_ref[start:stop] = np.sum(~sub, axis=1, dtype=np.int64)
+                        hets[start:stop] = np.sum(sub, axis=1, dtype=np.int64)
+                    else:
+                        if int(sub.max()) > 2:
+                            raise ValueError(f"{context} requires hard-call dosages encoded as 0, 1, or 2.")
+                        hom_ref[start:stop] = np.sum(sub == 0, axis=1, dtype=np.int64)
+                        hets[start:stop] = np.sum(sub == 1, axis=1, dtype=np.int64)
+                        hom_alt[start:stop] = np.sum(sub == 2, axis=1, dtype=np.int64)
+            return hets, hom_ref, hom_alt
+
+        # Float or object/string numeric fallback in bounded chunks
+        for start in range(0, n_snps, block_rows):
+            stop = min(start + block_rows, n_snps)
+            raw = gt[start:stop] if all_samples_inorder else (
+                gt[start:stop, sample_indexes, :] if gt.ndim == 3 else gt[start:stop, sample_indexes]
+            )
+            try:
+                sub_f = raw.astype(float, copy=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("'genotypes' must contain numeric hard calls.") from exc
+
+            if gt.ndim == 3:
+                a0 = sub_f[:, :, 0]
+                a1 = sub_f[:, :, 1]
+                called = np.isfinite(a0) & (a0 >= 0) & np.isfinite(a1) & (a1 >= 0)
+                if np.any(called):
+                    exact = ((a0 == 0) | (a0 == 1)) & ((a1 == 0) | (a1 == 1))
+                    if not np.all(~called | exact):
+                        ca = sub_f[called]
+                        if not np.all(np.isclose(ca, 0) | np.isclose(ca, 1)):
+                            raise ValueError(f"{context} requires biallelic hard calls encoded as 0/1 alleles.")
+                    # Keep the original HWE counting semantics for accepted near-integer alleles.
+                    dosages = np.full(called.shape, np.nan)
+                    np.add(a0, a1, out=dosages, where=called)
+                    hom_ref[start:stop] = np.sum(dosages == 0, axis=1, dtype=np.int64)
+                    hets[start:stop] = np.sum(dosages == 1, axis=1, dtype=np.int64)
+                    hom_alt[start:stop] = np.sum(dosages == 2, axis=1, dtype=np.int64)
+            else:
+                called = np.isfinite(sub_f) & (sub_f >= 0)
+                if np.any(called):
+                    rd = np.rint(sub_f)
+                    if not np.all((~called) | ((sub_f == rd) & (rd <= 2.0))):
+                        cd = sub_f[called]
+                        valid_d = np.isclose(cd, 0) | np.isclose(cd, 1) | np.isclose(cd, 2)
+                        if not np.all(valid_d):
+                            raise ValueError(f"{context} requires hard-call dosages encoded as 0, 1, or 2.")
+                    hom_ref[start:stop] = np.sum(called & (rd == 0), axis=1, dtype=np.int64)
+                    hets[start:stop] = np.sum(called & (rd == 1), axis=1, dtype=np.int64)
+                    hom_alt[start:stop] = np.sum(called & (rd == 2), axis=1, dtype=np.int64)
+        return hets, hom_ref, hom_alt
+
+    @staticmethod
+    def _hwe_exact_pvalue_batch(
+        obs_hets: np.ndarray,
+        obs_hom_ref: np.ndarray,
+        obs_hom_alt: np.ndarray,
+    ) -> np.ndarray:
+        n_snps = int(obs_hets.shape[0])
+        p_values = np.full(n_snps, np.nan, dtype=np.float64)
+        if n_snps == 0:
+            return p_values
+
+        genotypes = obs_hets + obs_hom_ref + obs_hom_alt
+        has_calls = genotypes > 0
+        if not np.any(has_calls):
+            return p_values
+
+        obs_hom_rare = np.minimum(obs_hom_ref, obs_hom_alt)
+        rare_copies = 2 * obs_hom_rare + obs_hets
+
+        # Monomorphic (rare_copies == 0) and singleton (rare_copies == 1) have exact p == 1.0
+        trivial = has_calls & (rare_copies <= 1)
+        p_values[trivial] = 1.0
+
+        nontrivial_idx = np.flatnonzero(has_calls & (rare_copies > 1))
+        if nontrivial_idx.size == 0:
+            return p_values
+
+        gen_nt = genotypes[nontrivial_idx]
+        rc_nt = rare_copies[nontrivial_idx]
+        oh_nt = obs_hets[nontrivial_idx]
+
+        max_gen = int(gen_nt.max())
+        if max_gen < (1 << 20):
+            keys = (gen_nt << 42) | (rc_nt << 21) | oh_nt
+            uniq_keys, inverse = np.unique(keys, return_inverse=True)
+            u_gen = uniq_keys >> 42
+            u_rc = (uniq_keys >> 21) & ((1 << 21) - 1)
+            u_oh = uniq_keys & ((1 << 21) - 1)
+        else:
+            triples = np.column_stack([gen_nt, rc_nt, oh_nt])
+            uniq_triples, inverse = np.unique(triples, axis=0, return_inverse=True)
+            u_gen = uniq_triples[:, 0]
+            u_rc = uniq_triples[:, 1]
+            u_oh = uniq_triples[:, 2]
+
+        # Sort unique triples by rare_copies so each batch uses minimal column width
+        order = np.argsort(u_rc, kind="mergesort")
+        u_gen_s = u_gen[order]
+        u_rc_s = u_rc[order]
+        u_oh_s = u_oh[order]
+
+        n_uniq = int(u_rc_s.shape[0])
+        u_p_sorted = np.empty(n_uniq, dtype=np.float64)
+
+        def _eval_batch(
+            b_gen: np.ndarray,
+            b_rc: np.ndarray,
+            b_oh: np.ndarray,
+            full_tails: bool = False,
+        ) -> tuple[np.ndarray, bool]:
+            b_len = int(b_gen.shape[0])
+            mid = (b_rc * (2 * b_gen - b_rc)) // (2 * b_gen)
+            mid = mid + ((b_rc & 1) != (mid & 1)).astype(np.int64)
+
+            k_mid = mid >> 1
+            k_obs = b_oh >> 1
+            k_max = b_rc >> 1
+            delta = k_obs - k_mid
+
+            max_down_full = int(k_mid.max())
+            max_up_full = int((k_max - k_mid).max())
+
+            # SD(k) <= sqrt(gen)/4; beyond 6*sqrt(gen)+48 (>=24 SDs), relative prob < 1e-120.
+            # When obs_hets is far in either tail, extend both tails (including up to 2*|delta|
+            # on the opposite side for skewed MAF) and verify boundary decay < 1e-16 * p_obs.
+            if not full_tails and (max_down_full > 128 or max_up_full > 128):
+                max_gen_val = float(b_gen.max())
+                band = int(6.0 * np.sqrt(max_gen_val)) + 48
+                max_neg = int(np.max(np.maximum(-delta, 0)))
+                max_pos = int(np.max(np.maximum(delta, 0)))
+                need_down = max(max_neg, 2 * max_pos) + 64
+                need_up = max(max_pos, 2 * max_neg) + 64
+                d_steps = min(max_down_full, max(band, need_down))
+                u_steps = min(max_up_full, max(band, need_up))
+            else:
+                d_steps = max_down_full
+                u_steps = max_up_full
+
+            hr_mid = ((b_rc - mid) >> 1).astype(np.float64)
+            hc_mid = (b_gen - mid).astype(np.float64) - hr_mid
+            mid_f = mid.astype(np.float64)
+
+            if d_steps > 0:
+                s_d = np.arange(d_steps, dtype=np.float64)[None, :]
+                valid_d = s_d < k_mid[:, None]
+                h_d = mid_f[:, None] - 2.0 * s_d
+                hr_d = hr_mid[:, None] + s_d
+                hc_d = hc_mid[:, None] + s_d
+                denom_d = 4.0 * (hr_d + 1.0) * (hc_d + 1.0)
+                ratio_d = np.where(valid_d, (h_d * (h_d - 1.0)) / np.where(valid_d, denom_d, 1.0), 0.0)
+                probs_d = np.cumprod(ratio_d, axis=1)
+                sum_d = probs_d.sum(axis=1)
+            else:
+                valid_d = None
+                probs_d = None
+                sum_d = np.zeros(b_len, dtype=np.float64)
+
+            if u_steps > 0:
+                max_u_per_row = (k_max - k_mid)[:, None]
+                s_u = np.arange(u_steps, dtype=np.float64)[None, :]
+                valid_u = s_u < max_u_per_row
+                h_u = mid_f[:, None] + 2.0 * s_u
+                hr_u = hr_mid[:, None] - s_u
+                hc_u = hc_mid[:, None] - s_u
+                denom_u = (h_u + 2.0) * (h_u + 1.0)
+                ratio_u = np.where(valid_u, (4.0 * hr_u * hc_u) / denom_u, 0.0)
+                probs_u = np.cumprod(ratio_u, axis=1)
+                sum_u = probs_u.sum(axis=1)
+            else:
+                valid_u = None
+                probs_u = None
+                sum_u = np.zeros(b_len, dtype=np.float64)
+
+            total = 1.0 + sum_d + sum_u
+            inv_total = 1.0 / total
+            p_mid = inv_total
+
+            if probs_d is not None:
+                probs_d *= inv_total[:, None]
+            if probs_u is not None:
+                probs_u *= inv_total[:, None]
+
+            p_obs = p_mid.copy()
+            neg_rows = np.flatnonzero(delta < 0)
+            if neg_rows.size > 0 and probs_d is not None:
+                p_obs[neg_rows] = probs_d[neg_rows, -delta[neg_rows] - 1]
+            pos_rows = np.flatnonzero(delta > 0)
+            if pos_rows.size > 0 and probs_u is not None:
+                p_obs[pos_rows] = probs_u[pos_rows, delta[pos_rows] - 1]
+
+            if not full_tails:
+                need_full_d = (
+                    d_steps < max_down_full
+                    and probs_d is not None
+                    and valid_d is not None
+                    and bool(np.any(valid_d[:, -1] & (probs_d[:, -1] > p_obs * 1e-16)))
+                )
+                need_full_u = (
+                    u_steps < max_up_full
+                    and probs_u is not None
+                    and valid_u is not None
+                    and bool(np.any(valid_u[:, -1] & (probs_u[:, -1] > p_obs * 1e-16)))
+                )
+                if need_full_d or need_full_u:
+                    return p_obs, True
+
+            thr = p_obs * (1.0 + 1e-12)
+            p_sum = np.where(p_mid <= thr, p_mid, 0.0)
+            if probs_d is not None and valid_d is not None:
+                p_sum += np.where(valid_d & (probs_d <= thr[:, None]), probs_d, 0.0).sum(axis=1)
+            if probs_u is not None and valid_u is not None:
+                p_sum += np.where(valid_u & (probs_u <= thr[:, None]), probs_u, 0.0).sum(axis=1)
+
+            return np.minimum(1.0, p_sum), False
+
+        batch_size = 256
+        for b_start in range(0, n_uniq, batch_size):
+            b_stop = min(b_start + batch_size, n_uniq)
+            b_gen = u_gen_s[b_start:b_stop]
+            b_rc = u_rc_s[b_start:b_stop]
+            b_oh = u_oh_s[b_start:b_stop]
+            p_batch, retry_full = _eval_batch(b_gen, b_rc, b_oh, full_tails=False)
+            if retry_full:
+                p_batch, _ = _eval_batch(b_gen, b_rc, b_oh, full_tails=True)
+            u_p_sorted[b_start:b_stop] = p_batch
+
+        u_p = np.empty(n_uniq, dtype=np.float64)
+        u_p[order] = u_p_sorted
+        p_values[nontrivial_idx] = u_p[inverse]
+        return p_values
+
     def hwe_pvalue(
         self,
         samples: Optional[Union[str, Sequence[str], np.ndarray]] = None,
@@ -3501,28 +4030,190 @@ class SNPObject:
             NumPy array of HWE p-values, or a DataFrame if ``as_dataframe=True``.
             Variants with no called genotypes in the selected samples return NaN.
         """
-        dosages, called = self._hard_call_dosages(samples=samples)
-        p_values = np.full(dosages.shape[0], np.nan, dtype=float)
-
-        for variant_idx in range(dosages.shape[0]):
-            observed = dosages[variant_idx, called[variant_idx]]
-            if observed.size == 0:
-                continue
-
-            obs_hom_ref = int(np.count_nonzero(observed == 0))
-            obs_hets = int(np.count_nonzero(observed == 1))
-            obs_hom_alt = int(np.count_nonzero(observed == 2))
-            p_values[variant_idx] = self._hwe_exact_pvalue(
-                obs_hets=obs_hets,
-                obs_hom_ref=obs_hom_ref,
-                obs_hom_alt=obs_hom_alt,
-            )
+        obs_hets, obs_hom_ref, obs_hom_alt = self._hwe_genotype_counts(samples=samples)
+        p_values = self._hwe_exact_pvalue_batch(
+            obs_hets=obs_hets,
+            obs_hom_ref=obs_hom_ref,
+            obs_hom_alt=obs_hom_alt,
+        )
 
         return self._format_call_rate_output(
             p_values,
             column="hwe_pvalue",
             as_dataframe=as_dataframe,
         )
+
+    def _prepare_ld_tile_source(
+        self,
+        samples: Optional[Union[str, Sequence[str], np.ndarray]] = None,
+        *,
+        context: str = "LD pruning",
+    ):
+        if self.calldata_gp is not None:
+            dosages = self._ld_dosages(samples=samples)
+            n_d_snps, n_d_samples = int(dosages.shape[0]), int(dosages.shape[1])
+            return (
+                n_d_snps,
+                n_d_samples,
+                False,
+                lambda a, b, s0=0, s1=None: np.ascontiguousarray(
+                    dosages[a:b, s0 : (n_d_samples if s1 is None else s1)], dtype=np.float64
+                ),
+            )
+
+        if self.genotypes is None:
+            raise ValueError("SNPObject requires either `genotypes` or `calldata_gp` for dosage-based QC.")
+
+        sample_indexes = self._sample_subset_indices(samples)
+        gt = np.asarray(self.genotypes)
+        if gt.ndim not in (2, 3):
+            raise ValueError("'genotypes' must be a 2D or 3D array.")
+        if gt.dtype.kind == "c":
+            raise ValueError("'genotypes' must contain numeric values.")
+        if (gt.ndim == 3 and gt.shape[2] != 2) or (
+            self.calldata_ploidy is not None and np.any(self.calldata_ploidy[:, sample_indexes] != 2)
+        ):
+            dosages = self._ld_dosages(samples=samples)
+            n_d_snps, n_d_samples = int(dosages.shape[0]), int(dosages.shape[1])
+            return (
+                n_d_snps,
+                n_d_samples,
+                False,
+                lambda a, b, s0=0, s1=None: np.ascontiguousarray(
+                    dosages[a:b, s0 : (n_d_samples if s1 is None else s1)], dtype=np.float64
+                ),
+            )
+
+        n_snps = int(gt.shape[0])
+        n_sel = int(sample_indexes.shape[0])
+        all_samples_inorder = samples is None and n_sel == int(gt.shape[1])
+
+        if gt.dtype.kind not in "biuf":
+            dosages = self._ld_dosages(samples=samples)
+            n_d_snps, n_d_samples = int(dosages.shape[0]), int(dosages.shape[1])
+            return (
+                n_d_snps,
+                n_d_samples,
+                False,
+                lambda a, b, s0=0, s1=None: np.ascontiguousarray(
+                    dosages[a:b, s0 : (n_d_samples if s1 is None else s1)], dtype=np.float64
+                ),
+            )
+
+        width_factor = 2 if gt.ndim == 3 else 1
+        val_s_step = 32768
+        eff_val_cols = min(n_sel, val_s_step) * width_factor
+        val_block = max(16, min(2048, (2 * 1024 * 1024) // max(1, eff_val_cols)))
+
+        # Upfront block-wise validation preserving exact error messages with bounded memory
+        if n_snps > 0 and n_sel > 0 and gt.dtype != np.bool_:
+            for v_start in range(0, n_snps, val_block):
+                v_stop = min(v_start + val_block, n_snps)
+                for s0 in range(0, n_sel, val_s_step):
+                    s1 = min(s0 + val_s_step, n_sel)
+                    full_s = s0 == 0 and s1 == n_sel
+                    if gt.ndim == 3:
+                        if all_samples_inorder:
+                            sub = gt[v_start:v_stop] if full_s else gt[v_start:v_stop, s0:s1, :]
+                        else:
+                            sel_s = sample_indexes if full_s else sample_indexes[s0:s1]
+                            sub = gt[v_start:v_stop, sel_s, :]
+                        if gt.dtype.kind in "iu":
+                            if int(sub.max()) > 1:
+                                if gt.dtype.kind == "u":
+                                    raise ValueError(f"{context} requires biallelic allele calls encoded as 0/1.")
+                                a0 = sub[:, :, 0]
+                                a1 = sub[:, :, 1]
+                                called = (a0 >= 0) & (a1 >= 0)
+                                if np.any(called & ((a0 > 1) | (a1 > 1))):
+                                    raise ValueError(f"{context} requires biallelic allele calls encoded as 0/1.")
+                        else:
+                            sub_f = sub.astype(np.float64, copy=False)
+                            a0 = sub_f[:, :, 0]
+                            a1 = sub_f[:, :, 1]
+                            called = np.isfinite(a0) & (a0 >= 0.0) & np.isfinite(a1) & (a1 >= 0.0)
+                            if np.any(called):
+                                r0 = np.rint(a0)
+                                r1 = np.rint(a1)
+                                if not np.all((~called) | ((a0 == r0) & (a1 == r1) & (r0 <= 1.0) & (r1 <= 1.0))):
+                                    ca = sub_f[called]
+                                    if not np.all(np.isclose(ca, 0) | np.isclose(ca, 1)):
+                                        raise ValueError(f"{context} requires biallelic allele calls encoded as 0/1.")
+                    else:
+                        if all_samples_inorder:
+                            sub = gt[v_start:v_stop] if full_s else gt[v_start:v_stop, s0:s1]
+                        else:
+                            sel_s = sample_indexes if full_s else sample_indexes[s0:s1]
+                            sub = gt[v_start:v_stop, sel_s]
+                        if gt.dtype.kind in "iu":
+                            if int(sub.max()) > 2:
+                                raise ValueError(f"{context} requires dosages between 0 and 2.")
+                        else:
+                            sub_f = sub.astype(np.float64, copy=False)
+                            called = np.isfinite(sub_f) & (sub_f >= 0.0)
+                            if np.any(called):
+                                if np.any(sub_f[called] > 2.0):
+                                    raise ValueError(f"{context} requires dosages between 0 and 2.")
+
+        all_hardcall = bool(gt.dtype == np.bool_ or gt.dtype.kind in "iu")
+
+        def extract_tile(
+            start: int,
+            stop: int,
+            s_start: int = 0,
+            s_stop: Optional[int] = None,
+        ) -> np.ndarray:
+            if s_stop is None:
+                s_stop = n_sel
+            full_s = s_start == 0 and s_stop == n_sel
+            cur_n = s_stop - s_start
+            if gt.ndim == 3:
+                if all_samples_inorder:
+                    sub = gt[start:stop] if full_s else gt[start:stop, s_start:s_stop, :]
+                else:
+                    sel_s = sample_indexes if full_s else sample_indexes[s_start:s_stop]
+                    sub = gt[start:stop, sel_s, :]
+                if gt.dtype == np.bool_ or gt.dtype.kind == "u":
+                    return sub[:, :, 0].astype(np.float64) + sub[:, :, 1].astype(np.float64)
+                if gt.dtype.kind == "i":
+                    a0 = sub[:, :, 0]
+                    a1 = sub[:, :, 1]
+                    if sub.size == 0 or int(sub.min()) >= 0:
+                        return a0.astype(np.float64) + a1.astype(np.float64)
+                    called = (a0 >= 0) & (a1 >= 0)
+                    out = np.full((stop - start, cur_n), np.nan, dtype=np.float64)
+                    out[called] = a0[called].astype(np.float64) + a1[called].astype(np.float64)
+                    return out
+                sub_f = sub.astype(np.float64, copy=False)
+                a0 = sub_f[:, :, 0]
+                a1 = sub_f[:, :, 1]
+                called = np.isfinite(a0) & (a0 >= 0.0) & np.isfinite(a1) & (a1 >= 0.0)
+                if np.all(called):
+                    return a0 + a1
+                out = np.full((stop - start, cur_n), np.nan, dtype=np.float64)
+                out[called] = a0[called] + a1[called]
+                return out
+
+            if all_samples_inorder:
+                sub = gt[start:stop] if full_s else gt[start:stop, s_start:s_stop]
+            else:
+                sel_s = sample_indexes if full_s else sample_indexes[s_start:s_stop]
+                sub = gt[start:stop, sel_s]
+            if gt.dtype == np.bool_ or gt.dtype.kind == "u":
+                return np.ascontiguousarray(sub, dtype=np.float64)
+            if gt.dtype.kind == "i":
+                if sub.size == 0 or int(sub.min()) >= 0:
+                    return np.ascontiguousarray(sub, dtype=np.float64)
+                out = sub.astype(np.float64)
+                out[sub < 0] = np.nan
+                return out
+            out = np.array(sub, dtype=np.float64, copy=True, order="C")
+            invalid = ~(np.isfinite(out) & (out >= 0.0))
+            if np.any(invalid):
+                out[invalid] = np.nan
+            return out
+
+        return n_snps, n_sel, all_hardcall, extract_tile
 
     def ld_prune_mask(
         self,
@@ -3562,29 +4253,245 @@ class SNPObject:
         min_samples = self._validate_integer_parameter("min_samples", min_samples, 2)
         threshold = self._validate_probability_threshold("r2_threshold", r2_threshold)
 
-        dosages = self._ld_dosages(samples=samples)
-        n_snps = dosages.shape[0]
+        n_snps, n_samples, all_hardcall, extract_tile = self._prepare_ld_tile_source(samples=samples)
         keep = np.ones(n_snps, dtype=bool)
+        if n_snps < 2 or n_samples < min_samples:
+            return keep
 
-        for start in range(0, n_snps, step_size):
-            stop = min(start + window_size, n_snps)
-            if stop - start < 2:
+        # Keep variant tile height fixed so sliding-window overlap is amortized;
+        # memory at large n_samples (and large window_size) is bounded below by
+        # streaming sample chunks of at most max_chunk_elems float64 values.
+        tile_rows = 256 if window_size <= 512 else 64
+        max_chunk_elems = 1_048_576  # 8 MiB per float64 chunk (~48 MiB peak working set)
+        boundary_tol = 1e-9
+        eps = 2.220446049250313e-16
+        u_eps = (4.0 * float(n_samples) + 64.0) * eps
+
+        for t_start in range(0, n_snps - 1, tile_rows):
+            t_stop = min(t_start + tile_rows, n_snps - 1)
+            if not np.any(keep[t_start:t_stop]):
                 continue
 
-            window_indexes = np.arange(start, stop)
-            for offset, first_idx in enumerate(window_indexes[:-1]):
-                if not keep[first_idx]:
-                    continue
-                for second_idx in window_indexes[offset + 1:]:
-                    if not keep[second_idx]:
-                        continue
-                    r2 = self._pairwise_r2_ignore_missing(
-                        dosages[first_idx],
-                        dosages[second_idx],
-                        min_samples=min_samples,
+            row_indices = np.arange(t_start, t_stop, dtype=np.int64)
+            win_starts = (row_indices // step_size) * step_size
+            in_win = row_indices < (win_starts + window_size)
+            reaches = np.where(in_win, np.minimum(win_starts + window_size, n_snps), row_indices)
+            has_targets = keep[t_start:t_stop] & (reaches > (row_indices + 1))
+            if not np.any(has_targets):
+                continue
+            r_cnt = int(np.flatnonzero(has_targets)[-1]) + 1
+            reaches = reaches[:r_cnt]
+            col_stop = int(reaches.max())
+            c_cnt = col_stop - t_start
+
+            r_grid = np.arange(r_cnt, dtype=np.int64)[:, None]
+            c_grid = np.arange(c_cnt, dtype=np.int64)[None, :]
+            active_pair_mask = (c_grid > r_grid) & (c_grid < (reaches - t_start)[:, None])
+
+            if c_cnt * n_samples <= max_chunk_elems:
+                x_b = extract_tile(t_start, col_stop)
+                x_a = x_b[:r_cnt]
+                has_missing = bool(np.isnan(x_b).any())
+                if not has_missing:
+                    hc_b = (
+                        np.ones(c_cnt, dtype=bool)
+                        if all_hardcall
+                        else np.all((x_b == 0.0) | (x_b == 1.0) | (x_b == 2.0), axis=1)
                     )
-                    if np.isfinite(r2) and r2 > threshold:
-                        keep[second_idx] = False
+                    mean_b = x_b.mean(axis=1, keepdims=True)
+                    z_b = x_b - mean_b
+                    ss_b = np.einsum("ij,ij->i", z_b, z_b)
+                    p_xy = z_b[:r_cnt] @ z_b.T
+                else:
+                    m_bool = np.isfinite(x_b)
+                    hc_b = (
+                        np.ones(c_cnt, dtype=bool)
+                        if all_hardcall
+                        else np.all((~m_bool) | (x_b == 0.0) | (x_b == 1.0) | (x_b == 2.0), axis=1)
+                    )
+                    m_b = m_bool.astype(np.float64)
+                    cnt_b = m_b.sum(axis=1)
+                    raw_b = np.where(m_bool, x_b, 0.0)
+                    mean_b = np.where(cnt_b > 0.0, raw_b.sum(axis=1) / np.maximum(cnt_b, 1.0), 0.0)
+                    z_b = np.where(m_bool, x_b - mean_b[:, None], 0.0)
+                    z2_b = z_b * z_b
+
+                    m_a = m_b[:r_cnt]
+                    z_a = z_b[:r_cnt]
+                    z2_a = z2_b[:r_cnt]
+
+                    u_stack = np.vstack([m_a, z_a, z2_a]) @ m_b.T
+                    v_stack = m_a @ np.vstack([z_b, z2_b]).T
+                    p_xy = z_a @ z_b.T
+            else:
+                x_b = None
+                x_a = None
+                s_block = max(256, max_chunk_elems // max(1, c_cnt))
+                sum_b = np.zeros(c_cnt, dtype=np.float64)
+                cnt_b = np.zeros(c_cnt, dtype=np.float64)
+                hc_b = np.ones(c_cnt, dtype=bool)
+                has_missing = False
+
+                for s0 in range(0, n_samples, s_block):
+                    s1 = min(s0 + s_block, n_samples)
+                    xb = extract_tile(t_start, col_stop, s0, s1)
+                    if np.isnan(xb).any():
+                        has_missing = True
+                        mb = np.isfinite(xb)
+                        if not all_hardcall:
+                            hc_b &= np.all((~mb) | (xb == 0.0) | (xb == 1.0) | (xb == 2.0), axis=1)
+                        cnt_b += mb.sum(axis=1, dtype=np.float64)
+                        sum_b += np.where(mb, xb, 0.0).sum(axis=1)
+                    else:
+                        if not all_hardcall:
+                            hc_b &= np.all((xb == 0.0) | (xb == 1.0) | (xb == 2.0), axis=1)
+                        cnt_b += float(s1 - s0)
+                        sum_b += xb.sum(axis=1)
+
+                mean_b = np.where(cnt_b > 0.0, sum_b / np.maximum(cnt_b, 1.0), 0.0)
+
+                if not has_missing:
+                    ss_b = np.zeros(c_cnt, dtype=np.float64)
+                    p_xy = np.zeros((r_cnt, c_cnt), dtype=np.float64)
+                    mean_col = mean_b[:, None]
+                    for s0 in range(0, n_samples, s_block):
+                        s1 = min(s0 + s_block, n_samples)
+                        xb = extract_tile(t_start, col_stop, s0, s1)
+                        zb = xb - mean_col
+                        ss_b += np.einsum("ij,ij->i", zb, zb)
+                        p_xy += zb[:r_cnt] @ zb.T
+                else:
+                    u_stack = np.zeros((3 * r_cnt, c_cnt), dtype=np.float64)
+                    v_stack = np.zeros((r_cnt, 2 * c_cnt), dtype=np.float64)
+                    p_xy = np.zeros((r_cnt, c_cnt), dtype=np.float64)
+                    mean_col = mean_b[:, None]
+                    for s0 in range(0, n_samples, s_block):
+                        s1 = min(s0 + s_block, n_samples)
+                        xb = extract_tile(t_start, col_stop, s0, s1)
+                        m_bool = np.isfinite(xb)
+                        mb = m_bool.astype(np.float64)
+                        zb = np.where(m_bool, xb - mean_col, 0.0)
+                        z2b = zb * zb
+                        ma = mb[:r_cnt]
+                        za = zb[:r_cnt]
+                        z2a = z2b[:r_cnt]
+                        u_stack += np.vstack([ma, za, z2a]) @ mb.T
+                        v_stack += ma @ np.vstack([zb, z2b]).T
+                        p_xy += za @ zb.T
+
+            hc_a = hc_b[:r_cnt, None]
+            hc_c = hc_b[None, :]
+
+            if not has_missing:
+                ss_a = ss_b[:r_cnt]
+                known_zero_var = (hc_a & (ss_a[:, None] < 0.25)) | (hc_c & (ss_b[None, :] < 0.25))
+                denom = ss_a[:, None] * ss_b[None, :]
+                valid_pair = (~known_zero_var) & (denom > 0.0)
+                safe_denom = np.where(valid_pair, denom, 1.0)
+                r2_mat = np.where(valid_pair, np.minimum(1.0, (p_xy * p_xy) / safe_denom), np.nan)
+
+                min_var_floor = 256.0 * float(n_samples) * (eps * eps)
+                ill_cond = (
+                    active_pair_mask
+                    & (~known_zero_var)
+                    & (((~hc_a) & (ss_a[:, None] <= min_var_floor)) | ((~hc_c) & (ss_b[None, :] <= min_var_floor)))
+                )
+                safe_ssx = np.where(valid_pair, ss_a[:, None], 1.0)
+                safe_ssy = np.where(valid_pair, ss_b[None, :], 1.0)
+                quant_err = (
+                    32.0
+                    * eps
+                    * np.sqrt(float(n_samples))
+                    * (1.0 / np.sqrt(safe_ssx) + 1.0 / np.sqrt(safe_ssy))
+                )
+                err_bound = np.maximum(boundary_tol, 16.0 * u_eps + quant_err)
+                near_thr = active_pair_mask & valid_pair & (np.abs(r2_mat - threshold) <= err_bound)
+                recheck_mask = ill_cond | near_thr
+            else:
+                n_mat = u_stack[:r_cnt]
+                s_x = u_stack[r_cnt : 2 * r_cnt]
+                q_x = u_stack[2 * r_cnt :]
+                s_y = v_stack[:, :c_cnt]
+                q_y = v_stack[:, c_cnt:]
+
+                enough = n_mat >= min_samples
+                inv_n = np.where(enough, 1.0 / np.maximum(n_mat, 1.0), 0.0)
+                ssx = q_x - s_x * s_x * inv_n
+                ssy = q_y - s_y * s_y * inv_n
+                cov = p_xy - s_x * s_y * inv_n
+
+                known_zero_var = enough & ((hc_a & (ssx < 0.25)) | (hc_c & (ssy < 0.25)))
+                denom = ssx * ssy
+                valid_pair = enough & (~known_zero_var) & (ssx > 0.0) & (ssy > 0.0) & (denom > 0.0)
+                safe_denom = np.where(valid_pair, denom, 1.0)
+                r2_mat = np.where(valid_pair, np.minimum(1.0, (cov * cov) / safe_denom), np.nan)
+
+                min_var_floor = 256.0 * np.maximum(n_mat, 1.0) * (eps * eps)
+                ill_cond = (
+                    active_pair_mask
+                    & enough
+                    & (~known_zero_var)
+                    & (
+                        ((~hc_a) & (ssx <= np.maximum(min_var_floor, 64.0 * u_eps * np.maximum(q_x, 0.0))))
+                        | ((~hc_c) & (ssy <= np.maximum(min_var_floor, 64.0 * u_eps * np.maximum(q_y, 0.0))))
+                    )
+                )
+                safe_ssx = np.where(valid_pair, ssx, 1.0)
+                safe_ssy = np.where(valid_pair, ssy, 1.0)
+                kx = np.where(valid_pair, np.maximum(q_x, 0.0) / safe_ssx, 1.0)
+                ky = np.where(valid_pair, np.maximum(q_y, 0.0) / safe_ssy, 1.0)
+                quant_err = (
+                    32.0
+                    * eps
+                    * np.sqrt(np.maximum(n_mat, 1.0))
+                    * (1.0 / np.sqrt(safe_ssx) + 1.0 / np.sqrt(safe_ssy))
+                )
+                cancel_err = 8.0 * u_eps * (kx + ky + np.sqrt(kx * ky)) + 4.0 * (u_eps * u_eps) * (kx * ky)
+                err_bound = np.maximum(boundary_tol, quant_err + cancel_err)
+                near_thr = active_pair_mask & valid_pair & (np.abs(r2_mat - threshold) <= err_bound)
+                recheck_mask = ill_cond | near_thr
+
+            if np.any(recheck_mask):
+                rr, cc = np.nonzero(recheck_mask)
+                if x_b is not None and x_a is not None:
+                    for r_idx, c_idx in zip(rr.tolist(), cc.tolist()):
+                        r2_mat[r_idx, c_idx] = self._pairwise_r2_ignore_missing(
+                            x_a[r_idx],
+                            x_b[c_idx],
+                            min_samples=min_samples,
+                        )
+                else:
+                    max_cached_rows = max(4, (4 * max_chunk_elems) // max(1, n_samples))  # ~32 MiB budget (4-row min)
+                    row_cache: dict[int, np.ndarray] = {}
+                    for r_idx, c_idx in zip(rr.tolist(), cc.tolist()):
+                        row_r = row_cache.get(r_idx)
+                        if row_r is None:
+                            if len(row_cache) >= max_cached_rows:
+                                row_cache.clear()
+                            row_r = extract_tile(t_start + r_idx, t_start + r_idx + 1)[0]
+                            row_cache[r_idx] = row_r
+                        row_c = row_cache.get(c_idx)
+                        if row_c is None:
+                            if len(row_cache) >= max_cached_rows:
+                                row_cache.clear()
+                                row_cache[r_idx] = row_r
+                            row_c = extract_tile(t_start + c_idx, t_start + c_idx + 1)[0]
+                            row_cache[c_idx] = row_c
+                        r2_mat[r_idx, c_idx] = self._pairwise_r2_ignore_missing(
+                            row_r,
+                            row_c,
+                            min_samples=min_samples,
+                        )
+
+            prune_mat = np.isfinite(r2_mat) & (r2_mat > threshold)
+            reaches_list = reaches.tolist()
+            for r_idx in range(r_cnt):
+                global_i = t_start + r_idx
+                if not keep[global_i]:
+                    continue
+                reach_end = reaches_list[r_idx]
+                if reach_end > global_i + 1:
+                    keep[global_i + 1 : reach_end] &= ~prune_mat[r_idx, r_idx + 1 : reach_end - t_start]
 
         return keep
 
@@ -3789,17 +4696,10 @@ class SNPObject:
         """
         Keep variants with no missing genotype calls across all samples.
 
-        Missing calls are represented as negative values in ``genotypes``.
+        Missing calls are represented as negative or non-finite values in ``genotypes``.
         """
-        if self.genotypes is None:
-            raise ValueError("Genotype data `genotypes` is None.")
-        gt = np.asarray(self.genotypes)
-        if gt.ndim == 2:
-            mask = np.all(gt >= 0, axis=1)
-        elif gt.ndim == 3:
-            mask = np.all(gt >= 0, axis=(1, 2))
-        else:
-            raise ValueError("'genotypes' must be a 2D or 3D array.")
+        called = self._called_genotype_mask()
+        mask = np.all(called, axis=1)
         return self.filter_variants(mask=mask, include=True, inplace=inplace)
 
     def filter_variable_genotypes(self, inplace: bool = False) -> Optional['SNPObject']:
@@ -4351,7 +5251,7 @@ class SNPObject:
             ordered_indices = np.asarray(ordered_list, dtype=int)
 
         def subset_sample_axis(key: str, value: np.ndarray) -> np.ndarray:
-            arr = np.asarray(value)
+            arr = np.asanyarray(value)
             if ordered_indices is not None:
                 if key == "calldata_lai" and arr.ndim == 2:
                     hap_idx = np.ravel(
@@ -4362,6 +5262,8 @@ class SNPObject:
                     return arr[:, ordered_indices, ...]
                 return arr[ordered_indices]
 
+            if key == "calldata_lai" and arr.ndim == 2:
+                return arr[:, np.repeat(mask_combined, 2)]
             if arr.ndim > 1:
                 return arr[:, mask_combined, ...]
             return arr[mask_combined]
@@ -5135,6 +6037,10 @@ class SNPObject:
         for attr in attributes:
             self_attr = getattr(self, attr, None)
             obj_attr = getattr(snpobj, attr, None)
+            if self_attr is not None and np.size(self_attr) == 0 and self.n_snps > 0:
+                self_attr = None
+            if obj_attr is not None and np.size(obj_attr) == 0 and snpobj.n_snps > 0:
+                obj_attr = None
 
             # Concatenate if both present
             if self_attr is not None and obj_attr is not None:
@@ -5309,6 +6215,9 @@ class SNPObject:
         allele indexes as `1 - allele`, while preserving missing values.
         Biallelic genotype probabilities are reordered to count the new ALT.
         Dosage flips use recorded per-call ploidy when available, or infer it from probabilities.
+        On flipped rows AF becomes 1 - AF and AC becomes AN - AC. Standard
+        allele-independent fields are retained. A warning identifies INFO tags
+        omitted because their orientation cannot be recovered from the stored INFO.
 
         Args:
             snpobj (SNPObject):
@@ -5416,6 +6325,18 @@ class SNPObject:
             called = np.isfinite(flipped_gt) & (flipped_gt >= 0)
             flipped_gt[called] = (total - flipped_gt)[called]
 
+        info = self.variants_info
+        if info is not None and len(info):
+            info = np.array(info, dtype=object, copy=True)
+            dropped = set()
+            for idx in flip_idx_query:
+                info[idx] = _flipped_variant_info(info[idx], dropped)
+            if dropped:
+                warnings.warn(
+                    "Removed INFO fields from flipped rows with unknown or unavailable allele mapping: "
+                    + ", ".join(sorted(dropped)), stacklevel=2,
+                )
+
         corrected = self if inplace else self.copy()
         # VCF reads can store single-base alleles in fixed-width string arrays.
         # Widen each column before assigning a longer insertion or deletion allele.
@@ -5426,6 +6347,8 @@ class SNPObject:
             labels = labels.astype(dtype, copy=not labels.flags.writeable)
             labels[flip_idx_query] = replacements
             corrected[field] = labels
+        if info is not None and len(info):
+            corrected.variants_info = info
         if flipped_gp is not None:
             corrected.calldata_gp[flip_idx_query] = flipped_gp
         if flipped_gt is not None:
@@ -5522,25 +6445,18 @@ class SNPObject:
         shuffle_index = np.random.permutation(self.n_snps)
 
         # Apply shuffling to all relevant attributes using the class's dictionary-like interface
-        if inplace:
-            for key in self.keys():
-                if self[key] is not None:
-                    if key in ('genotypes', 'calldata_lai', 'calldata_gp', 'calldata_ploidy'):
-                        # Genotype-like arrays are shuffled along the SNP axis.
-                        self[key] = self[key][shuffle_index, ...]
-                    elif 'variant' in key:
-                        # snpobj attributes are 1D arrays
-                        self[key] = np.asarray(self[key])[shuffle_index]
-            return None
-        else:
-            shuffled_snpobj = self.copy()
-            for key in shuffled_snpobj.keys():
-                if shuffled_snpobj[key] is not None:
-                    if key in ('genotypes', 'calldata_lai', 'calldata_gp', 'calldata_ploidy'):
-                        shuffled_snpobj[key] = shuffled_snpobj[key][shuffle_index, ...]
-                    elif 'variant' in key:
-                        shuffled_snpobj[key] = np.asarray(shuffled_snpobj[key])[shuffle_index]
-            return shuffled_snpobj
+        target = self if inplace else self.copy()
+        for key in target.keys():
+            if target[key] is not None:
+                if key in ('genotypes', 'calldata_lai', 'calldata_gp', 'calldata_ploidy'):
+                    target[key] = target[key][shuffle_index, ...]
+                elif 'variant' in key:
+                    arr = np.asarray(target[key])
+                    if arr.shape[0] == 0 and self.n_snps > 0:
+                        target[key] = None
+                        continue
+                    target[key] = arr[shuffle_index]
+        return None if inplace else target
 
     def set_empty_to_missing(self, inplace: bool = False) -> Optional['SNPObject']:
         """
@@ -5704,23 +6620,38 @@ class SNPObject:
         else:
             lai = np.zeros((n_windows, n_samples*2))
 
+        from snputils._utils.ancestry import canonical_chromosome
+
         empty_indices = np.empty(0, dtype=np.intp)
+        canonical_snps_by_chrom: Optional[Dict[str, np.ndarray]] = None
         for i, ((start, end), chrom) in enumerate(zip(physical_pos, chromosomes)):
             if window_size is not None:
                 indices = window_indices[i]
             elif np.ma.is_masked(chrom) or np.ma.is_masked(start) or np.ma.is_masked(end):
                 indices = empty_indices
             else:
-                candidates = snps_by_chrom.get(chrom, empty_indices)
+                if chrom in snps_by_chrom:
+                    candidates = snps_by_chrom[chrom]
+                else:
+                    if canonical_snps_by_chrom is None:
+                        grouped_canon: Dict[str, List[np.ndarray]] = {}
+                        for raw_chrom, raw_indices in snps_by_chrom.items():
+                            grouped_canon.setdefault(canonical_chromosome(raw_chrom), []).append(raw_indices)
+                        canonical_snps_by_chrom = {
+                            key: parts[0] if len(parts) == 1 else np.sort(np.concatenate(parts))
+                            for key, parts in grouped_canon.items()
+                        }
+                    candidates = canonical_snps_by_chrom.get(canonical_chromosome(chrom), empty_indices)
                 chrom_positions = positions[candidates]
                 indices = candidates[(chrom_positions >= start) & (chrom_positions <= end)]
             if indices.size:
-                lai[i] = mode(self.calldata_lai[indices], axis=0, nan_policy='omit').mode
+                lai[i] = self._window_ancestry_mode(self.calldata_lai[indices])
             else:
                 lai[i] = np.nan
 
         # Generate haplotype labels, e.g. "Sample1.0", "Sample1.1"
-        haplotypes = [f"{sample}.{i}" for sample in self.samples for i in range(2)]
+        sample_labels = self.samples if self.samples is not None else [f"sample_{idx}" for idx in range(n_samples)]
+        haplotypes = [f"{sample}.{i}" for sample in sample_labels for i in range(2)]
 
         # If original data was (n_snps, n_samples, 2), flatten to (n_windows, n_samples*2)
         if self.calldata_lai.ndim == 3:
@@ -5736,6 +6667,20 @@ class SNPObject:
             physical_pos=physical_pos,
             chromosomes=chromosomes
         )
+
+    @staticmethod
+    def _window_ancestry_mode(calls: np.ndarray) -> np.ndarray:
+        if np.ma.isMaskedArray(calls):
+            calls = np.where(np.ma.getmaskarray(calls), np.nan, np.asarray(calls, dtype=float))
+        if calls.dtype.kind in "iu" and calls.size:
+            minimum = int(calls.min())
+            label_count = int(calls.max()) - minimum + 1
+            if label_count <= 8:
+                labels = np.arange(label_count, dtype=calls.dtype) + calls.dtype.type(minimum)
+                counts = [np.count_nonzero(calls == label, axis=0) for label in labels]
+                # SciPy chooses the smallest label when counts tie.
+                return labels[np.argmax(counts, axis=0)]
+        return mode(calls, axis=0, nan_policy="omit").mode
 
     def save(self, file: Union[str, Path]) -> None:
         """

@@ -127,6 +127,8 @@ def _zygosity_distribution(
         missing = (gt < 0) | np.isnan(gt)
         copies = ref + alt
         valid = (copies > 0) & (copies + missing.sum(axis=2, dtype=np.int8) == 2)
+        if ploidy is not None:
+            valid &= ((ploidy == 1) | (ploidy == 2)) & (copies == ploidy)
         ref[~valid] = 0
         alt[~valid] = 0
     else:

@@ -29,11 +29,13 @@ def weighted_cmdscale(D, weights, num_dims):
     S = -H.dot(D**2).dot(H)/2
     weights_normalized = weights / weights.sum()
     S = demean(S, weights_normalized)
-    W = np.diag(weights)
-    WSW = np.matmul(np.matmul(np.sqrt(W), S), np.sqrt(W))
+    scale = np.sqrt(weights)
+    if np.any(scale == 0):
+        raise np.linalg.LinAlgError("Singular matrix")
+    WSW = (scale[:, None] * S) * scale
     svd = TruncatedSVD(num_dims, algorithm="arpack")
     svd.fit(WSW)
-    dist_transformed = np.matmul(svd.components_, np.linalg.inv(np.sqrt(W))).T
+    dist_transformed = svd.components_.T / scale[:, None]
     return dist_transformed
 
 
@@ -216,8 +218,9 @@ def distance_mat(first, second=None, dist_func = 'AP'):
     return distance
 
 
-def intersection(lst1, lst2): 
-    return list(set(lst1) & set(lst2))  
+def intersection(lst1, lst2):
+    second_set = set(lst2)
+    return [item for item in lst1 if item in second_set]  
 
 def binary_intersection(rs_ID_list):
     """                                                                                       
@@ -267,10 +270,31 @@ def build_overlap(overlap, array1_ID, array2_ID, array1, array2):
     overlap_mat   : array representing the combined genetic matrix of 
                     individuals in both arrays across their common snps.
     '''
-    index_1 = np.where(np.isin(array1_ID, overlap))[0]
-    index_2 = np.where(np.isin(array2_ID, overlap))[0]
+    overlap_set = set(overlap)
+    id_to_idx2 = {}
+    for idx, vid in enumerate(array2_ID):
+        if vid not in id_to_idx2:
+            id_to_idx2[vid] = idx
+    seen = set()
+    index_1 = []
+    index_2 = []
+    for idx1, vid in enumerate(array1_ID):
+        if vid in overlap_set and vid in id_to_idx2 and vid not in seen:
+            seen.add(vid)
+            index_1.append(idx1)
+            index_2.append(id_to_idx2[vid])
+    idx1_arr = np.asarray(index_1, dtype=np.intp)
+    idx2_arr = np.asarray(index_2, dtype=np.intp)
+    return [array1[idx1_arr], array2[idx2_arr]]
 
-    return [array1[index_1],array2[index_2]]
+
+def _as_id_array(ids, ref_ids):
+    ref_arr = np.asarray(ref_ids)
+    if ref_arr.dtype == object:
+        arr = np.empty(len(ids), dtype=object)
+        arr[:] = list(ids)
+        return arr
+    return np.asarray(ids)
 
 
 def overlap_blocks(
@@ -313,15 +337,15 @@ def overlap_blocks(
         overlap.append([1] * i)
         for j in range(i, num_arrays):
             if j == 0:
-                ind = np.where(np.isin(rs_ID_list[j], np.array(binary[ref_row][ref_col])))[0]
+                ind = np.where(np.isin(rs_ID_list[j], _as_id_array(binary[ref_row][ref_col], rs_ID_list[j])))[0]
                 overlap[i].append(masks[j][ancestry][ind, :])
             elif j == i:
-                ind = np.where(np.isin(rs_ID_list[j], binary[ref_row][j]))[0]
+                ind = np.where(np.isin(rs_ID_list[j], _as_id_array(binary[ref_row][j], rs_ID_list[j])))[0]
                 overlap[i].append(masks[j][ancestry][ind, :])
             else:
                 overlap[i].append(
                     build_overlap(
-                        np.array(binary[i][j]),
+                        binary[i][j],
                         rs_ID_list[i],
                         rs_ID_list[j],
                         masks[i][ancestry],
@@ -349,8 +373,8 @@ def convert(overlap_1, overlap_2, array, rs_IDs, distance_type):
     [reg.coef_, reg.intercept_]   : conversion matrix for distance matrix.
     
     '''
-    ind1 = np.where(np.isin(rs_IDs, overlap_1))[0]
-    ind2 = np.where(np.isin(rs_IDs, overlap_2))[0]   
+    ind1 = np.where(np.isin(rs_IDs, _as_id_array(overlap_1, rs_IDs)))[0]
+    ind2 = np.where(np.isin(rs_IDs, _as_id_array(overlap_2, rs_IDs)))[0]   
     
     logging.info("--- Number of overlapping positions: --- %s", len(ind1))
     logging.info("--- array shape: %s, array[ind1] shape: %s, array[ind2] shape: %s ---",
@@ -571,10 +595,47 @@ def combine_dist_mat(distance_list):
     return dist_mat
 
 def mean_impute(d):
+    d = np.array(d, dtype=float, copy=True)
+    if not np.isnan(d).any():
+        return d
+    n_rows, n_cols = d.shape
+    if n_rows == n_cols and n_rows > 1:
+        diag_idx = np.arange(n_rows)
+        diag_vals = d[diag_idx, diag_idx].copy()
+        work = d.copy()
+        work[diag_idx, diag_idx] = np.nan
+        valid_any = np.isfinite(work)
+        global_mean = float(np.nanmean(work)) if np.any(valid_any) else 0.0
+        col_means = np.where(
+            np.any(valid_any, axis=0),
+            np.nanmean(work, axis=0),
+            global_mean,
+        )
+        row_means = np.where(
+            np.any(valid_any, axis=1),
+            np.nanmean(work, axis=1),
+            global_mean,
+        )
+        both_observed = np.isfinite(work) & np.isfinite(work.T)
+        is_symmetric = not np.any(both_observed) or np.allclose(
+            work[both_observed], work.T[both_observed], rtol=1e-6, atol=1e-8
+        )
+        missing = np.isnan(d)
+        missing[diag_idx, diag_idx] = False
+        if np.any(missing):
+            if is_symmetric:
+                sym_fill = 0.5 * (row_means[:, None] + col_means[None, :])
+                mirror = d.T
+                d[missing] = np.where(np.isfinite(mirror[missing]), mirror[missing], sym_fill[missing])
+            else:
+                fill_matrix = np.broadcast_to(col_means[None, :], d.shape)
+                d[missing] = fill_matrix[missing]
+        if np.isnan(diag_vals).any():
+            d[diag_idx, diag_idx] = np.where(np.isnan(diag_vals), 0.0, diag_vals)
+        return d
     imp = SimpleImputer(missing_values=np.nan, strategy='mean')
     imp.fit(d)
-    d = imp.transform(d)
-    return d
+    return imp.transform(d)
 
 def additive_impute(d):
     num_missing = np.isnan(d).sum()
@@ -610,8 +671,12 @@ def remove_individuals(dist_mat, groups, weights, ind_IDs):
             f"weights={len(weights)}, ind_IDs={len(ind_IDs)}"
         )
 
-    keep_inds = np.argwhere(np.isnan(dist_mat).sum(axis=0) != n).flatten()
-    keep_inds = keep_inds[keep_inds < n]
+    if n > 1:
+        offdiag_mask = ~np.eye(n, dtype=bool)
+        all_offdiag_nan = np.all(np.isnan(dist_mat) | ~offdiag_mask, axis=0)
+        keep_inds = np.flatnonzero(~all_offdiag_nan)
+    else:
+        keep_inds = np.flatnonzero(~np.isnan(dist_mat[:, 0]))
 
     if len(keep_inds) == 0:
         raise ValueError("No valid individuals remaining after filtering (all have NaN distances)")

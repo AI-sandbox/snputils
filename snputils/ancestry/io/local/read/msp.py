@@ -61,37 +61,6 @@ class MSPReader(LAIBaseReader):
         """
         return self.__file
 
-    def _get_samples(self, msp_df: pd.DataFrame, first_lai_col_indx: int) -> List[str]:
-        """
-        Extract unique sample identifiers from the pandas DataFrame.
-
-        Args:
-            msp_df (pd.DataFrame): 
-                The DataFrame representing the `.msp` data, including LAI columns.
-            first_lai_col_indx (int): 
-                Index of the first column containing LAI data.
-
-        Returns:
-            **list:** List of unique sample identifiers.
-        """
-        # Get all columns starting from the first LAI data column
-        query_samples_dub = msp_df.columns[first_lai_col_indx:]
-
-        # Select only one of the haplotype_0/haplotype_1 samples by taking every second sample
-        single_ind_idx = np.arange(0, len(query_samples_dub), 2)
-        query_samples_sing = query_samples_dub[single_ind_idx]
-
-        # Remove the suffix from sample names to get clean identifiers
-        query_samples = [qs[:-2] for qs in query_samples_sing]
-
-        return query_samples
-
-    def _get_samples_from_haplotypes(self, haplotypes: List[str]) -> List[str]:
-        query_samples_dub = np.asarray(haplotypes, dtype=object)
-        single_ind_idx = np.arange(0, len(query_samples_dub), 2)
-        query_samples_sing = query_samples_dub[single_ind_idx]
-        return [str(qs)[:-2] for qs in query_samples_sing]
-
     def _parse_header_and_comment(self) -> tuple[Optional[str], List[str]]:
         with _open_textfile(self.file, "rt") as f:
             first_line = f.readline()
@@ -128,14 +97,17 @@ class MSPReader(LAIBaseReader):
 
         first_lai_col_indx = self._get_first_lai_col_indx(header)
         haplotypes = header[first_lai_col_indx:]
-        samples = self._get_samples_from_haplotypes(haplotypes)
+        samples = list(dict.fromkeys(name.rpartition(".")[0] for name in haplotypes))
+        ordered = [f"{sample}.{phase}" for sample in samples for phase in (0, 1)]
+        if "" in samples or set(ordered) != set(haplotypes):
+            raise ValueError("MSP samples must each have a .0 and a .1 haplotype column.")
         ancestry_map = self._get_ancestry_map_from_comment(comment) if comment is not None else None
 
         return MSPMetadata(
             header=header,
             comment=comment,
             first_lai_col_indx=first_lai_col_indx,
-            haplotypes=haplotypes,
+            haplotypes=ordered,
             samples=samples,
             ancestry_map=ancestry_map,
             has_physical_pos=("spos" in header and "epos" in header),
@@ -164,28 +136,21 @@ class MSPReader(LAIBaseReader):
             spos_col_idx = column_index["spos"]
             epos_col_idx = column_index["epos"]
 
-        if sample_indices is None:
-            hap_col_indices = list(range(first_lai_col_indx, len(header)))
-        else:
+        selected_samples = metadata.samples
+        if sample_indices is not None:
             sample_indices = np.asarray(sample_indices, dtype=np.int64)
             if sample_indices.size == 0:
                 raise ValueError("sample_indices cannot be empty.")
             if np.any(sample_indices < 0) or np.any(sample_indices >= len(metadata.samples)):
                 raise ValueError("sample_indices contain out-of-bounds sample indexes.")
 
-            hap_indices = np.empty(sample_indices.size * 2, dtype=np.int64)
-            hap_indices[0::2] = 2 * sample_indices
-            hap_indices[1::2] = 2 * sample_indices + 1
-            hap_col_indices = (first_lai_col_indx + hap_indices).astype(np.int64).tolist()
+            selected_samples = [metadata.samples[i] for i in sample_indices]
 
+        selected_haplotypes = [f"{sample}.{phase}" for sample in selected_samples for phase in (0, 1)]
+        hap_col_indices = [column_index[name] for name in selected_haplotypes]
         n_selected_haps = len(hap_col_indices)
         n_total_haps = len(metadata.haplotypes)
-        all_haps_selected = (
-            n_selected_haps == n_total_haps
-            and n_selected_haps > 0
-            and hap_col_indices[0] == first_lai_col_indx
-            and hap_col_indices[-1] == (len(header) - 1)
-        )
+        all_haps_selected = hap_col_indices == list(range(first_lai_col_indx, len(header)))
 
         # Pre-compute relative indices for the sample-subset path so the
         # inner loop can use np.fromstring (C-level) + numpy fancy indexing
@@ -198,7 +163,7 @@ class MSPReader(LAIBaseReader):
         row_in_chunk = 0
         window_start = 0
         chromosomes_chunk = np.empty(int(chunk_size), dtype=object)
-        lai_chunk = np.empty((int(chunk_size), n_selected_haps), dtype=np.uint8)
+        lai_chunk = np.empty((int(chunk_size), n_selected_haps), dtype=np.int16)
         physical_pos_chunk = (
             np.empty((int(chunk_size), 2), dtype=np.int64)
             if metadata.has_physical_pos
@@ -230,7 +195,7 @@ class MSPReader(LAIBaseReader):
                     physical_pos_chunk[row_in_chunk, 0] = int(fields[spos_col_idx])
                     physical_pos_chunk[row_in_chunk, 1] = int(fields[epos_col_idx])
 
-                lai_row = np.fromstring(fields[first_lai_col_indx], sep="\t", dtype=np.uint8)
+                lai_row = np.fromstring(fields[first_lai_col_indx], sep="\t", dtype=np.int16)
 
                 if all_haps_selected:
                     if lai_row.size != n_selected_haps:
@@ -250,17 +215,23 @@ class MSPReader(LAIBaseReader):
                 row_in_chunk += 1
                 if row_in_chunk == chunk_size:
                     window_indexes = np.arange(window_start, window_start + row_in_chunk, dtype=np.int64)
+                    out_lai = (
+                        lai_chunk.astype(np.uint8, copy=False)
+                        if (lai_chunk.size == 0 or (lai_chunk.min() >= 0 and lai_chunk.max() <= 255))
+                        else lai_chunk
+                    )
                     yield {
                         "window_indexes": window_indexes,
                         "chromosomes": chromosomes_chunk,
                         "physical_pos": physical_pos_chunk,
-                        "lai": lai_chunk,
+                        "haplotypes": selected_haplotypes,
+                        "lai": out_lai,
                     }
 
                     window_start += row_in_chunk
                     row_in_chunk = 0
                     chromosomes_chunk = np.empty(int(chunk_size), dtype=object)
-                    lai_chunk = np.empty((int(chunk_size), n_selected_haps), dtype=np.uint8)
+                    lai_chunk = np.empty((int(chunk_size), n_selected_haps), dtype=np.int16)
                     if metadata.has_physical_pos:
                         physical_pos_chunk = np.empty((int(chunk_size), 2), dtype=np.int64)
                     else:
@@ -268,6 +239,9 @@ class MSPReader(LAIBaseReader):
 
         if row_in_chunk > 0:
             window_indexes = np.arange(window_start, window_start + row_in_chunk, dtype=np.int64)
+            tail_lai = lai_chunk[:row_in_chunk]
+            if tail_lai.size == 0 or (tail_lai.min() >= 0 and tail_lai.max() <= 255):
+                tail_lai = tail_lai.astype(np.uint8, copy=False)
             yield {
                 "window_indexes": window_indexes,
                 "chromosomes": chromosomes_chunk[:row_in_chunk],
@@ -276,7 +250,8 @@ class MSPReader(LAIBaseReader):
                     if physical_pos_chunk is not None
                     else None
                 ),
-                "lai": lai_chunk[:row_in_chunk],
+                "haplotypes": selected_haplotypes,
+                "lai": tail_lai,
             }
 
     def _get_ancestry_map_from_comment(self, comment: str) -> Dict[str, str]:
@@ -371,13 +346,13 @@ class MSPReader(LAIBaseReader):
         header = metadata.header
 
         # Read the main data into a DataFrame, skipping comment lines
-        msp_df = pd.read_csv(self.file, sep="\t", comment="#", names=header)
+        with _open_textfile(self.file) as handle:
+            msp_df = pd.read_csv(handle, sep="\t", comment="#", names=header)
 
         # Extract chromosomes data
         chromosomes = msp_df['#chm'].astype(str).to_numpy()
 
         # Extract physical positions (if available)
-        column_counter = metadata.first_lai_col_indx
         if metadata.has_physical_pos:
             physical_pos = msp_df[['spos', 'epos']].to_numpy()
         else:
@@ -399,7 +374,11 @@ class MSPReader(LAIBaseReader):
             log.warning("Window sizes ('n snps') not found.")
         
         # Extract LAI data (haplotype-level)
-        lai = msp_df.iloc[:, column_counter:].to_numpy(dtype=np.uint8, copy=False)
+        raw_lai = msp_df[metadata.haplotypes].to_numpy(dtype=np.int16, copy=False)
+        if raw_lai.size == 0 or (raw_lai.min() >= 0 and raw_lai.max() <= 255):
+            lai = raw_lai.astype(np.uint8, copy=False)
+        else:
+            lai = raw_lai
 
         # Extract haplotype identifiers
         haplotypes = metadata.haplotypes
@@ -417,8 +396,10 @@ class MSPReader(LAIBaseReader):
                 f"Expected {int(lai.shape[1] / 2)} samples (derived from LAI data); found {n_samples}."
             )
         
+        from snputils._utils.ancestry import known_lai_values
+
         # Count number of unique ancestries in the LAI data
-        n_ancestries = len(np.unique(lai))
+        n_ancestries = len(np.unique(known_lai_values(lai)))
 
         # Parse ancestry map from the comment (if available)
         ancestry_map = None

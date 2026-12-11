@@ -1,6 +1,6 @@
 # Processing
 
-Classes for PCA, missing-data PCA with local-ancestry masking, and multi-array ancestry-specific MDS. All three accept `SNPObject` inputs directly and expose `X_new_` after fitting. Embedding tables can be exported with the helper functions below.
+Classes for PCA, variant-block streaming PCA, missing-data PCA with local-ancestry masking, and multi-array ancestry-specific MDS. `PCA`, `mdPCA`, and `maasMDS` accept `SNPObject` inputs directly and expose `X_new_` after fitting, while `StreamingPCA` fits exact PCs directly from repeatable readers in variant blocks. Embedding tables can be exported with the helper functions below.
 
 ```{eval-rst}
 .. autoclass:: snputils.processing.pca.PCA
@@ -9,6 +9,11 @@ Classes for PCA, missing-data PCA with local-ancestry masking, and multi-array a
 
 ```{eval-rst}
 .. autoclass:: snputils.processing.pca.TorchPCA
+   :members:
+```
+
+```{eval-rst}
+.. autoclass:: snputils.processing.streaming_pca.StreamingPCA
    :members:
 ```
 

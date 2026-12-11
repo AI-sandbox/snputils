@@ -750,20 +750,23 @@ class mdPCA:
         strength_matrix /= X.shape[1]
         return strength_matrix
 
-    def _cov(self, x, *, preserve_undefined=False):
+    @staticmethod
+    def _pairwise_covariance(x, *, preserve_undefined=False):
         ddof = 1
         x = np.ma.array(x, ndmin=2, copy=True, dtype=np.float32)
         xmask = np.ma.getmaskarray(x)
         xnotmask = np.logical_not(xmask).astype(np.float32)
         fact = np.dot(xnotmask, xnotmask.T) * 1. - ddof
         del xnotmask
-        gc.collect()
-        result = np.ma.dot(x, x.T, strict=False) / fact
-        x = x.data
-        strength_vec = self._compute_strength_vector(x)
-        strength_mat = self._compute_strength_matrix(x)
-        covariance = result.filled(np.nan) if preserve_undefined else result.data.squeeze()
-        return covariance, strength_vec, strength_mat
+        with np.errstate(divide="ignore", invalid="ignore"):
+            result = np.ma.dot(x, x.T, strict=False) / fact
+        result = np.ma.masked_where(fact <= 0, result)
+        return result.filled(np.nan) if preserve_undefined else result.filled(0.0).squeeze()
+
+    def _cov(self, x, *, preserve_undefined=False):
+        covariance = self._pairwise_covariance(x, preserve_undefined=preserve_undefined)
+        values = np.ma.array(x, dtype=np.float32, ndmin=2, copy=False).data
+        return covariance, self._compute_strength_vector(values), self._compute_strength_matrix(values)
 
     @staticmethod
     def _demean(S, w):
@@ -800,19 +803,20 @@ class mdPCA:
     def _weighted_cov_pca(self, X_incomplete, weights, covariance_matrix_file, n_components):
         start_time = time.time()
         X_incomplete = np.ma.array(X_incomplete, mask=np.isnan(X_incomplete))
-        S, _, _ = self._cov(X_incomplete)
+        S = self._pairwise_covariance(X_incomplete)
         logging.info("Covariance Matrix --- %s seconds ---" % (time.time() - start_time))
         weights_normalized = weights / weights.sum()
         S = self._demean(S, weights_normalized)
-        W = np.diag(weights)
-        WSW = np.matmul(np.matmul(np.sqrt(W), S), np.sqrt(W))
+        scale = np.sqrt(weights)
+        if np.any(scale == 0):
+            raise np.linalg.LinAlgError("Singular matrix")
+        WSW = (scale[:, None] * S) * scale
         if covariance_matrix_file:
             np.save(covariance_matrix_file, S.data)
         svd = TruncatedSVD(n_components, algorithm="arpack")
         svd.fit(WSW)
-        U = np.matmul(svd.components_, np.linalg.inv(np.sqrt(W))).T
-        D = np.diag(np.sqrt(svd.singular_values_))
-        T = np.matmul(U, D)
+        U = svd.components_.T / scale[:, None]
+        T = U * np.sqrt(svd.singular_values_)
         total_var = np.trace(S)
         for i in range(n_components):
             pc_percentvar = 100 * svd.singular_values_[i] / total_var
@@ -907,9 +911,12 @@ class mdPCA:
             T_filled = np.matmul(U_nonmissing, D_nonmissing)
             i_filled = nonmissing
             T[nonmissing] = T_filled
+            notmask = (~np.isnan(X_incomplete)).astype(np.float32)
+            shared_counts = np.dot(notmask, notmask.T)
             for i in missing_sorted:
                 S_i = S[i][i_filled]
-                W_i = np.diag(strength_mat[i][i_filled])
+                w_vec = np.where(shared_counts[i, i_filled] > 1, strength_mat[i][i_filled], 0.0)
+                W_i = np.diag(w_vec)
                 A = np.matmul(W_i, T_filled)
                 b = np.matmul(W_i, S_i)
                 t = np.linalg.lstsq(A, b, rcond=None)[0]
@@ -1028,9 +1035,12 @@ class mdPCA:
             T_filled = np.matmul(U_nonmissing, D_nonmissing)
             i_filled = nonmissing
             T[nonmissing] = T_filled
+            notmask = (~np.isnan(X_incomplete)).astype(np.float32)
+            shared_counts = np.dot(notmask, notmask.T)
             for i in missing_sorted:
                 S_i = S[i][i_filled]
-                W_i = np.diag(strength_mat[i][i_filled])
+                w_vec = np.where(shared_counts[i, i_filled] > 1, strength_mat[i][i_filled], 0.0)
+                W_i = np.diag(w_vec)
                 A = np.matmul(W_i, T_filled)
                 b = np.matmul(W_i, S_i)
                 t = np.linalg.lstsq(A, b, rcond=None)[0]

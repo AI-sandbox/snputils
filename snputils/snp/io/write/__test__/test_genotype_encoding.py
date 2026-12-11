@@ -42,6 +42,17 @@ def test_hardcall_conversion_preserves_nan_as_missing():
     np.testing.assert_array_equal(observed, np.array([[0, 1, 2, -9]], dtype=np.int8))
 
 
+def test_integer_hardcall_conversion_preserves_missing_alleles_before_narrowing():
+    alleles = np.array([[[1, 0], [-256, 1], [1, -257], [1, 1]]], dtype=np.int16)
+    original = alleles.copy()
+
+    observed = phased_to_hardcalls(alleles, rename_missing_values=True, before=-9, after=-7)
+
+    assert observed.dtype == np.int8
+    np.testing.assert_array_equal(observed, [[1, -7, -7, 2]])
+    np.testing.assert_array_equal(alleles, original)
+
+
 def test_flat_phased_alleles_keep_multiallelic_integer_indexes():
     observed = phased_to_flat_alleles(
         np.array([[[0, 2], [1, -1]]]),

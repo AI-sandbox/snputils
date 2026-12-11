@@ -48,6 +48,41 @@ def test_vcf_writer_roundtrips_sampleless_annotation_only_vcf(tmp_path):
     np.testing.assert_array_equal(observed.variants_info.astype(str), snpobj.variants_info.astype(str))
 
 
+@pytest.mark.parametrize("suffix", [".vcf", ".vcf.gz"])
+@pytest.mark.parametrize("sample_count", [0, 2])
+def test_vcf_writer_preserves_output_across_prefix_blocks(tmp_path, monkeypatch, suffix, sample_count):
+    snpobj = SNPObject(
+        genotypes=np.tile([[[0, 1], [-1, 1]]], (5, 1, 1)).astype(np.int8)[:, :sample_count],
+        samples=np.array(["S1", "S2"])[:sample_count],
+        variants_chrom=np.array(["1", "1", "1", "2", "2"]),
+        variants_pos=np.array([100, 200, 300, 100, 200]),
+        variants_id=np.array(["v1", "v2", "v3", "v4", "v5"]),
+        variants_ref=np.array(["A", "C", "G", "T", "A"]),
+        variants_alt=np.array(["G", "A", "A,T", "C", "<DEL>"]),
+        variants_qual=np.array([np.nan, 5, 10, 15, 20]),
+        variants_filter_pass=np.array([True, False, True, True, False]),
+        variants_info=np.array(["NOTE=café", ".", "AF=0.125", ".", "END=250"]),
+    )
+    single_block = tmp_path / f"single_block{suffix}"
+    multiple_blocks = tmp_path / f"multiple_blocks{suffix}"
+    VCFWriter(snpobj, single_block, phased=True).write()
+
+    monkeypatch.setattr("snputils.snp.io.write.vcf._PREFIX_BLOCK_ROWS", 2)
+    VCFWriter(snpobj, multiple_blocks, phased=True).write()
+
+    assert multiple_blocks.read_bytes() == single_block.read_bytes()
+    if suffix == ".vcf.gz":
+        contents = gzip.decompress(multiple_blocks.read_bytes()).decode("utf-8")
+    else:
+        contents = multiple_blocks.read_text(encoding="utf-8")
+    assert "##INFO=<ID=END," in contents
+    third_record = [line for line in contents.splitlines() if not line.startswith("#")][2]
+    expected = "1\t300\tv3\tG\tA,T\t10.0\tPASS\tAF=0.125"
+    if sample_count:
+        expected += "\tGT\t0|1\t.|1"
+    assert third_record == expected
+
+
 def test_vcf_writer_roundtrips_missing_genotypes(tmp_path):
     path = tmp_path / "missing.vcf"
     genotypes = np.array([[[0, 1], [-1, -1]], [[1, -1], [1, 1]]], dtype=np.int8)
@@ -178,6 +213,8 @@ def test_vcf_writer_rejects_unmatched_negative_alleles(tmp_path, allele, options
         ([1, -9], -9, 0.0, "1/0"),
         ([-1, -9], -1, 0, "0/0"),
         ([1.0, np.nan], np.nan, ".", "1/."),
+        (np.array([99, 1], dtype=np.uint64), 99, ".", "./1"),
+        (np.array([1, np.iinfo(np.uint64).max], dtype=np.uint64), np.iinfo(np.uint64).max, ".", "1/."),
     ],
 )
 def test_vcf_writer_encodes_custom_missing_marker(tmp_path, alleles, before, after, expected):
@@ -189,6 +226,16 @@ def test_vcf_writer_encodes_custom_missing_marker(tmp_path, alleles, before, aft
 
     assert path.read_text().splitlines()[-1].split("\t")[-1] == expected
     np.testing.assert_array_equal(snpobj.genotypes, original)
+
+
+def test_vcf_writer_rejects_uint64_allele_overflow_when_replacing_missing(tmp_path):
+    path = tmp_path / "overflow.vcf"
+    snpobj = _single_sample_snpobj(np.array([99, np.iinfo(np.uint64).max], dtype=np.uint64))
+
+    with pytest.raises(ValueError, match="out of range"):
+        VCFWriter(snpobj, path).write(before=99)
+
+    assert not path.exists()
 
 
 @pytest.mark.parametrize(
@@ -232,3 +279,123 @@ def test_vcf_writer_checks_only_alleles_emitted_at_each_record(tmp_path):
         VCFWriter(snpobj, path).write(after=2, chrom_partition=True)
     assert not (tmp_path / "mixed_1.vcf").exists()
     assert not (tmp_path / "mixed_2.vcf").exists()
+
+
+@pytest.mark.parametrize("phased", [True, False])
+def test_vcf_writer_parallel_bgzf_multidigit_big_endian_and_float32_metadata(tmp_path, phased):
+    import errno
+    import gzip
+    from pathlib import Path
+    from snputils.snp.io.write import _vcf
+
+    rng = np.random.default_rng(2026)
+    n_variants, n_samples = 180, 220
+    gt = rng.integers(0, 2, size=(n_variants, n_samples, 2), dtype=np.int16)
+    gt[rng.random((n_variants, n_samples)) < 0.04] = -1
+    alt_12 = ",".join(["G", "T", "C", "AA", "AC", "AG", "AT", "CA", "CC", "CG", "CT", "GA"])
+    gt[5, :4] = np.array([[0, 12], [-1, 10], [11, -1], [-1, -1]], dtype=np.int16)
+
+    alts = np.array(["G", "T", "C", "A"], dtype=object)[rng.integers(0, 4, size=n_variants)]
+    alts[5] = alt_12
+    snpobj = SNPObject(
+        genotypes=gt,
+        samples=np.array([f"S{i:04d}" for i in range(n_samples)], dtype=object),
+        variants_chrom=np.array(["1"] * 90 + ["2"] * 90, dtype=object),
+        variants_pos=np.arange(100, 100 + n_variants * 10, 10, dtype=np.int64),
+        variants_id=np.array([f"rs{i}" for i in range(n_variants)], dtype=object),
+        variants_ref=np.full(n_variants, "A", dtype=object),
+        variants_alt=alts,
+    )
+    snpobj_be = SNPObject(
+        genotypes=gt.astype(">i2"),
+        samples=snpobj.samples,
+        variants_chrom=snpobj.variants_chrom,
+        variants_pos=snpobj.variants_pos,
+        variants_id=snpobj.variants_id,
+        variants_ref=snpobj.variants_ref,
+        variants_alt=snpobj.variants_alt,
+    )
+
+    vcf_native = tmp_path / "native.vcf"
+    vcf_be = tmp_path / "big_endian.vcf"
+    gz_1 = tmp_path / "native_1.vcf.gz"
+    gz_4 = tmp_path / "native_4.vcf.gz"
+    VCFWriter(snpobj, vcf_native, phased=phased, n_jobs=1).write()
+    VCFWriter(snpobj_be, vcf_be, phased=phased, n_jobs=1).write()
+    VCFWriter(snpobj, gz_1, phased=phased, n_jobs=1).write()
+    VCFWriter(snpobj_be, gz_4, phased=phased, n_jobs=4).write()
+
+    raw_bytes = vcf_native.read_bytes()
+    assert len(raw_bytes) > 140_000
+    assert vcf_be.read_bytes() == raw_bytes
+    assert gz_1.read_bytes() == gz_4.read_bytes()
+    assert gzip.decompress(gz_4.read_bytes()) == raw_bytes
+    sep = "|" if phased else "/"
+    data_lines = [x for x in raw_bytes.decode("utf-8").splitlines() if not x.startswith("#")]
+    assert data_lines[5].split("\t")[9:13] == [f"0{sep}12", f".{sep}10", f"11{sep}.", f".{sep}."]
+
+    # Direct C big-endian buffer & float32 metadata formatting check
+    gt_direct_be = np.ascontiguousarray(np.array([[[0, 2], [-1, 1]]], dtype=">i4"))
+    pref = b"1\t100\trs1\tA\tG,T\t.\tPASS\t.\tGT\t"
+    _vcf.write_vcf_records(
+        str(tmp_path / "direct_be.vcf"),
+        b"##fileformat=VCFv4.1\n",
+        pref,
+        np.array([0, len(pref)], dtype=np.int64),
+        gt_direct_be,
+        1 if phased else 0,
+        0,
+        1,
+    )
+    assert (tmp_path / "direct_be.vcf").read_text().splitlines()[-1].endswith(f"0{sep}2\t.{sep}1")
+
+    snp_f32 = SNPObject(
+        genotypes=np.array([[[0, 1]]], dtype=">i2"),
+        samples=np.array(["S1"]),
+        variants_chrom=np.array([1.1], dtype=np.float32),
+        variants_pos=np.array([10.5], dtype=np.float32),
+        variants_id=np.array([2.2], dtype=np.float32),
+        variants_ref=np.array([3.3], dtype=np.float32),
+        variants_alt=np.array([4.4], dtype=np.float32),
+    )
+    f32_path = tmp_path / "f32_meta.vcf"
+    VCFWriter(snp_f32, f32_path, phased=phased).write()
+    assert f32_path.read_text().splitlines()[-1].split("\t")[:5] == ["1.1", "10.5", "2.2", "3.3", "4.4"]
+
+    if Path("/dev/full").exists():
+        big_pref = b"1\t100\trs1\tA\tG\t.\tPASS\t.\tGT\t" * 180
+        with pytest.raises(OSError) as exc_info:
+            _vcf.write_vcf_records(
+                "/dev/full",
+                b"##fileformat=VCFv4.1\n",
+                big_pref,
+                np.arange(0, 181 * 26, 26, dtype=np.int64),
+                gt,
+                1 if phased else 0,
+                1,
+                4,
+            )
+        assert exc_info.value.errno == errno.ENOSPC
+
+
+@pytest.mark.parametrize("inplace", [True, False])
+def test_flip_reorients_info_and_calls_in_exported_vcf(tmp_path, inplace):
+    info = np.array(["AC=1;AN=4;AF=0.25;DP=11;ANN=G|missense", "AC=0;AN=4;AF=0"])
+    obj = SNPObject(
+        samples=np.array(["s0", "s1"]), variants_id=np.array(["v0", "v1"]), variants_pos=np.array([1, 2]),
+        variants_chrom=np.array(["1", "1"]), variants_ref=np.array(["A", "A"]), variants_alt=np.array(["G", "G"]),
+        variants_info=info, genotypes=np.array([[[0, 0], [0, 1]], [[0, 0], [0, 0]]]),
+    )
+    ref = SNPObject(variants_chrom=obj.variants_chrom, variants_pos=obj.variants_pos,
+                    variants_ref=np.array(["G", "A"]), variants_alt=np.array(["A", "G"]))
+    with pytest.warns(UserWarning, match="ANN"):
+        result = obj.correct_flipped_variants(ref, inplace=inplace)
+    if not inplace:
+        np.testing.assert_array_equal(obj.variants_info, info)
+    path = tmp_path / "aligned.vcf"
+    (obj if inplace else result).save_vcf(path)
+    flipped, unchanged = [line.split("\t") for line in path.read_text().splitlines() if not line.startswith("#")]
+    assert flipped[3:5] == ["G", "A"]
+    assert flipped[7] == "AC=3;AN=4;AF=0.75;DP=11"
+    assert flipped[9:] == ["1/1", "1/0"]
+    assert unchanged[7] == info[1]

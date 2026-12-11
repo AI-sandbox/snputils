@@ -140,12 +140,20 @@ class AdmixtureMappingVCFWriter:
                 pos_list = None
                 variants_info = None
 
-            # Modify LAI data values to simulate a SNP file
-            # The positions in LAI corresponding to the current ancestry key are mapped to 1, and the rest to 0
-            
-            match = (self.laiobj.lai == ancestry)
-            match = match.view(np.int8)
-            match = match.reshape(len(self.laiobj.lai),int(len(self.laiobj.lai[0])/2), 2 )
+            # Modify LAI data values to simulate a SNP file.
+            # Matching haplotypes are encoded as ALT ('T', allele 1), other known ancestries as
+            # REF ('A', allele 0), and missing ancestry calls as -1 ('.'). For PLINK 2 `--glm`,
+            # pass `omit-ref` so A1 is always ALT ('T').
+            from snputils._utils.ancestry import known_lai_mask
+
+            aligned_lai = self.laiobj._lai_for_samples(self.laiobj.samples)
+            known_3d = known_lai_mask(aligned_lai).reshape(
+                len(aligned_lai), int(len(aligned_lai[0]) / 2), 2
+            )
+            match = (aligned_lai == ancestry).astype(np.int8, copy=True)
+            match = match.reshape(len(aligned_lai), int(len(aligned_lai[0]) / 2), 2)
+            if not np.all(known_3d):
+                match[~known_3d] = -1
 
 
             # Set up VCF-related data
@@ -173,7 +181,7 @@ class AdmixtureMappingVCFWriter:
             # Log the start of the VCF file writing process
             log.info(f"Writing VCF file for ancestry '{anc_string}' to '{output_file}'...")
 
-            vcf_writer = VCFWriter(variant_data_obj, output_file)
+            vcf_writer = VCFWriter(variant_data_obj, output_file, phased=True)
             vcf_writer.write(variants_info=variants_info)
 
             log.info(f"Finished writing VCF file for ancestry '{anc_string}' to '{output_file}'.")

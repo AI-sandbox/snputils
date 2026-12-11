@@ -292,12 +292,14 @@ def _distance_block_labels(chrom: Sequence[Any], distance: Sequence[Union[int, f
     if np.any(~np.isfinite(dist_arr)):
         raise ValueError("Distance values must be finite for distance-based blocking.")
 
+    from snputils._utils.ancestry import canonical_chromosome
+
     labels: List[str] = []
     current_chrom: Optional[str] = None
     block_start = -np.inf
     block_index = -1
     for chrom_value, dist_value in zip(chrom_arr, dist_arr):
-        chrom_key = str(chrom_value)
+        chrom_key = canonical_chromosome(chrom_value)
         if current_chrom != chrom_key or float(dist_value) - block_start >= block_size:
             current_chrom = chrom_key
             block_start = float(dist_value)
@@ -328,7 +330,7 @@ def _population_pair_indices(pops: Sequence[str]) -> Iterable[Tuple[int, int]]:
 
 
 def _ordered_pair(pop1: str, pop2: str) -> Tuple[str, str]:
-    return (pop1, pop2) if pop1.encode("utf-8") <= pop2.encode("utf-8") else (pop2, pop1)
+    return (pop1, pop2) if (pop1.lower(), pop1) <= (pop2.lower(), pop2) else (pop2, pop1)
 
 
 def _pair_path_parts(pop1: str, pop2: str) -> Tuple[str, str]:
@@ -346,7 +348,7 @@ def _pair_f2_blocks(
     apply_correction: bool,
     force_zero: bool,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    valid = np.isfinite(p1) & np.isfinite(p2)
+    valid = np.isfinite(p1) & np.isfinite(p2) & (n1 > 0) & (n2 > 0)
     if apply_correction:
         with np.errstate(divide="ignore", invalid="ignore"):
             denom1 = np.maximum(1.0, n1 - 1.0)
@@ -370,7 +372,7 @@ def _pair_ap_blocks(
     block_ids: np.ndarray,
     block_lengths: np.ndarray,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    valid = np.isfinite(p1) & np.isfinite(p2)
+    valid = np.isfinite(p1) & np.isfinite(p2) & (n1 > 0) & (n2 > 0)
     with np.errstate(invalid="ignore"):
         values = (p1 * p2 + (1.0 - p1) * (1.0 - p2)) / 2.0
     values = np.where(valid, values, 0.0)

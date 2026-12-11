@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     from snputils.snp.genobj.snpobj import SNPObject
 
 from snputils._utils.printing import array_shape, format_repr
-from snputils._utils.ancestry import known_lai_values, snp_indices_by_chromosome
+from snputils._utils.ancestry import align_lai_columns, canonical_chromosome, known_lai_mask, known_lai_values, snp_indices_by_chromosome
 from .base import AncestryObject
 
 log = logging.getLogger(__name__)
@@ -195,7 +195,7 @@ class LocalAncestryObject(AncestryObject):
         if self.__samples is not None:
             return self.__samples
         elif self.__haplotypes is not None:
-            return [_sample_id_from_haplotype(hap) for hap in self.__haplotypes][::2]
+            return list(dict.fromkeys(_sample_id_from_haplotype(hap) for hap in self.__haplotypes))
         else:
             return None
     
@@ -618,6 +618,65 @@ class LocalAncestryObject(AncestryObject):
             laiobj['lai'] = filtered_lai
             return laiobj
 
+    def _windows_by_chromosome(self):
+        """Index windows by the same chromosome names used by the streaming mapper."""
+        import pandas as pd
+
+        starts = self.physical_pos[:, 0]
+        ends = self.physical_pos[:, 1]
+        missing_ends = pd.isna(np.asarray(ends)) | np.ma.getmask(ends)
+        has_missing_ends = bool(np.any(missing_ends))
+        groups = {}
+        for chrom, rows in snp_indices_by_chromosome(self.chromosomes, starts).items():
+            if has_missing_ends:
+                rows = rows[~missing_ends[rows]]
+            groups.setdefault(canonical_chromosome(chrom), []).append(rows)
+        raw_starts = np.asarray(starts)
+        for chrom, parts in groups.items():
+            rows = parts[0] if len(parts) == 1 else np.sort(np.concatenate(parts))
+            if rows.size > 1 and np.any(raw_starts[rows[1:]] < raw_starts[rows[:-1]]):
+                rows = rows[np.argsort(raw_starts[rows], kind="stable")]
+            groups[chrom] = rows
+        return groups
+
+    def _snp_window_indices(self, chromosomes: np.ndarray, positions: np.ndarray, window_groups=None) -> np.ndarray:
+        """Return each SNP's window index, with -1 for unassigned SNPs."""
+        if len(positions) != len(chromosomes):
+            raise ValueError("`variants_pos` and `variants_chrom` must have the same length.")
+        if window_groups is None:
+            window_groups = self._windows_by_chromosome()
+        result = np.full(len(positions), -1, dtype=np.intp)
+        for chrom, rows in snp_indices_by_chromosome(chromosomes, positions).items():
+            windows = window_groups.get(canonical_chromosome(chrom))
+            if windows is None or windows.size == 0:
+                continue
+            pos = np.asarray(positions)[rows]
+            within = np.searchsorted(self.physical_pos[windows, 0], pos, side="right") - 1
+            ends = self.physical_pos[windows, 1]
+            valid = (within >= 0) & (pos <= ends[within])
+            result[rows[valid]] = windows[within[valid]]
+            if valid.all() or not np.any(ends[1:] < ends[:-1]):
+                continue
+
+            # A nested window can end before an earlier window. For misses,
+            # sweep in position order, keeping the latest covering window on top.
+            misses = np.flatnonzero(~valid & (within >= 0))
+            active = []
+            next_window = 0
+            for i in misses[np.argsort(pos[misses])]:
+                active.extend(range(next_window, within[i] + 1))
+                next_window = within[i] + 1
+                while active and ends[active[-1]] < pos[i]:
+                    active.pop()
+                if active:
+                    result[rows[i]] = windows[active[-1]]
+        return result
+
+    def _lai_for_samples(self, samples):
+        if samples is None:
+            return self.lai
+        return align_lai_columns(self.lai, self.haplotypes, self.samples, samples)
+
     def convert_to_snp_level(
         self,
         snpobject: Optional['SNPObject'] = None,
@@ -628,7 +687,8 @@ class LocalAncestryObject(AncestryObject):
         variants_filter_pass: Optional[np.ndarray] = None,
         variants_id: Optional[np.ndarray] = None,
         variants_qual: Optional[np.ndarray] = None,
-        lai_format: str = "3D"
+        lai_format: str = "3D",
+        inplace: bool = True,
     ) -> 'SNPObject':
         """
         Convert `self` into a `snputils.snp.genobj.SNPObject` SNP-level Local Ancestry Information (LAI), 
@@ -637,11 +697,15 @@ class LocalAncestryObject(AncestryObject):
         If SNP positions (`variants_pos`) and/or chromosomes (`variants_chrom`) are not specified, the method generates 
         SNPs uniformly across the start and end positions of each genomic window. Otherwise, the provided SNP 
         coordinates are used to assign ancestry values based on their respective windows.
+        At overlapping positions, the covering window with the latest start takes
+        precedence. For equal starts, the later input row takes precedence.
         SNPs with null or masked chromosome labels or positions retain missing ancestry (``-1``)
         and produce one warning per conversion.
 
         If a `SNPObject` is provided, its attributes are used unless explicitly overridden by the function arguments.
-        In that case, the SNPObject is updated with the (optional) new attributes and the computed `calldata_lai`, then returned.
+        Named genotype samples select the matching LAI haplotypes in genotype sample
+        and phase order. With unnamed genotype samples, LAI columns retain their input order.
+        The SNPObject is updated with the computed `calldata_lai` and returned.
 
         Args:
             snpobject (SNPObject, optional):
@@ -690,18 +754,54 @@ class LocalAncestryObject(AncestryObject):
             if variants_qual is None:
                 variants_qual = snpobject.variants_qual
 
-        n_samples = self.n_samples
-        lai_reshaped = self.lai.reshape(self.n_windows, n_samples, 2).astype(int) if lai_format == "3D" else None
+        lai_raw = self._lai_for_samples(snpobject.samples) if snpobject is not None else self.lai
+        n_samples = lai_raw.shape[1] // 2
+        if snpobject is not None and snpobject.genotypes is not None and snpobject.genotypes.shape[1] != n_samples:
+            raise ValueError("LAI sample count does not match SNP sample count.")
+        known_mask = known_lai_mask(lai_raw)
+        raw_values = np.asarray(lai_raw)
+        if np.issubdtype(raw_values.dtype, np.number):
+            known_nums = raw_values[known_mask]
+            max_val = int(np.max(known_nums)) if known_nums.size else 0
+            min_val = int(np.min(known_nums)) if known_nums.size else 0
+            if min_val >= np.iinfo(np.int16).min and max_val <= np.iinfo(np.int16).max:
+                out_dtype = np.int16
+            elif min_val >= np.iinfo(np.int32).min and max_val <= np.iinfo(np.int32).max:
+                out_dtype = np.int32
+            else:
+                out_dtype = np.int64
+            missing_sentinel = out_dtype(-1)
+            lai = np.full(raw_values.shape, missing_sentinel, dtype=out_dtype)
+            if np.any(known_mask):
+                lai[known_mask] = np.rint(raw_values[known_mask]).astype(out_dtype)
+        else:
+            out_dtype = object
+            missing_sentinel = "-1"
+            lai = np.full(raw_values.shape, missing_sentinel, dtype=object)
+            if np.any(known_mask):
+                lai[known_mask] = raw_values[known_mask]
+        lai_reshaped = lai.reshape(self.n_windows, n_samples, 2) if lai_format == "3D" else None
 
         if variants_pos is None or variants_chrom is None:
             # Generate all SNP positions and corresponding chromosome labels between window boundaries
+            import pandas as pd
+
+            starts = self.physical_pos[:, 0]
+            ends = self.physical_pos[:, 1]
+            missing_coords = (
+                pd.isna(np.asarray(self.chromosomes)) | np.ma.getmask(self.chromosomes)
+                | pd.isna(np.asarray(starts)) | np.ma.getmask(starts)
+                | pd.isna(np.asarray(ends)) | np.ma.getmask(ends)
+            )
             variants_pos_list = []
             variants_chrom_list = []
             ancestry_list = []
 
             for i in range(self.n_windows):
-                start = int(self.physical_pos[i, 0])
-                end = int(self.physical_pos[i, 1])
+                if missing_coords[i]:
+                    continue
+                start = int(starts[i])
+                end = int(ends[i])
                 chrom = self.chromosomes[i]
 
                 # Generate SNP positions at each base pair within the window range
@@ -715,7 +815,7 @@ class LocalAncestryObject(AncestryObject):
 
                 ancestry_repeated = (
                     np.repeat(lai_reshaped[i, np.newaxis, :, :], n_positions, axis=0)
-                    if lai_format == "3D" else np.repeat(self.lai[i, np.newaxis, :], n_positions, axis=0)
+                    if lai_format == "3D" else np.repeat(lai[i, np.newaxis, :], n_positions, axis=0)
                 )
                 ancestry_list.append(ancestry_repeated)
 
@@ -727,45 +827,15 @@ class LocalAncestryObject(AncestryObject):
             else:
                 variants_pos = np.empty(0, dtype=int)
                 variants_chrom = np.empty(0, dtype=np.asarray(self.chromosomes).dtype)
-                calldata_lai = lai_reshaped[:0] if lai_format == "3D" else self.lai[:0]
+                calldata_lai = lai_reshaped[:0] if lai_format == "3D" else lai[:0]
         else:
-            # Use the provided SNP positions and chromosomes
-            n_snps = len(variants_pos)
-            if len(variants_chrom) != n_snps:
-                raise ValueError("`variants_pos` and `variants_chrom` must have the same length.")
-
-            # Initialize an array to store the corresponding window index for each SNP
-            # Default value is -1, meaning no matching window found
-            snp_to_window_indices = np.full(n_snps, -1, dtype=int)
-
-            snps_by_chrom = snp_indices_by_chromosome(variants_chrom, variants_pos)
-            positions = np.asarray(variants_pos)
-            for chrom, snp_indices in snps_by_chrom.items():
-                snp_pos_chr = positions[snp_indices]
-                
-                # Get indices of windows that belong to the current chromosome
-                window_indices = np.where(self.chromosomes == chrom)[0]
-                if window_indices.size == 0:
-                    continue  # Skip if no windows exist for this chromosome
-                
-                # Extract start and end positions of the windows on this chromosome
-                window_starts_chr = self.physical_pos[:, 0][window_indices]
-                window_ends_chr = self.physical_pos[:, 1][window_indices]
-                
-                # Find the right-most window that a SNP would fit into (sorted order)
-                inds = np.searchsorted(window_starts_chr, snp_pos_chr, side='right') - 1
-                
-                # Mask valid SNPs: ensure they are within a valid range and fall inside window boundaries
-                valid_mask = (inds >= 0) & (inds < len(window_starts_chr)) & (snp_pos_chr <= window_ends_chr[inds])
-
-                # Assign valid SNPs to their corresponding window indices
-                snp_to_window_indices[snp_indices[valid_mask]] = window_indices[inds[valid_mask]]
-                log.debug(f"Number of SNPs within window ranges for chromosome {chrom}: {valid_mask.sum()}")
+            snp_to_window_indices = self._snp_window_indices(variants_chrom, variants_pos)
+            n_snps = len(snp_to_window_indices)
 
             # Initialize SNP-level ancestry array with a missing-value sentinel.
             # `-1` marks SNPs that do not fall within any LAI window.
             shape = (n_snps, n_samples, 2) if lai_format == "3D" else (n_snps, n_samples * 2)
-            calldata_lai = np.full(shape, -1, dtype=np.int16)
+            calldata_lai = np.full(shape, missing_sentinel, dtype=out_dtype)
 
             # Assign ancestry values to SNPs with valid window assignments
             valid_mask = (snp_to_window_indices != -1)
@@ -775,20 +845,21 @@ class LocalAncestryObject(AncestryObject):
             if lai_format == "3D":
                 calldata_lai[snp_indices] = lai_reshaped[snp_to_window_indices]
             else:  # "2D"
-                calldata_lai[snp_indices] = self.lai[snp_to_window_indices]
+                calldata_lai[snp_indices] = lai[snp_to_window_indices]
 
         if snpobject is not None:
+            target = snpobject if inplace else snpobject.copy()
             # If a SNPObject was provided, update its attributes with any new values and add `calldata_lai``
-            snpobject.variants_chrom = variants_chrom
-            snpobject.variants_pos = variants_pos
-            snpobject.variants_ref = variants_ref
-            snpobject.variants_alt = variants_alt
-            snpobject.variants_filter_pass = variants_filter_pass
-            snpobject.variants_id = variants_id
-            snpobject.variants_qual = variants_qual
-            snpobject.calldata_lai = calldata_lai
-            snpobject.ancestry_map = self.ancestry_map
-            return snpobject
+            target.variants_chrom = variants_chrom
+            target.variants_pos = variants_pos
+            target.variants_ref = variants_ref
+            target.variants_alt = variants_alt
+            target.variants_filter_pass = variants_filter_pass
+            target.variants_id = variants_id
+            target.variants_qual = variants_qual
+            target.calldata_lai = calldata_lai
+            target.ancestry_map = self.ancestry_map
+            return target
         else:
             # Otherwise, create a new SNPObject
             return SNPObject(
@@ -821,7 +892,12 @@ class LocalAncestryObject(AncestryObject):
         if self.ancestry_map is not None:
             # Check if all unique ancestries in the LAI are present in the ancestry map
             for ancestry in unique_ancestries:
-                if str(ancestry) not in self.ancestry_map:
+                int_key = (
+                    str(int(ancestry))
+                    if isinstance(ancestry, (float, np.floating)) and np.isfinite(ancestry) and float(ancestry).is_integer()
+                    else str(ancestry)
+                )
+                if str(ancestry) not in self.ancestry_map and int_key not in self.ancestry_map:
                     warnings.warn(
                         f"Ancestry '{ancestry}' found in LAI data is not represented in the ancestry map."
                     )

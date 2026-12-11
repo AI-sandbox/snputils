@@ -196,6 +196,14 @@ def test_call_rate_from_2d_dosages_treats_negative_and_nan_as_missing():
     )
 
 
+def test_call_rate_from_integer_alleles_requires_both_calls():
+    genotypes = np.array([[[0, 1], [-9, 1]], [[0, -1], [1, 1]], [[0, 0], [1, 0]]], dtype=np.int8)
+    snpobj = SNPObject(genotypes=genotypes)
+
+    np.testing.assert_array_equal(snpobj.variant_call_rate(), [0.5, 0.5, 1.0])
+    np.testing.assert_array_equal(snpobj.sample_call_rate(), [2.0 / 3.0, 2.0 / 3.0])
+
+
 def test_call_rate_filters_keep_entities_at_or_above_threshold():
     snpobj = _call_rate_snpobj()
     snpobj.sample_metadata = pd.DataFrame(
@@ -263,6 +271,38 @@ def test_differential_missingness_aligns_phenotype_groups_and_filters_variants()
     assert report["missing_count_1"].tolist() == [0, 2, 1, 0]
     assert report["missing_count_0"].tolist() == [0, 0, 1, 2]
     assert filtered.variants_id.tolist() == ["complete", "balanced"]
+
+
+@pytest.mark.parametrize(("test", "n_tables"), [("auto", 2), ("fisher", 3)])
+def test_differential_missingness_reuses_identical_fisher_tables(monkeypatch, test, n_tables):
+    from scipy.stats import fisher_exact
+
+    genotypes = np.zeros((6, 48), dtype=np.int8)
+    genotypes[0, [0, 2]] = -1
+    genotypes[1, 1] = -1
+    genotypes[2, [4, 6]] = -1
+    genotypes[3, :24] = -1
+    genotypes[5] = -1
+    groups = np.tile(["case", "control"], 24)
+    snpobj = SNPObject(genotypes=genotypes)
+    fisher_calls = 0
+
+    def count_fisher_calls(table):
+        nonlocal fisher_calls
+        fisher_calls += 1
+        return fisher_exact(table)
+
+    monkeypatch.setattr("snputils.snp.genobj.snpobj.fisher_exact", count_fisher_calls)
+
+    report = snpobj.differential_missingness(groups, test=test, as_dataframe=True)
+
+    sparse_p = fisher_exact([[2, 0], [22, 24]])[1]
+    np.testing.assert_allclose(report["differential_missingness_pvalue"], [sparse_p, 1, sparse_p, 1, 1, 1])
+    assert report["missing_count_case"].tolist() == [2, 0, 2, 12, 0, 24]
+    assert report["missing_count_control"].tolist() == [0, 1, 0, 12, 0, 24]
+    expected_tests = ["fisher"] * 3 + ["chi2" if test == "auto" else "fisher"] * 3
+    assert report["test"].tolist() == expected_tests
+    assert fisher_calls == n_tables
 
 
 def test_differential_missingness_supports_multigroup_chi_square():
@@ -490,6 +530,30 @@ def test_flag_related_pairs_returns_empty_dataframe_with_expected_columns():
         "kinship",
         "n_variants",
     ]
+    assert pairs.dtypes.tolist() == [np.int64, np.int64, np.float64, np.float64, np.int64]
+
+
+def test_flag_related_pairs_lists_upper_triangle_pairs_in_row_order():
+    rng = np.random.default_rng(0)
+    base = rng.integers(0, 3, size=(200, 6)).astype(float)
+    dosages = np.concatenate([base, base[:, [4, 0, 2]]], axis=1)
+    dosages[rng.random(dosages.shape) < 0.05] = np.nan
+    snpobj = SNPObject(
+        genotypes=dosages,
+        samples=np.array([f"s{i}" for i in range(9)], dtype=object),
+    )
+    kinship = snpobj.relatedness(scale="kinship")
+    _, counts = _manual_grm(dosages)
+
+    pairs = snpobj.flag_related_pairs(threshold=0.3, block_size=64)
+
+    expected = [(i, j) for i in range(9) for j in range(i + 1, 9) if kinship[i, j] >= 0.3]
+    assert expected == [(0, 7), (2, 8), (4, 6)]
+    assert list(zip(pairs["sample_index_1"], pairs["sample_index_2"])) == expected
+    assert pairs["sample_1"].tolist() == [f"s{i}" for i, _ in expected]
+    assert pairs["sample_2"].tolist() == [f"s{j}" for _, j in expected]
+    assert pairs["n_variants"].tolist() == [counts[i, j] for i, j in expected]
+    np.testing.assert_allclose(pairs["kinship"], [kinship[i, j] for i, j in expected])
 
 
 def test_prune_related_samples_removes_lower_call_rate_sample_and_preserves_metadata():
@@ -1139,6 +1203,39 @@ def test_sample_heterozygosity_from_3d_calls_treats_partial_missing_as_missing()
     heterozygosity = snpobj.sample_heterozygosity()
 
     np.testing.assert_allclose(heterozygosity, np.array([0.5, 1.0, 0.0, np.nan]), equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype", [np.int8, np.uint64, np.bool_])
+@pytest.mark.parametrize("samples", [None, [2, 0, 3]])
+def test_phased_integer_dosage_qc_matches_float_path(dtype, samples):
+    genotypes = np.array(
+        [
+            [[0, 0], [0, 1], [1, 0], [1, 1]],
+            [[1, 1], [0, 0], [0, 1], [0, 0]],
+            [[0, 1], [1, 1], [0, 0], [1, 0]],
+        ],
+        dtype=dtype,
+    )
+    if np.issubdtype(dtype, np.signedinteger):
+        genotypes[1, 1] = [2, -1]
+        genotypes[2, 3] = [-9, -9]
+    genotypes = genotypes[:, ::-1, :]
+    integer = SNPObject(genotypes=genotypes)
+    floating = SNPObject(genotypes=genotypes.astype(float))
+
+    np.testing.assert_array_equal(integer.sample_heterozygosity(samples), floating.sample_heterozygosity(samples))
+    np.testing.assert_allclose(
+        integer.sample_inbreeding_coefficient(samples),
+        floating.sample_inbreeding_coefficient(samples),
+        rtol=1e-12,
+        atol=1e-14,
+    )
+    np.testing.assert_allclose(
+        integer.relatedness(samples=samples),
+        floating.relatedness(samples=samples),
+        rtol=1e-12,
+        atol=1e-14,
+    )
 
 
 def test_flag_heterozygosity_outliers_returns_sample_qc_report():
@@ -1934,3 +2031,203 @@ def test_common_variant_intersection_excludes_missing_ids(index_by):
     assert common == [expected_identifier]
     np.testing.assert_array_equal(query_idx, np.array([4]))
     np.testing.assert_array_equal(reference_idx, np.array([4]))
+
+
+def test_ld_prune_mask_ulp_threshold_boundary_and_gapped_windows():
+    rng = np.random.default_rng(7701)
+    for has_miss in (False, True):
+        gt = rng.uniform(0.0, 2.0, size=(2, 131))
+        if has_miss:
+            gt[rng.random(gt.shape) < 0.08] = np.nan
+        snp = SNPObject(genotypes=gt)
+        dos = snp._ld_dosages()
+        r2_exact = SNPObject._pairwise_r2_ignore_missing(dos[0], dos[1], min_samples=3)
+        assert np.isfinite(r2_exact) and 0.0 < r2_exact < 1.0
+
+        # Strict '>' comparison: r2 == threshold must KEEP variant 1; threshold - 1 ULP must PRUNE variant 1
+        np.testing.assert_array_equal(
+            snp.ld_prune_mask(window_size=2, step_size=1, r2_threshold=r2_exact, min_samples=3),
+            np.array([True, True]),
+        )
+        np.testing.assert_array_equal(
+            snp.ld_prune_mask(
+                window_size=2,
+                step_size=1,
+                r2_threshold=float(np.nextafter(r2_exact, -np.inf)),
+                min_samples=3,
+            ),
+            np.array([True, False]),
+        )
+
+    # Gapped windows (step_size > window_size): variants in gaps between windows are never pruned by earlier window
+    gt_gap = np.zeros((10, 20), dtype=np.float64)
+    base = np.array([0.0] * 10 + [2.0] * 10)
+    for idx in range(10):
+        gt_gap[idx] = base.copy()
+    snp_gap = SNPObject(genotypes=gt_gap)
+    mask_gap = snp_gap.ld_prune_mask(window_size=3, step_size=5, r2_threshold=0.5)
+    np.testing.assert_array_equal(
+        mask_gap,
+        np.array([True, False, False, True, True, True, False, False, True, True]),
+    )
+
+
+def test_hwe_pvalue_vectorized_matches_scalar_exact_across_dtypes():
+    rng = np.random.default_rng(8802)
+    n_variants, n_samples = 60, 125
+    gt3 = rng.integers(0, 2, size=(n_variants, n_samples, 2), dtype=np.int8)
+    gt3[rng.random((n_variants, n_samples)) < 0.05] = -1
+    gt3[0, :, :] = -1
+    gt3[1, :, :] = 0
+    gt3[2, :, 0] = 0
+    gt3[2, :, 1] = 1
+    gt3[3, :60, :] = 0
+    gt3[3, 60:, :] = 1
+    gt3[4, 0] = np.array([0, -1], dtype=np.int8)
+
+    snp3 = SNPObject(genotypes=gt3)
+    got3 = snp3.hwe_pvalue()
+
+    dos_f = snp3._diploid_dosages()
+    expected = np.empty(n_variants, dtype=np.float64)
+    for v in range(n_variants):
+        row = dos_f[v]
+        expected[v] = SNPObject._hwe_exact_pvalue(
+            int(np.sum(row == 1.0)),
+            int(np.sum(row == 0.0)),
+            int(np.sum(row == 2.0)),
+        )
+
+    assert np.isnan(got3[0]) and np.isnan(expected[0])
+    assert np.min(expected[1:]) < 1e-30
+    np.testing.assert_allclose(got3[1:], expected[1:], rtol=1e-12, atol=0.0)
+
+    snp_f = SNPObject(genotypes=dos_f)
+    dos_i8 = np.where(np.isnan(dos_f), -1, dos_f).astype(np.int8)
+    snp_i8 = SNPObject(genotypes=dos_i8)
+    np.testing.assert_allclose(snp_f.hwe_pvalue(), expected, rtol=1e-12, atol=0.0, equal_nan=True)
+    np.testing.assert_allclose(snp_i8.hwe_pvalue(), expected, rtol=1e-12, atol=0.0, equal_nan=True)
+
+
+def test_filter_hwe_preserves_unrounded_phased_float_dosages():
+    exact = np.repeat([[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]], [16, 16, 32], axis=0)
+    near_integer = exact.copy()
+    near_integer[32:, 1] += 1e-6
+    snpobj = SNPObject(
+        genotypes=np.stack([near_integer, exact]),
+        variants_id=np.array(["near_integer", "exact"]),
+    )
+
+    pvalues = snpobj.hwe_pvalue()
+    assert pvalues[0] == pytest.approx(SNPObject._hwe_exact_pvalue(0, 16, 16), rel=1e-12, abs=0)
+    assert pvalues[1] == pytest.approx(1.0)
+    assert snpobj.filter_hwe().variants_id.tolist() == ["exact"]
+
+
+def test_hwe_pvalue_deep_tails_do_not_floor_at_1e_minus_12():
+    # Exact 100-digit Decimal reference values:
+    # (0, 500, 500)   -> 1.3196690976572097e-301
+    # (1000, 0, 0)    -> 5.3635552016991766e-300 (includes opposite-tail P(H=0))
+    # (4000, 6000, 0) -> 8.541130372322913e-220 (skewed MAF=0.20 opposite-tail check)
+    # (0, 1000, 1000) -> ~1.23e-602 (underflows float64 to 0.0, must NOT report ~3.8e-12)
+    triples = [
+        (0, 500, 500),
+        (1000, 0, 0),
+        (4000, 6000, 0),
+        (0, 1000, 1000),
+    ]
+    hets = np.array([t[0] for t in triples], dtype=np.int64)
+    hom_ref = np.array([t[1] for t in triples], dtype=np.int64)
+    hom_alt = np.array([t[2] for t in triples], dtype=np.int64)
+
+    batch_p = SNPObject._hwe_exact_pvalue_batch(hets, hom_ref, hom_alt)
+    scalar_p = np.array([SNPObject._hwe_exact_pvalue(*t) for t in triples], dtype=np.float64)
+
+    np.testing.assert_allclose(batch_p[:3], scalar_p[:3], rtol=1e-12, atol=0.0)
+    np.testing.assert_allclose(
+        batch_p[:3],
+        np.array([1.3196690976572097e-301, 5.3635552016991766e-300, 8.541130372322913e-220]),
+        rtol=1e-12,
+        atol=0.0,
+    )
+    assert batch_p[3] == 0.0 and scalar_p[3] == 0.0
+
+    # End-to-end filter_hwe stricter than 1e-12 must filter deep-tail variants out
+    gt = np.zeros((2, 2000), dtype=np.int8)
+    gt[0, :500] = 0
+    gt[0, 500:1500] = 1
+    gt[0, 1500:] = 2
+    gt[1, :1000] = 0
+    gt[1, 1000:] = 2
+    snp = SNPObject(
+        genotypes=gt,
+        variants_id=np.array(["in_hwe", "extreme_hom"], dtype=object),
+    )
+    filtered = snp.filter_hwe(min_p=1e-100)
+    assert filtered.variants_id.tolist() == ["in_hwe"]
+
+
+def test_ld_prune_mask_float_dosage_missing_cancellation_matches_exact():
+    rng = np.random.default_rng(42)
+    n = 2000
+    u = rng.standard_normal(1000)
+    v = 0.5 * u + np.sqrt(0.75) * rng.standard_normal(1000)
+
+    # Row 0 has tiny variance (~3e-6) on the non-missing overlap [0:1000], but 2.0 on [1000:2000]
+    # where Row 1 is NaN, inducing ~10^11 cancellation in shifted one-pass overlap variance.
+    x0 = np.empty(n, dtype=np.float64)
+    x0[:1000] = 0.5 + (10.0 ** -5.5) * (u - u.min() + 0.1)
+    x0[1000:] = 2.0
+    x1 = np.empty(n, dtype=np.float64)
+    x1[:1000] = 0.5 + 0.1 * (v - v.mean()) / v.std()
+    x1[1000:] = np.nan
+
+    snp = SNPObject(genotypes=np.vstack([x0, x1]))
+    r2_exact = SNPObject._pairwise_r2_ignore_missing(x0, x1, min_samples=3)
+
+    for delta in (0.0, 5e-6, 2e-5):
+        np.testing.assert_array_equal(
+            snp.ld_prune_mask(window_size=2, step_size=1, r2_threshold=r2_exact + delta),
+            np.array([True, True]),
+        )
+    for delta in (float(np.nextafter(r2_exact, -np.inf)) - r2_exact, -5e-6):
+        np.testing.assert_array_equal(
+            snp.ld_prune_mask(window_size=2, step_size=1, r2_threshold=r2_exact + delta),
+            np.array([True, False]),
+        )
+
+
+def test_ld_prune_mask_large_sample_count_bounds_tile_memory():
+    import tracemalloc
+
+    rng = np.random.default_rng(9104)
+    n_variants, n_samples = 24, 200_000
+    gt = rng.integers(0, 3, size=(n_variants, n_samples), dtype=np.int8)
+    gt[3] = gt[0]
+    gt[4, :150_000] = gt[1, :150_000]
+    gt[5, ::17] = -1  # exercise missing-data sample-chunked path as well
+
+    snp = SNPObject(genotypes=gt)
+
+    tracemalloc.start()
+    mask = snp.ld_prune_mask(window_size=12, step_size=4, r2_threshold=0.3)
+    _, peak_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    # Must stay bounded well below 192 MiB (was ~4 GB before sample-axis chunking)
+    assert peak_bytes < 192 * 1024 * 1024, f"Peak memory too high: {peak_bytes / (1024**2):.1f} MiB"
+
+    # Cross-check against subset / exact pairwise logic on first window
+    assert mask[0] and not mask[3]
+    assert mask[1] and not mask[4]
+
+
+@pytest.mark.parametrize("allele", ["REF", 0])
+@pytest.mark.parametrize("phased", [True, False])
+def test_dosage_counts_requested_reference_and_preserves_missing(allele, phased):
+    gt = np.array([[[0, 0], [0, 1], [1, 1], [-1, 0]]]) if phased else np.array([[0, 1, 2, -1]])
+    obj = SNPObject(genotypes=gt)
+    np.testing.assert_array_equal(obj.dosage(allele), [[2, 1, 0, -1]])
+    np.testing.assert_array_equal(obj.dosage(), [[0, 1, 2, -1]])
+    with pytest.raises(ValueError, match="allele"):
+        obj.dosage("C")

@@ -37,6 +37,18 @@ decode_gt_raw_value(uint32_t raw, Py_ssize_t type_size)
 }
 
 static int
+decode_gt_second_raw_value(uint32_t raw, Py_ssize_t type_size, int preserve_ploidy)
+{
+    uint32_t vector_end = type_size == 1
+        ? 0x81u
+        : (type_size == 2 ? 0x8001u : 0x80000001u);
+    if (raw == vector_end) {
+        return preserve_ploidy ? -2 : -1;
+    }
+    return (int)(raw >> 1) - 1;
+}
+
+static int
 decode_gt_value(const unsigned char *ptr, Py_ssize_t type_size)
 {
     uint32_t raw = 0;
@@ -51,6 +63,23 @@ decode_gt_value(const unsigned char *ptr, Py_ssize_t type_size)
             | ((uint32_t)ptr[3] << 24);
     }
     return decode_gt_raw_value(raw, type_size);
+}
+
+static int
+decode_gt_second_value(const unsigned char *ptr, Py_ssize_t type_size, int preserve_ploidy)
+{
+    uint32_t raw = 0;
+    if (type_size == 1) {
+        raw = ptr[0];
+    } else if (type_size == 2) {
+        raw = ((uint32_t)ptr[0]) | ((uint32_t)ptr[1] << 8);
+    } else {
+        raw = ((uint32_t)ptr[0])
+            | ((uint32_t)ptr[1] << 8)
+            | ((uint32_t)ptr[2] << 16)
+            | ((uint32_t)ptr[3] << 24);
+    }
+    return decode_gt_second_raw_value(raw, type_size, preserve_ploidy);
 }
 
 static int
@@ -505,6 +534,21 @@ parse_filter_pass(
     return 0;
 }
 
+static int
+decode_gt_dosage(const unsigned char *gt, Py_ssize_t width, Py_ssize_t size, int preserve_ploidy)
+{
+    int first = decode_gt_value(gt, size);
+    if (width == 1) {
+        return preserve_ploidy ? first - 3 : first;
+    }
+    uint32_t second = read_int_value_unsigned(gt + size, size);
+    uint32_t vector_end = size == 1 ? 0x81u : (size == 2 ? 0x8001u : 0x80000001u);
+    if (preserve_ploidy && second == vector_end) {
+        return first - 3;
+    }
+    return sum_diploid_gt_values(first, decode_gt_raw_value(second, size));
+}
+
 #if BCF_HAVE_PTHREAD
 typedef struct {
     const unsigned char *data;
@@ -519,6 +563,7 @@ typedef struct {
     Py_ssize_t row_width;
     int all_samples;
     int return_dosage;
+    int preserve_ploidy;
     int failed;
     char *out;
 } BcfDosageTask;
@@ -534,25 +579,22 @@ decode_gt_dosage_worker(void *argument)
         for (Py_ssize_t out_sample = 0; out_sample < task->n_selected; out_sample++) {
             Py_ssize_t sample = task->all_samples ? out_sample : task->sample_indices[out_sample];
             const unsigned char *gt = gt_row + sample * task->n_vals * task->type_size;
-            int first = decode_gt_value(gt, task->type_size);
             if (task->return_dosage) {
-                int value = task->n_vals == 1
-                    ? first
-                    : sum_diploid_gt_values(
-                        first,
-                        decode_gt_value(gt + task->type_size, task->type_size));
-                out_row[out_sample] = (char)value;
+                out_row[out_sample] = (char)decode_gt_dosage(
+                    gt, task->n_vals, task->type_size, task->preserve_ploidy);
             } else {
-                int second = -1;
+                int first = decode_gt_value(gt, task->type_size);
+                int second = task->preserve_ploidy ? -2 : -1;
                 if (task->n_vals == 2) {
                     uint32_t second_raw = read_int_value_unsigned(
                         gt + task->type_size,
                         task->type_size);
-                    second = decode_gt_raw_value(second_raw, task->type_size);
-                    if (second >= 0 && (second_raw & 1u) == 0) {
+                    int second_allele = decode_gt_raw_value(second_raw, task->type_size);
+                    if (second_allele >= 0 && (second_raw & 1u) == 0) {
                         task->failed = 1;
                         return NULL;
                     }
+                    second = decode_gt_second_raw_value(second_raw, task->type_size, task->preserve_ploidy);
                 }
                 out_row[out_sample * 2] = (char)first;
                 out_row[out_sample * 2 + 1] = (char)second;
@@ -577,7 +619,8 @@ decode_gt_dosage_parallel(
     int all_samples,
     int return_dosage,
     int requested_threads,
-    int gt_idx)
+    int gt_idx,
+    int preserve_ploidy)
 {
     Py_ssize_t *gt_offsets = NULL;
     Py_ssize_t capacity_records = 0;
@@ -760,6 +803,7 @@ decode_gt_dosage_parallel(
         task->row_width = row_width;
         task->all_samples = all_samples;
         task->return_dosage = return_dosage;
+        task->preserve_ploidy = preserve_ploidy;
         task->out = PyByteArray_AS_STRING(out);
     }
 
@@ -817,6 +861,7 @@ decode_gt(PyObject *self, PyObject *args)
     Py_ssize_t n_selected, row_width, capacity_records, output_size;
     Py_ssize_t offset, n_records;
     int return_dosage;
+    int preserve_ploidy = 0;
     int threads = 1;
     int gt_idx = -1;
     int all_samples;
@@ -826,7 +871,7 @@ decode_gt(PyObject *self, PyObject *args)
     data_view.buf = NULL;
     if (!PyArg_ParseTuple(
             args,
-            "OnnnnnnOp|ii",
+            "OnnnnnnOp|iip",
             &data_obj,
             &body_offset,
             &gt_rel_offset,
@@ -837,7 +882,8 @@ decode_gt(PyObject *self, PyObject *args)
             &sample_indices_obj,
             &return_dosage,
             &threads,
-            &gt_idx)) {
+            &gt_idx,
+            &preserve_ploidy)) {
         return NULL;
     }
 
@@ -848,6 +894,9 @@ decode_gt(PyObject *self, PyObject *args)
     if (threads < 1) {
         PyErr_SetString(PyExc_ValueError, "BCF reader threads must be at least 1.");
         return NULL;
+    }
+    if (!return_dosage && type_size > 1) {
+        Py_RETURN_NONE;
     }
     all_samples = (sample_indices_obj == Py_None);
     if (all_samples) {
@@ -920,7 +969,8 @@ decode_gt(PyObject *self, PyObject *args)
             all_samples,
             return_dosage,
             threads,
-            gt_idx);
+            gt_idx,
+            preserve_ploidy);
         PyBuffer_Release(&data_view);
         PyMem_Free(sample_indices);
         return parallel_result;
@@ -1084,8 +1134,7 @@ decode_gt(PyObject *self, PyObject *args)
             for (Py_ssize_t out_sample = 0; out_sample < n_selected; out_sample++) {
                 Py_ssize_t sample = all_samples ? out_sample : sample_indices[out_sample];
                 const unsigned char *gt = data + gt_offset + sample * n_vals * type_size;
-                int first = decode_gt_value(gt, type_size);
-                int value = (n_vals == 1) ? first : sum_diploid_gt_values(first, decode_gt_value(gt + type_size, type_size));
+                int value = decode_gt_dosage(gt, n_vals, type_size, preserve_ploidy);
                 row[out_sample] = (char)value;
             }
         } else {
@@ -1099,7 +1148,9 @@ decode_gt(PyObject *self, PyObject *args)
                     return NULL;
                 }
                 row[out_sample * 2] = (char)decode_gt_value(gt, type_size);
-                row[out_sample * 2 + 1] = (n_vals == 1) ? (char)-1 : (char)decode_gt_value(gt + type_size, type_size);
+                row[out_sample * 2 + 1] = (n_vals == 1)
+                    ? (char)(preserve_ploidy ? -2 : -1)
+                    : (char)decode_gt_second_value(gt + type_size, type_size, preserve_ploidy);
             }
         }
 
@@ -1153,13 +1204,14 @@ decode_core(PyObject *self, PyObject *args)
     int return_dosage;
     int all_samples;
     int pass_filter_id;
+    int preserve_ploidy = 0;
     const unsigned char *data;
     Py_ssize_t data_len;
 
     data_view.buf = NULL;
     if (!PyArg_ParseTuple(
             args,
-            "OnnnnnnOpi",
+            "OnnnnnnOpi|p",
             &data_obj,
             &body_offset,
             &gt_rel_offset,
@@ -1169,7 +1221,8 @@ decode_core(PyObject *self, PyObject *args)
             &expected_l_indiv,
             &sample_indices_obj,
             &return_dosage,
-            &pass_filter_id)) {
+            &pass_filter_id,
+            &preserve_ploidy)) {
         return NULL;
     }
 
@@ -1293,23 +1346,6 @@ decode_core(PyObject *self, PyObject *args)
         }
         l_shared = (Py_ssize_t)l_shared_u32;
         l_indiv = (Py_ssize_t)l_indiv_u32;
-        if (expected_l_indiv >= 0 && l_indiv != expected_l_indiv) {
-            Py_DECREF(gt_out);
-            Py_DECREF(chrom_out);
-            Py_DECREF(pos_out);
-            Py_DECREF(qual_out);
-            Py_DECREF(filter_out);
-            Py_DECREF(ids);
-            Py_DECREF(refs);
-            Py_DECREF(alts);
-            Py_DECREF(ref_cache);
-            Py_DECREF(alt_cache);
-            Py_DECREF(dot);
-            PyBuffer_Release(&data_view);
-            PyMem_Free(sample_indices);
-            Py_RETURN_NONE;
-        }
-
         base = offset + 8;
         indiv_offset = base + l_shared;
         record_end = indiv_offset + l_indiv;
@@ -1327,6 +1363,24 @@ decode_core(PyObject *self, PyObject *args)
         chrom_id = read_i32_le_raw(data, base);
         pos0 = read_i32_le_raw(data, base + 4);
         n_alleles = n_alleles_info_u32 >> 16;
+        if ((expected_l_indiv >= 0 && l_indiv != expected_l_indiv)
+            || (!return_dosage && n_alleles > 128)) {
+            Py_DECREF(gt_out);
+            Py_DECREF(chrom_out);
+            Py_DECREF(pos_out);
+            Py_DECREF(qual_out);
+            Py_DECREF(filter_out);
+            Py_DECREF(ids);
+            Py_DECREF(refs);
+            Py_DECREF(alts);
+            Py_DECREF(ref_cache);
+            Py_DECREF(alt_cache);
+            Py_DECREF(dot);
+            PyBuffer_Release(&data_view);
+            PyMem_Free(sample_indices);
+            Py_RETURN_NONE;
+        }
+
         if (return_dosage && n_alleles > 2) {
             PyErr_SetString(
                 PyExc_ValueError,
@@ -1447,8 +1501,7 @@ decode_core(PyObject *self, PyObject *args)
             for (Py_ssize_t out_sample = 0; out_sample < n_selected; out_sample++) {
                 Py_ssize_t sample = all_samples ? out_sample : sample_indices[out_sample];
                 const unsigned char *gt = data + gt_offset + sample * n_vals * type_size;
-                int first = decode_gt_value(gt, type_size);
-                int value = (n_vals == 1) ? first : sum_diploid_gt_values(first, decode_gt_value(gt + type_size, type_size));
+                int value = decode_gt_dosage(gt, n_vals, type_size, preserve_ploidy);
                 gt_row[out_sample] = (char)value;
             }
         } else {
@@ -1462,7 +1515,9 @@ decode_core(PyObject *self, PyObject *args)
                     goto error;
                 }
                 gt_row[out_sample * 2] = (char)decode_gt_value(gt, type_size);
-                gt_row[out_sample * 2 + 1] = (n_vals == 1) ? (char)-1 : (char)decode_gt_value(gt + type_size, type_size);
+                gt_row[out_sample * 2 + 1] = (n_vals == 1)
+                    ? (char)(preserve_ploidy ? -2 : -1)
+                    : (char)decode_gt_second_value(gt + type_size, type_size, preserve_ploidy);
             }
         }
 

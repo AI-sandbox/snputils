@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 
-from snputils._utils.allele_freq import aggregate_pop_allele_freq
+from snputils._utils.allele_freq import _genotypes_with_missing, aggregate_pop_allele_freq
 
 
 def genomic_block_labels(
@@ -189,64 +189,32 @@ def _weighted_jackknife_ratio_from_block_sums(
     num_block_sums: np.ndarray,
     den_block_sums: np.ndarray,
     block_lengths: np.ndarray,
-    *,
-    denominator_est_threshold: float = 1e-6,
 ) -> BlockJackknifeResult:
-    """
-    Compute a weighted delete-one block jackknife for a ratio of block means.
-    """
-    num_block_sums = np.asarray(num_block_sums, dtype=float)
-    den_block_sums = np.asarray(den_block_sums, dtype=float)
-    block_lengths = np.asarray(block_lengths, dtype=float)
+    """Ratio of sums with a weighted delete-one-block jackknife standard error."""
+    valid = np.isfinite(num_block_sums) & np.isfinite(den_block_sums) & (block_lengths > 0)
+    num = np.asarray(num_block_sums, dtype=float)[valid]
+    den = np.asarray(den_block_sums, dtype=float)[valid]
+    weights = np.asarray(block_lengths, dtype=float)[valid]
+    n_blocks = len(weights)
+    n_snps = int(weights.sum())
+    total_den = den.sum()
+    if total_den == 0:
+        return BlockJackknifeResult(np.nan, np.nan, np.nan, np.nan, n_blocks, n_snps)
 
-    with np.errstate(divide="ignore", invalid="ignore"):
-        num_blocks = num_block_sums / block_lengths
-        den_blocks = den_block_sums / block_lengths
+    total_num = num.sum()
+    est = total_num / total_den
+    remaining_den = total_den - den
+    if n_blocks < 2 or np.any(remaining_den == 0):
+        return BlockJackknifeResult(est, np.nan, np.nan, np.nan, n_blocks, n_snps)
 
-    valid = (
-        np.isfinite(num_blocks)
-        & np.isfinite(den_blocks)
-        & np.isfinite(block_lengths)
-        & (block_lengths > 0)
-        & (np.abs(den_blocks) >= denominator_est_threshold)
-    )
-    if not np.any(valid):
-        return BlockJackknifeResult(float("nan"), float("nan"), float("nan"), float("nan"), 0, 0)
-
-    num_b = num_blocks[valid]
-    den_b = den_blocks[valid]
-    weights = block_lengths[valid]
-    n_snps = int(np.sum(weights))
-    nb = int(weights.size)
-
-    weight_sum = float(np.sum(weights))
-    tot_num = float(np.sum(num_b * weights) / weight_sum)
-    tot_den = float(np.sum(den_b * weights) / weight_sum)
-    if tot_den == 0:
-        return BlockJackknifeResult(float("nan"), float("nan"), float("nan"), float("nan"), nb, n_snps)
-
-    tot = tot_num / tot_den
-    rel = weights / weight_sum
-    with np.errstate(divide="ignore", invalid="ignore"):
-        loo_num = (tot_num - num_b * rel) / (1.0 - rel)
-        loo_den = (tot_den - den_b * rel) / (1.0 - rel)
-        loo_ratio = loo_num / loo_den
-
-    finite = np.isfinite(loo_ratio)
-    if not np.any(finite):
-        return BlockJackknifeResult(tot, 0.0, float("nan"), float("nan"), nb, n_snps)
-
-    loo_ratio = loo_ratio[finite]
-    weights = weights[finite]
-    nb2 = int(weights.size)
-    weight_sum = float(np.sum(weights))
-    est = float(np.mean(tot - loo_ratio) * nb2 + np.sum(loo_ratio * weights) / weight_sum)
-    h = weight_sum / weights
-    tau = h * tot - (h - 1.0) * loo_ratio
-    se = float(np.sqrt(np.mean((tau - est) ** 2 / (h - 1.0))))
-    z = float(est / se) if se > 0 else float("nan")
-    p = float(math.erfc(abs(z) / math.sqrt(2))) if np.isfinite(z) else float("nan")
-    return BlockJackknifeResult(est, se, z, p, nb2, n_snps)
+    loo = (total_num - num) / remaining_den
+    h = n_snps / weights
+    pseudo = h * est - (h - 1) * loo
+    center = np.average(pseudo, weights=weights)
+    se = float(np.sqrt(np.mean((pseudo - center) ** 2 / (h - 1))))
+    z = est / se if se > 0 else np.nan
+    p = math.erfc(abs(z) / math.sqrt(2)) if np.isfinite(z) else np.nan
+    return BlockJackknifeResult(est, se, z, p, n_blocks, n_snps)
 
 
 def _aggregate_to_pop_allele_freq(
@@ -263,14 +231,13 @@ def _aggregate_to_pop_allele_freq(
     """
     calldata_lai = None
     if ancestry is not None:
-        if snpobj is not None and getattr(snpobj, "calldata_lai", None) is not None:
+        if laiobj is not None:
+            converted_lai = laiobj.convert_to_snp_level(
+                snpobject=snpobj, lai_format="3D", inplace=False
+            )
+            calldata_lai = converted_lai.calldata_lai
+        elif snpobj is not None and getattr(snpobj, "calldata_lai", None) is not None:
             calldata_lai = snpobj.calldata_lai
-        elif laiobj is not None:
-            try:
-                converted_lai = laiobj.convert_to_snp_level(snpobject=snpobj, lai_format="3D")
-                calldata_lai = getattr(converted_lai, "calldata_lai", None)
-            except Exception:
-                calldata_lai = None
 
         if calldata_lai is None:
             raise ValueError(
@@ -281,6 +248,7 @@ def _aggregate_to_pop_allele_freq(
     afs, counts, pops = aggregate_pop_allele_freq(
         genotypes=genotypes,
         sample_labels=sample_labels,
+        calldata_ploidy=None if snpobj is None else snpobj.calldata_ploidy,
         alternate_alleles=None if snpobj is None else snpobj.variants_alt,
         ancestry=ancestry,
         calldata_lai=calldata_lai,
@@ -373,7 +341,7 @@ def _prepare_weir_cockerham_inputs(
         if any("," in str(alt) for alt in alts if alt is not None):
             raise ValueError("method='weir_cockerham' currently supports only biallelic variants.")
 
-    genotypes = np.asarray(data.genotypes)
+    genotypes = _genotypes_with_missing(data.genotypes)
     if genotypes.ndim not in (2, 3):
         raise ValueError("method='weir_cockerham' requires a 2D or 3D genotype array.")
     if genotypes.ndim == 3 and genotypes.shape[2] != 2:
@@ -391,6 +359,10 @@ def _prepare_weir_cockerham_inputs(
         raise ValueError("method='weir_cockerham' does not support infinite genotype values.")
 
     missing = np.isnan(genotypes) | (genotypes < 0)
+    if data.calldata_ploidy is not None:
+        called_cells = ~np.all(missing, axis=2) if genotypes.ndim == 3 else ~missing
+        if np.any(data.calldata_ploidy[called_cells] != 2):
+            raise ValueError("method='weir_cockerham' requires diploid genotypes.")
     present_values = genotypes[~missing]
     if genotypes.ndim == 3:
         if present_values.size and not np.all(np.isin(present_values, (0, 1))):
@@ -736,11 +708,14 @@ def f2(
         for p1, p2 in pop_pairs:
             i = name_to_idx[p1]
             j = name_to_idx[p2]
-            num_block_sums = pair_sums[:, i, i] + pair_sums[:, j, j] - 2.0 * pair_sums[:, i, j]
-            if apply_correction:
-                assert corr_sums is not None
-                num_block_sums = num_block_sums - corr_sums[:, i] - corr_sums[:, j]
-            res = _jackknife_ratio_from_block_sums(num_block_sums, den_block_sums)
+            if i == j:
+                num_block_sums = np.zeros_like(den_block_sums)
+            else:
+                num_block_sums = pair_sums[:, i, i] + pair_sums[:, j, j] - 2.0 * pair_sums[:, i, j]
+                if apply_correction:
+                    assert corr_sums is not None
+                    num_block_sums = num_block_sums - corr_sums[:, i] - corr_sums[:, j]
+            res = _weighted_jackknife_ratio_from_block_sums(num_block_sums, den_block_sums, den_block_sums)
             rows.append(
                 {
                     "pop1": p1,
@@ -769,11 +744,17 @@ def f2(
         # per-SNP f2 with optional small-sample correction.
         # If apply_correction is True, SNPs with n<=1 for either population are excluded.
         with np.errstate(divide="ignore", invalid="ignore"):
-            num = (p_i - p_j) ** 2
-            if apply_correction:
-                corr_i = np.where(n_i > 1, (p_i * (1.0 - p_i)) / (n_i - 1.0), np.nan)
-                corr_j = np.where(n_j > 1, (p_j * (1.0 - p_j)) / (n_j - 1.0), np.nan)
-                num = num - corr_i - corr_j
+            if i == j:
+                if apply_correction:
+                    num = np.where((n_i > 1) & np.isfinite(p_i), 0.0, np.nan)
+                else:
+                    num = np.where((n_i > 0) & np.isfinite(p_i), 0.0, np.nan)
+            else:
+                num = (p_i - p_j) ** 2
+                if apply_correction:
+                    corr_i = np.where(n_i > 1, (p_i * (1.0 - p_i)) / (n_i - 1.0), np.nan)
+                    corr_j = np.where(n_j > 1, (p_j * (1.0 - p_j)) / (n_j - 1.0), np.nan)
+                    num = num - corr_i - corr_j
         # SNPs contribute only if the correction was defined (finite) and AFs present
         if apply_correction:
             snp_mask = np.isfinite(num)
@@ -783,6 +764,7 @@ def f2(
         # Aggregate per block: sums of num and counts. Use NaN to mark empty blocks.
         num_block_sums = np.full(n_blocks, np.nan, dtype=float)
         den_block_sums = np.full(n_blocks, np.nan, dtype=float)
+        ct_block_sums = np.zeros(n_blocks, dtype=int)
         for b, idx in enumerate(block_bins):
             if idx.size == 0:
                 continue
@@ -791,8 +773,9 @@ def f2(
                 continue
             num_block_sums[b] = float(np.nansum(num[idx2]))
             den_block_sums[b] = float(idx2.size)
+            ct_block_sums[b] = int(idx2.size)
 
-        res = _jackknife_ratio_from_block_sums(num_block_sums, den_block_sums)
+        res = _weighted_jackknife_ratio_from_block_sums(num_block_sums, den_block_sums, ct_block_sums)
         rows.append(
             {
                 "pop1": p1,
@@ -828,8 +811,8 @@ def f3(
     - `block_size` is the number of SNPs per jackknife block (default 5000 SNPs). Ignored if `blocks` is provided.
     - If `target`, `ref1`, and `ref2` are all None, compute f3 for all combinations where each role can be any population.
     - If `ancestry` is provided, genotypes will be masked to the specified ancestry using LAI before aggregation.
-    - If `apply_correction` is True, subtract the finite sample term p_t*(1-p_t)/(n_t-1) from the per-SNP product.
-        When True, SNPs with n_t<=1 are excluded.
+    - If `apply_correction` is True, correct for populations shared by both nonzero frequency contrasts.
+      Each corrected population requires at least two observed alleles.
     - If `sample_labels` is omitted for a SNPObject, defaults match ``f2`` (PLINK ``sample_fid`` when FID differs from IID).
     - `pseudohaploid`: If True, detects and treats pseudo-haploid samples as haploid. If int `n`, checks first `n` SNPs. If False, treats all as diploid.
     """
@@ -864,16 +847,20 @@ def f3(
             it = name_to_idx[t]
             i1 = name_to_idx[r1]
             i2 = name_to_idx[r2]
-            num_block_sums = (
-                pair_sums[:, it, it]
-                - pair_sums[:, it, i1]
-                - pair_sums[:, it, i2]
-                + pair_sums[:, i1, i2]
-            )
+            if it in (i1, i2):
+                num_block_sums = np.zeros_like(den_block_sums)
+            else:
+                num_block_sums = (
+                    pair_sums[:, it, it]
+                    - pair_sums[:, it, i1]
+                    - pair_sums[:, it, i2]
+                    + pair_sums[:, i1, i2]
+                )
             if apply_correction:
                 assert corr_sums is not None
-                num_block_sums = num_block_sums - corr_sums[:, it]
-            res = _jackknife_ratio_from_block_sums(num_block_sums, den_block_sums)
+                for pop, weight in _f4_overlap_weights(it, i1, it, i2).items():
+                    num_block_sums -= weight * corr_sums[:, pop]
+            res = _weighted_jackknife_ratio_from_block_sums(num_block_sums, den_block_sums, den_block_sums)
             rows.append(
                 {
                     "target": t,
@@ -905,16 +892,15 @@ def f3(
         with np.errstate(invalid="ignore", divide="ignore"):
             num = (pt - p1) * (pt - p2)
             if apply_correction:
-                corr_t = np.where(nt > 1, (pt * (1.0 - pt)) / (nt - 1.0), np.nan)
-                num = num - corr_t
-        if apply_correction:
-            # Require a valid correction on the target, references can be n>0
-            snp_mask = np.isfinite(num) & (n1 > 0) & (n2 > 0)
-        else:
-            snp_mask = np.isfinite(num) & (nt > 0) & (n1 > 0) & (n2 > 0)
+                for pop, weight in _f4_overlap_weights(it, i1, it, i2).items():
+                    freq = afs[:, pop]
+                    count = counts[:, pop]
+                    num -= weight * np.where(count > 1, freq * (1 - freq) / (count - 1.0), np.nan)
+        snp_mask = np.isfinite(num) & (nt > 0) & (n1 > 0) & (n2 > 0)
 
         num_block_sums = np.full(n_blocks, np.nan, dtype=float)
         den_block_sums = np.full(n_blocks, np.nan, dtype=float)
+        ct_block_sums = np.zeros(n_blocks, dtype=int)
         for b, idx in enumerate(block_bins):
             if idx.size == 0:
                 continue
@@ -923,8 +909,9 @@ def f3(
                 continue
             num_block_sums[b] = float(np.nansum(num[idx2]))
             den_block_sums[b] = float(idx2.size)
+            ct_block_sums[b] = int(idx2.size)
 
-        res = _jackknife_ratio_from_block_sums(num_block_sums, den_block_sums)
+        res = _weighted_jackknife_ratio_from_block_sums(num_block_sums, den_block_sums, ct_block_sums)
         rows.append(
             {
                 "target": t,
@@ -999,18 +986,21 @@ def f4(
     if fast is not None:
         pair_sums, corr_sums, den_block_sums = fast
         for pa, pb, pc, dpop, ia, ib, ic, id_ in indexed_quads:
-            num_block_sums = (
-                pair_sums[:, ia, ic]
-                - pair_sums[:, ia, id_]
-                - pair_sums[:, ib, ic]
-                + pair_sums[:, ib, id_]
-            )
-            overlap_weights = _f4_overlap_weights(ia, ib, ic, id_)
-            if overlap_weights:
-                assert corr_sums is not None
-                for population, weight in overlap_weights.items():
-                    num_block_sums = num_block_sums - weight * corr_sums[:, population]
-            res = _jackknife_ratio_from_block_sums(num_block_sums, den_block_sums)
+            if ia == ib or ic == id_:
+                num_block_sums = np.zeros_like(den_block_sums)
+            else:
+                num_block_sums = (
+                    pair_sums[:, ia, ic]
+                    - pair_sums[:, ia, id_]
+                    - pair_sums[:, ib, ic]
+                    + pair_sums[:, ib, id_]
+                )
+                overlap_weights = _f4_overlap_weights(ia, ib, ic, id_)
+                if overlap_weights:
+                    assert corr_sums is not None
+                    for population, weight in overlap_weights.items():
+                        num_block_sums = num_block_sums - weight * corr_sums[:, population]
+            res = _weighted_jackknife_ratio_from_block_sums(num_block_sums, den_block_sums, den_block_sums)
             rows.append(
                 {
                     "a": pa,
@@ -1056,6 +1046,7 @@ def f4(
 
         num_block_sums = np.full(n_blocks, np.nan, dtype=float)
         den_block_sums = np.full(n_blocks, np.nan, dtype=float)
+        ct_block_sums = np.zeros(n_blocks, dtype=int)
         for b_idx, idx in enumerate(block_bins):
             if idx.size == 0:
                 continue
@@ -1064,8 +1055,9 @@ def f4(
                 continue
             num_block_sums[b_idx] = float(np.nansum(num[idx2]))
             den_block_sums[b_idx] = float(idx2.size)
+            ct_block_sums[b_idx] = int(idx2.size)
 
-        res = _jackknife_ratio_from_block_sums(num_block_sums, den_block_sums)
+        res = _weighted_jackknife_ratio_from_block_sums(num_block_sums, den_block_sums, ct_block_sums)
         rows.append(
             {
                 "a": pa,
@@ -1146,17 +1138,20 @@ def d_stat(
         hetprod_sums, pair_to_idx = fast_den
         n_snps_used = int(block_lengths.sum())
         for pa, pb, pc, dpop, ia, ib, ic, id_ in indexed_quads:
-            num_block_sums = (
-                pair_sums[:, ia, ic]
-                - pair_sums[:, ia, id_]
-                - pair_sums[:, ib, ic]
-                + pair_sums[:, ib, id_]
-            )
+            if ia == ib or ic == id_:
+                num_block_sums = np.zeros(block_lengths.size, dtype=np.float64)
+            else:
+                num_block_sums = (
+                    pair_sums[:, ia, ic]
+                    - pair_sums[:, ia, id_]
+                    - pair_sums[:, ib, ic]
+                    + pair_sums[:, ib, id_]
+                )
             p_ab = pair_to_idx[(min(ia, ib), max(ia, ib))]
             p_cd = pair_to_idx[(min(ic, id_), max(ic, id_))]
             den_block_sums = hetprod_sums[:, p_ab, p_cd].copy()
             den_block_sums[np.isfinite(den_block_sums) & (np.abs(den_block_sums) <= 1e-12)] = np.nan
-            res = _jackknife_ratio_from_block_sums(num_block_sums, den_block_sums)
+            res = _weighted_jackknife_ratio_from_block_sums(num_block_sums, den_block_sums, block_lengths)
             rows.append(
                 {
                     "a": pa,
@@ -1200,7 +1195,7 @@ def d_stat(
         den_raw[empty] = np.nan
         den_raw[np.isfinite(den_raw) & (np.abs(den_raw) <= 1e-12)] = np.nan
         den_block_sums = den_raw
-        res = _jackknife_ratio_from_block_sums(num_block_sums, den_block_sums)
+        res = _weighted_jackknife_ratio_from_block_sums(num_block_sums, den_block_sums, ct_block_sums)
         rows.append(
             {
                 "a": pa,
@@ -1231,7 +1226,9 @@ def f4_ratio(
     pseudohaploid: Union[bool, int] = False,
 ) -> pd.DataFrame:
     """
-    Compute f4-ratio statistics as ratio of two f4-statistics with block-jackknife SE.
+    Compute the ratio of full-data f4 sums over jointly observed sites.
+    The weighted block jackknife estimates the standard error. A zero denominator
+    after removing any block leaves the standard error undefined.
 
     Args:
         num: Sequence of quadruples (a, b, c, d) for numerator f4(a, b; c, d)
@@ -1280,27 +1277,35 @@ def f4_ratio(
             ia, ib, ic, id_ = num_indexes
             ja, jb, jc, jd = den_indexes
 
-            num_block_sums = (
-                pair_sums[:, ia, ic]
-                - pair_sums[:, ia, id_]
-                - pair_sums[:, ib, ic]
-                + pair_sums[:, ib, id_]
-            )
-            den_block_sums = (
-                pair_sums[:, ja, jc]
-                - pair_sums[:, ja, jd]
-                - pair_sums[:, jb, jc]
-                + pair_sums[:, jb, jd]
-            )
-            for block_sums, indexes in (
-                (num_block_sums, num_indexes),
-                (den_block_sums, den_indexes),
-            ):
-                overlap_weights = _f4_overlap_weights(*indexes)
+            if ia == ib or ic == id_:
+                num_block_sums = np.zeros(block_lengths.size, dtype=np.float64)
+            else:
+                num_block_sums = (
+                    pair_sums[:, ia, ic]
+                    - pair_sums[:, ia, id_]
+                    - pair_sums[:, ib, ic]
+                    + pair_sums[:, ib, id_]
+                )
+                overlap_weights = _f4_overlap_weights(*num_indexes)
                 if overlap_weights:
                     assert corr_sums is not None
                     for population, weight in overlap_weights.items():
-                        block_sums -= weight * corr_sums[:, population]
+                        num_block_sums -= weight * corr_sums[:, population]
+
+            if ja == jb or jc == jd:
+                den_block_sums = np.zeros(block_lengths.size, dtype=np.float64)
+            else:
+                den_block_sums = (
+                    pair_sums[:, ja, jc]
+                    - pair_sums[:, ja, jd]
+                    - pair_sums[:, jb, jc]
+                    + pair_sums[:, jb, jd]
+                )
+                overlap_weights = _f4_overlap_weights(*den_indexes)
+                if overlap_weights:
+                    assert corr_sums is not None
+                    for population, weight in overlap_weights.items():
+                        den_block_sums -= weight * corr_sums[:, population]
             res = _weighted_jackknife_ratio_from_block_sums(
                 num_block_sums,
                 den_block_sums,
@@ -1621,7 +1626,7 @@ def fst(
         if method == "hudson":
             res = _jackknife_block_ratio_estimates(num_block_sums, den_block_sums, ct_block_sums)
         else:
-            res = _jackknife_ratio_from_block_sums(num_block_sums, den_block_sums)
+            res = _weighted_jackknife_ratio_from_block_sums(num_block_sums, den_block_sums, ct_block_sums)
         
         row = {
             "pop1": pA,

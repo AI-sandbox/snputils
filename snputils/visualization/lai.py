@@ -4,29 +4,27 @@ import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
 import matplotlib.patches as patches
 
+from snputils._utils.ancestry import known_lai_mask, known_lai_values
 from snputils.ancestry.genobj.local import LocalAncestryObject
 from snputils.visualization.constants import CHROM_SIZES, build_palette_mapping
 
 
 def _custom_cmap(colors: Dict, padding: float = 1.05):
     """
-    Create a custom colormap from a dictionary.
+    Create a discrete colormap and normalization from an integer-to-color dictionary.
 
     Args:
-        colors: Dictionary with levels as keys and color names as values.
-        padding: Offset applied to levels. Defaults to 1.05.
+        colors: Dictionary with numeric levels as keys and color names as values.
+        padding: Unused legacy parameter preserved for compatibility.
 
     Returns:
-        cmap: The custom colormap.
+        Tuple[mcolors.ListedColormap, mcolors.BoundaryNorm]: Discrete colormap and norm.
     """
-    labels = sorted(float(key) for key in colors if key is not None)
+    labels = sorted(key for key in colors if key is not None)
     clrs = [colors[key] for key in labels]
-    
-    # Adjust levels to match the number of colors minus one
-    levels = sorted([labels[0] - 1] + [x * padding for x in labels])
-
-    cmap, _ = mcolors.from_levels_and_colors(levels, clrs)
-    return cmap
+    cmap = mcolors.ListedColormap(clrs)
+    norm = mcolors.BoundaryNorm(np.arange(-0.5, len(clrs) + 0.5, 1.0), cmap.N)
+    return cmap, norm
 
 
 def _normalize_chromosome_label(label: str) -> str:
@@ -108,100 +106,114 @@ def plot_lai(
     # The `lai` field is a 2D array containing the window-wise ancestry 
     # information for each individual. Consecutive rows of the transformed form 
     # correspond to the haplotype_0 and haplotype_1 ancestries of the same individual
-    lai_T = laiobj.lai.T
-    
+    raw_lai_T = np.asarray(laiobj.lai).T
+    known_T = known_lai_mask(raw_lai_T)
+    lai_T = np.full(raw_lai_T.shape, -1, dtype=np.int64)
+    if np.any(known_T):
+        lai_T[known_T] = np.rint(raw_lai_T[known_T].astype(float)).astype(np.int64)
+
     # Obtain number of samples and windows
-    n_samples = int(lai_T.shape[0]/2)
+    n_samples = int(lai_T.shape[0] / 2)
     n_windows = lai_T.shape[1]
     sample_ids = laiobj.samples if laiobj.samples is not None else None
-    
+
     if fontsize is None:
         fontsize = {
-            'xticks' : 20, 
-            'yticks' : 9, 
-            'xlabel' : 20, 
-            'ylabel' : 20,
-            'legend' : 20
+            'xticks': 20,
+            'yticks': 9,
+            'xlabel': 20,
+            'ylabel': 20,
+            'legend': 20,
         }
-    
+
+    # Resolve integer-to-ancestry-name mapping (synthesizing defaults when omitted)
+    if laiobj.ancestry_map is None:
+        observed_codes = sorted(int(v) for v in np.unique(lai_T[lai_T >= 0]))
+        if not observed_codes:
+            observed_codes = [0]
+        ancestry_map_reverse = {code: f"Ancestry {code}" for code in observed_codes}
+    elif all(isinstance(key, str) and key.lstrip("-").isdigit() for key in laiobj.ancestry_map.keys()):
+        ancestry_map_reverse = {int(key): value for key, value in laiobj.ancestry_map.items()}
+    else:
+        ancestry_map_reverse = {int(key): value for key, value in laiobj.ancestry_map.items()}
+
+    sorted_ancestry_values = np.asarray(sorted(ancestry_map_reverse.keys()), dtype=np.int64)
+
     if sort:
-        # Reshape `lai_T` to a 3D array where the third dimension represents 
-        # pairs of consecutive rows, corresponding to haplotype_0 and haplotype_1 ancestries
-        # Dimension: n_samples x 2 x n_windows
         haplotype_pairs = lai_T.reshape(n_samples, 2, n_windows)
-        
-        # Reshape `haplotype_pairs` to a 2D array where each row contains
-        # concatenated haplotype_0 and haplotype_1 ancestries
-        # Dimension: n_samples x (2·n_windows)
         if haplotype_pairs.ndim != 3:
             raise ValueError("haplotype_pairs must be a 3D array, got array with ndim=" + str(haplotype_pairs.ndim))
         num_samples, num_haplotypes, num_windows = cast(Tuple[int, int, int], haplotype_pairs.shape)
-        
+
         flat_ancestry_pairs = haplotype_pairs.reshape(
             num_samples, num_haplotypes * num_windows
         )
 
-        # Determine the most frequent ancestry for each sample
-        most_freq_ancestry_sample = np.apply_along_axis(
-            lambda row: np.bincount(row).argmax(), axis=1, arr=flat_ancestry_pairs
-        )
-        
-        # Obtain unique ancestry values and total counts
-        ancestry_values, ancestry_counts = np.unique(lai_T, return_counts=True)
-        # Sort ancestry values by total counts in decreasing order
-        sorted_ancestry_values = ancestry_values[np.argsort(ancestry_counts)[::-1]]        
-        
-        # For each ancestry, obtain the samples where that ancestry is predominant
-        # and store the indexes sorted in decreasing order based on the ancestry count
+        most_freq_ancestry_sample = np.full(num_samples, -1, dtype=np.int64)
+        for s_idx in range(num_samples):
+            valid_calls = flat_ancestry_pairs[s_idx][flat_ancestry_pairs[s_idx] >= 0]
+            if valid_calls.size > 0:
+                vals, cnts = np.unique(valid_calls, return_counts=True)
+                most_freq_ancestry_sample[s_idx] = int(vals[int(np.argmax(cnts))])
+
+        valid_all = lai_T[lai_T >= 0]
+        if valid_all.size > 0:
+            ancestry_values, ancestry_counts = np.unique(valid_all, return_counts=True)
+            known_order = [
+                int(val)
+                for val in ancestry_values[np.argsort(ancestry_counts)[::-1]]
+                if int(val) in ancestry_map_reverse
+            ]
+            for code in ancestry_map_reverse:
+                if code not in known_order:
+                    known_order.append(code)
+            sorted_ancestry_values = np.asarray(known_order, dtype=np.int64)
+
         all_sorted_row_idxs = []
         for ancestry in sorted_ancestry_values:
             ancestry_filter = np.where(most_freq_ancestry_sample == ancestry)[0]
+            if ancestry_filter.size == 0:
+                continue
             ancestry_counts_sample = np.sum(
-                flat_ancestry_pairs[ancestry_filter, :]==ancestry, axis=1
+                flat_ancestry_pairs[ancestry_filter, :] == ancestry, axis=1
             )
             sorted_row_idxs_1 = np.argsort(ancestry_counts_sample)[::-1]
             sorted_row_idxs = ancestry_filter[sorted_row_idxs_1]
             all_sorted_row_idxs += list(sorted_row_idxs)
-        
-        # Sort sample IDs based on most frequent ancestry
+        unassigned = np.where(~np.isin(np.arange(num_samples), all_sorted_row_idxs))[0]
+        if unassigned.size > 0:
+            all_sorted_row_idxs += list(unassigned)
+
         if laiobj.samples is not None:
             sample_ids = [laiobj.samples[idx] for idx in all_sorted_row_idxs]
         else:
             sample_ids = None
-        
-        # Sort `lai_T` based on most frequent ancestry
-        num_samples, num_haplotypes, num_windows = cast(Tuple[int, int, int], haplotype_pairs.shape)
+
         lai_T = haplotype_pairs[all_sorted_row_idxs, :].reshape(
             -1, num_windows
         )
-    
-    # Check if ancestry_map keys are strings of integers (reversed form)
-    if all(isinstance(key, str) and key.isdigit() for key in laiobj.ancestry_map.keys()):
-        # Reverse the dictionary to match integer-to-ancestry format
-        ancestry_map_reverse = {int(key): value for key, value in laiobj.ancestry_map.items()}
-    else:
-        # The ancestry_map is already in the correct integer-to-ancestry format
-        ancestry_map_reverse = laiobj.ancestry_map
 
     if colors is None:
         colors = build_palette_mapping(ancestry_map_reverse.values())
-    
-    # Dictionary with integer-to-color mapping
-    colors_map = {key : colors[value] for key, value in ancestry_map_reverse.items()}
-    
-    # Total number of ancestries
-    n_ancestries = len(ancestry_map_reverse.keys())
-    
-    # Insert whitespace between samples
-    lai_T_with_whitespace = np.insert(lai_T, np.arange(2, n_samples*2, 2), n_ancestries, axis=0)
-    
-    # Repeat rows to increase height of samples in plot
+
+    colors_map = {key: colors[value] for key, value in ancestry_map_reverse.items()}
+    ordered_codes = sorted(colors_map.keys())
+    n_ancestries = len(ordered_codes)
+
+    # Remap ancestry codes to dense 0..K-1 indices, missing (-1) to K, and whitespace to K+1
+    missing_idx = n_ancestries
+    whitespace_idx = n_ancestries + 1
+    dense_lai_T = np.full(lai_T.shape, missing_idx, dtype=np.int64)
+    for dense_idx, code in enumerate(ordered_codes):
+        dense_lai_T[lai_T == code] = dense_idx
+
+    lai_T_with_whitespace = np.insert(dense_lai_T, np.arange(2, n_samples * 2, 2), whitespace_idx, axis=0)
     lai_T_repeat = np.repeat(lai_T_with_whitespace, scale, axis=0)
-    
-    colors_map[n_ancestries] = 'white'
-    
-    # Configure custom map from matrix values to colors
-    cmap = _custom_cmap(colors_map)
+
+    dense_colors = {idx: colors_map[code] for idx, code in enumerate(ordered_codes)}
+    dense_colors[missing_idx] = "#E0E0E0"
+    dense_colors[whitespace_idx] = "white"
+    cmap, norm = _custom_cmap(dense_colors)
 
     plot_matrix = lai_T_repeat
     chromosome_tick_positions: Optional[List[float]] = None
@@ -262,13 +274,14 @@ def plot_lai(
             y_edges,
             plot_matrix,
             cmap=cmap,
+            norm=norm,
             shading="flat",
         )
         ax.set_xlim(x_edges[0], x_edges[-1])
         ax.set_ylim(y_edges[0], y_edges[-1])
         ax.invert_yaxis()
     else:
-        plt.imshow(plot_matrix, cmap=cmap, aspect="auto", interpolation="nearest")
+        plt.imshow(plot_matrix, cmap=cmap, norm=norm, aspect="auto", interpolation="nearest")
     
     # Display sample IDs in y-axis
     yticks_positions = np.arange(scale, lai_T_repeat.shape[0]+1, scale*(2+1))

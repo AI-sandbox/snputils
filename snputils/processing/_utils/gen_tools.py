@@ -224,7 +224,7 @@ def process_laiobj(laiobj, snpobj):
                 f"LAI must already be at SNP-level (one entry per SNP)."
             )
         logging.info("LAI already at SNP-level; skipping convert_to_snp_level")
-        return laiobj.lai
+        return laiobj._lai_for_samples(snpobj.samples)
 
     start_time = time.time()
     ancestry_matrix = laiobj.convert_to_snp_level(snpobj, lai_format='2D').calldata_lai
@@ -276,10 +276,13 @@ def process_beagle(beagle_file, rs_ID_dict, rsid_or_chrompos):
         for x in file:
             x_split = x.replace('\n', '').split('\t')
             if rsid_or_chrompos == 1:
-                variants_id.append(int(x_split[1][2:]))
+                s = str(x_split[1])
+                variants_id.append(int(s[2:]) if s.startswith("rs") and s[2:].isdigit() else s)
             elif rsid_or_chrompos == 2:
+                from snputils._utils.ancestry import canonical_chromosome
+
                 rs_ID_split = x_split[1].split('_')
-                variants_id.append(np.float64(rs_ID_split[0] + '.' + rs_ID_split[1][::-1]))
+                variants_id.append(f"{canonical_chromosome(rs_ID_split[0])}:{rs_ID_split[1]}")
             else:
                 sys.exit("Illegal value for rsid_or_chrompos. Choose 1 for rsID format or 2 for Chromosome_position format.")
             lis_beagle.append(x_split[2:])
@@ -423,11 +426,22 @@ def process_snpobj(snpobj, rsid_or_chrompos, variants_allele_map=None):
     # Extract variant identifiers based on rsID format selection
     if rsid_or_chrompos == 1:
         IDs = snpobj['variants_id']
-        variants_id = [int(x[2:]) for x in IDs]
-    elif rsid_or_chrompos == 2:
         variants_id = []
-        for i in range(len(snpobj['variants_chrom'])):
-            variants_id.append(np.float64(snpobj['variants_chrom'][i] + '.' + str(snpobj['variants_pos'][i])[::-1]))
+        for x in IDs:
+            s = str(x)
+            if s.startswith("rs") and s[2:].isdigit():
+                variants_id.append(int(s[2:]))
+            else:
+                variants_id.append(s)
+    elif rsid_or_chrompos == 2:
+        from snputils._utils.ancestry import canonical_chromosome
+
+        chroms = snpobj['variants_chrom']
+        positions = snpobj['variants_pos']
+        variants_id = [
+            f"{canonical_chromosome(c)}:{p}"
+            for c, p in zip(chroms, positions)
+        ]
     else:
         sys.exit("Illegal value for rsid_or_chrompos. Choose 1 for rsID format or 2 for Chromosome_position format.")
 

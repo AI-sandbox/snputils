@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
-from pathlib import Path
-import sys
 import warnings
 
 try:
@@ -14,9 +12,6 @@ else:
     warnings.filterwarnings("ignore", category=MissingIDFieldWarning)
 warnings.filterwarnings("ignore", message="Cell is missing an id field.*")
 
-
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
 
 project = "snputils"
 author = "The snputils developers"

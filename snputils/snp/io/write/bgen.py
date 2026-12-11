@@ -5,6 +5,7 @@ import math
 import struct
 import zlib
 from importlib import import_module
+from itertools import chain
 from pathlib import Path
 from typing import Optional, Union
 
@@ -18,6 +19,7 @@ log = logging.getLogger(__name__)
 
 _U16 = struct.Struct("<H")
 _U32 = struct.Struct("<I")
+_HARDCALL_PROBABILITY_BLOCK_BYTES = 8 * 1024 * 1024
 
 try:
     _native_bgen = import_module("snputils.snp.io._bgen")
@@ -69,11 +71,38 @@ class BGENWriter:
         if output.suffix != ".bgen":
             output = output.with_name(output.name + ".bgen")
 
-        probabilities = self._probabilities(phased)
-        if probabilities.ndim != 3:
-            raise ValueError("BGEN genotype probabilities must have shape (n_snps, n_samples, n_probabilities).")
-
-        n_variants, n_samples, _ = probabilities.shape
+        from_hardcalls = self.__snpobj.calldata_gp is None
+        recorded_ploidy = self.__snpobj.calldata_ploidy if from_hardcalls else None
+        hardcalls_are_phased = from_hardcalls and bool(phased)
+        diploid_width = 4 if hardcalls_are_phased else 3
+        hardcalls = self.__snpobj.genotypes if from_hardcalls else None
+        if hardcalls is not None:
+            hardcalls = np.asarray(hardcalls)
+        if (
+            hardcalls is not None and recorded_ploidy is None and hardcalls.dtype.kind in "biu"
+            and (
+                (hardcalls.ndim == 3 and hardcalls.shape[2] == 2 and hardcalls.max(initial=0) <= 1)
+                or (hardcalls.ndim == 2 and not hardcalls_are_phased and hardcalls.max(initial=0) <= 2)
+            )
+        ):
+            # Validate the layout and all hard calls before opening the output.
+            n_variants, n_samples = hardcalls.shape[:2]
+            probability_count = diploid_width
+            block_rows = max(1, _HARDCALL_PROBABILITY_BLOCK_BYTES // max(1, n_samples * diploid_width * 8))
+            probability_blocks = (
+                self._hardcalls_to_probabilities(hardcalls[start:start + block_rows], phased)
+                for start in range(0, n_variants, block_rows)
+            )
+        else:
+            probabilities = self._probabilities(phased)
+            if probabilities.ndim != 3:
+                raise ValueError("BGEN genotype probabilities must have shape (n_snps, n_samples, n_probabilities).")
+            n_variants, n_samples, probability_count = probabilities.shape
+            probability_blocks = (probabilities,)
+        diploid_hardcalls = (
+            from_hardcalls and recorded_ploidy is None
+            and probability_count == diploid_width
+        )
 
         samples = self._samples(n_samples)
         variants_ref = self._required_variant_column("variants_ref", n_variants)
@@ -97,13 +126,18 @@ class BGENWriter:
                 compression_flag=compression_flag,
                 metadata=metadata,
             )
-            for idx in range(n_variants):
-                variant_probabilities = np.ascontiguousarray(probabilities[idx], dtype=np.float64)
+            for idx, variant_probabilities in enumerate(chain.from_iterable(probability_blocks)):
+                variant_probabilities = np.ascontiguousarray(variant_probabilities, dtype=np.float64)
                 alleles = self._alleles(variants_ref[idx], variants_alt[idx])
-                if self.__snpobj.calldata_ploidy is not None and self.__snpobj.calldata_gp is None:
-                    ploidy = self.__snpobj.calldata_ploidy[idx]
-                    variant_phased = False
-                    variant_probabilities = variant_probabilities[:, :int(ploidy.max(initial=0)) + 1]
+                if recorded_ploidy is not None:
+                    ploidy = recorded_ploidy[idx]
+                    variant_phased = hardcalls_are_phased
+                    max_p = int(ploidy.max(initial=0))
+                    width = max_p * len(alleles) if variant_phased else max_p + 1
+                    variant_probabilities = variant_probabilities[:, :width]
+                elif diploid_hardcalls and len(alleles) == 2:
+                    variant_phased = hardcalls_are_phased
+                    ploidy = 2
                 else:
                     variant_probabilities = self._trim_trailing_nan_probability_columns(variant_probabilities)
                     variant_phased = self._variant_phased(variant_probabilities, alleles, phased)
@@ -264,27 +298,46 @@ class BGENWriter:
             return np.asarray(self.__snpobj.calldata_gp, dtype=np.float64)
         if self.__snpobj.genotypes is None:
             raise ValueError("BGENWriter requires either `calldata_gp` or `genotypes`.")
+        gt_arr = np.asarray(self.__snpobj.genotypes)
         return self._hardcalls_to_probabilities(
-            np.asarray(self.__snpobj.genotypes), phased=phased, ploidy=self.__snpobj.calldata_ploidy,
+            gt_arr,
+            phased=phased,
+            ploidy=self.__snpobj.calldata_ploidy,
         )
 
     @staticmethod
     def _hardcalls_to_probabilities(
-        genotypes: np.ndarray, phased: Optional[bool], ploidy: Optional[np.ndarray] = None,
+        genotypes: np.ndarray,
+        phased: Optional[bool],
+        ploidy: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        if ploidy is not None and phased:
+        if genotypes.ndim != 3 and ploidy is not None and phased:
             raise ValueError("Phased BGEN export requires haplotype calls or phased probabilities.")
         max_dosage = int(ploidy.max(initial=0)) if ploidy is not None else 2
-        numeric = validate_hardcall_values(
-            genotypes,
-            allowed_values=(0, 1) if genotypes.ndim == 3 else tuple(range(max_dosage + 1)),
-        )
-        if genotypes.dtype.kind not in "biuf":
-            genotypes = numeric
-        del numeric  # Release the validation buffer before allocating probabilities.
-        missing = ~(genotypes >= 0)  # Both NaN and negative sentinels are missing.
-        if genotypes.ndim == 3:
-            missing = missing.any(axis=2)
+        allowed_values = (0, 1) if genotypes.ndim == 3 else tuple(range(max_dosage + 1))
+        if genotypes.dtype.kind not in "biu" or genotypes.max(initial=0) > allowed_values[-1]:
+            numeric = validate_hardcall_values(genotypes, allowed_values=allowed_values)
+            if genotypes.dtype.kind not in "biuf":
+                genotypes = numeric
+            del numeric  # Release the validation buffer before allocating probabilities.
+        # Both NaN and negative sentinels are missing.
+        diploid_alleles = genotypes.ndim == 3 and genotypes.shape[2] == 2
+        haploid_3d = None
+        if diploid_alleles:
+            first, second = genotypes[..., 0], genotypes[..., 1]
+            if ploidy is not None:
+                if ploidy.shape != genotypes.shape[:2] or np.any((ploidy < 0) | (ploidy > 2)):
+                    raise ValueError("BGEN hard-call export requires matching haploid or diploid ploidy.")
+                if np.any(((ploidy == 1) & (second >= 0)) | ((ploidy == 0) & ((first >= 0) | (second >= 0)))):
+                    raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+                haploid_3d = ploidy == 1
+                missing = np.where(haploid_3d, ~(first >= 0), ~((first >= 0) & (second >= 0)))
+            else:
+                missing = ~((first >= 0) & (second >= 0))
+        else:
+            missing = ~(genotypes >= 0)
+            if genotypes.ndim == 3:
+                missing = missing.any(axis=2)
         if genotypes.ndim == 3 and phased:
             n_variants, n_samples, n_alleles = genotypes.shape
             if n_alleles != 2:
@@ -294,10 +347,18 @@ class BGENWriter:
             probabilities[:, :, 1] = genotypes[:, :, 0] == 1
             probabilities[:, :, 2] = genotypes[:, :, 1] == 0
             probabilities[:, :, 3] = genotypes[:, :, 1] == 1
+            if haploid_3d is not None and np.any(haploid_3d):
+                probabilities[haploid_3d, 2:] = np.nan
             probabilities[missing, :] = np.nan
             return probabilities
 
-        if genotypes.ndim == 3:
+        if diploid_alleles:
+            dosage = np.add(first, second, dtype=np.result_type(genotypes.dtype, np.int16))
+            if haploid_3d is not None and np.any(haploid_3d):
+                called_hap = haploid_3d & ~missing
+                dosage = dosage.copy()
+                dosage[called_hap] = first[called_hap]
+        elif genotypes.ndim == 3:
             dosage = genotypes.sum(axis=2, dtype=np.result_type(genotypes.dtype, np.int16))
         elif genotypes.ndim == 2:
             dosage = genotypes
@@ -312,6 +373,8 @@ class BGENWriter:
             probabilities[:, :, genotype_value] = dosage == genotype_value
             if ploidy is not None:
                 probabilities[:, :, genotype_value][ploidy < genotype_value] = np.nan
+        if haploid_3d is not None and np.any(haploid_3d):
+            probabilities[haploid_3d, 2:] = np.nan
         probabilities[missing, :] = np.nan
         return probabilities
 

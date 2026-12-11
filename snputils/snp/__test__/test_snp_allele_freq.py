@@ -411,3 +411,42 @@ def test_allele_freq_pseudohaploid():
     freq_true_3d, counts_true_3d = snp_3d.allele_freq(pseudohaploid=True, return_counts=True)
     np.testing.assert_allclose(freq_true_3d, np.array([1/3, 1/3, 1/3, 1.0]))
     np.testing.assert_array_equal(counts_true_3d, np.array([3, 3, 3, 3]))
+
+
+@pytest.mark.parametrize("dtype", [np.int8, np.float32])
+@pytest.mark.parametrize("size", [1, 2])
+def test_stream_counts_diploid_chromosomes_in_chunks_without_homozygous_alt(dtype, size):
+    obj = SNPObject(genotypes=np.array([[0, 1], [2, 0]], dtype=dtype))
+    freq, called = allele_freq_stream(obj, chunk_size=size, return_counts=True)
+    np.testing.assert_array_equal(called, [4, 4])
+    np.testing.assert_allclose(freq, [.25, .5])
+
+
+@pytest.mark.parametrize("phased", [True, False])
+@pytest.mark.parametrize("scan, expected", [(True, [.75, .25, .5]), (1, [2/3, 1/3, .5])])
+def test_stream_pseudohaploid_scans_one_prefix_of_one_shot_chunks(phased, scan, expected):
+    # Sample zero's first heterozygote is in the third chunk.
+    gt = np.array([[[1, 1], [0, 1]], [[0, 0], [1, 0]], [[0, 1], [1, 0]]])
+    if not phased:
+        gt = gt.sum(axis=2)
+    def chunks():
+        # Streaming producers can reuse the same storage for successive reads.
+        obj = SNPObject(genotypes=np.empty_like(gt[:1]))
+        for row in gt:
+            obj.genotypes[0] = row
+            yield obj
+
+    freq, called = allele_freq_stream(chunks(), pseudohaploid=scan, return_counts=True)
+    np.testing.assert_allclose(freq, expected)
+    np.testing.assert_array_equal(called, [3 if scan is not True else 4] * 3)
+
+
+def test_msp_window_stream_matches_genotype_haplotype_names(tmp_path):
+    path = tmp_path / "shuffled.msp"
+    write_msp(path, ["B", "A"], np.array([[1, 1, 0, 0]]), np.array([1]),
+              np.array([1]), np.array([8]), {0: "P", 1: "Q"})
+    obj = SNPObject(genotypes=np.array([[[1, 1], [0, 0]]]), samples=np.array(["A", "B"]),
+                    variants_pos=np.array([4]), variants_chrom=np.array(["1"]))
+    freq, called = allele_freq_stream(obj, ancestry=0, laiobj=path, return_counts=True)
+    np.testing.assert_array_equal(freq, [1.0])
+    np.testing.assert_array_equal(called, [2])

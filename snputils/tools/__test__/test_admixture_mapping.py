@@ -1325,6 +1325,46 @@ def test_compute_dosage_from_lai_uses_signed_missing_sentinel():
     np.testing.assert_array_equal(observed, np.array([[2, -1, 0]], dtype=np.int8))
 
 
+def test_quantitative_missing_lai_preserves_fits_across_batch_sizes(tmp_path: Path):
+    rng = np.random.default_rng(919)
+    dosage = rng.integers(0, 3, size=(2, 48), dtype=np.int8)
+    y = 1e12 + 0.45 * dosage[0] + rng.normal(0, 0.4, size=48)
+    samples = [f"s{i}" for i in range(48)]
+    lai = np.stack((dosage > 0, dosage > 1), axis=-1).reshape(2, -1).astype(np.int8)
+    lai[1, 0] = -1
+    laiobj = LocalAncestryObject(
+        haplotypes=[f"{sample}.{phase}" for sample in samples for phase in (0, 1)],
+        lai=lai,
+        samples=samples,
+        ancestry_map={"0": "A", "1": "B"},
+        chromosomes=np.array(["1", "1"]),
+        physical_pos=np.array([[100, 199], [200, 299]]),
+    )
+    phenotype = PhenotypeObject(samples, y, phenotype_name="PHENO", quantitative=True)
+
+    results = [
+        run_admixture_mapping(
+            phe_path=phenotype, lai_source=laiobj, batch_size=batch,
+            results_path=tmp_path / f"batch_{batch}", keep_hla=True,
+        ).sort_values(["ANCESTRY", "POS"]).reset_index(drop=True)
+        for batch in (1, 2)
+    ]
+
+    for result in results:
+        assert result["ERRCODE"].tolist() == ["."] * 4
+        np.testing.assert_array_equal(result["OBS_CT"], [48, 47, 48, 47])
+    columns = ["BETA", "SE", "T_STAT", "P"]
+    np.testing.assert_allclose(results[0][columns], results[1][columns], rtol=1e-12)
+
+    for i, called in enumerate((slice(None), slice(1, None))):
+        reference = stats.linregress(dosage[i, called], (y - y[0])[called])
+        actual = results[1].loc[results[1]["ANCESTRY"] == "B", columns].iloc[i]
+        np.testing.assert_allclose(
+            actual, [reference.slope, reference.stderr, reference.slope / reference.stderr, reference.pvalue],
+            rtol=1e-12,
+        )
+
+
 def test_missing_lai_uses_complete_cases_with_quantitative_covariates(tmp_path: Path):
     (
         sample_ids,
@@ -1410,3 +1450,95 @@ def test_missing_lai_uses_complete_cases_with_quantitative_covariates(tmp_path: 
         atol=1e-12,
         equal_nan=True,
     )
+
+
+def test_admixture_mapping_preserves_int64_chrom_dtype(tmp_path: Path):
+    sample_ids, y, lai, chromosomes, starts, ends, ancestry_map = make_synthetic_dataset(
+        n_samples=48, n_windows=12, seed=55
+    )
+    phe_obj = PhenotypeObject(sample_ids, y, phenotype_name="toy", quantitative=False)
+    anc_str = {str(k): v for k, v in ancestry_map.items()}
+    haplotypes = [f"{sid}.{phase}" for sid in sample_ids for phase in (0, 1)]
+
+    lai_num = LocalAncestryObject(
+        haplotypes=haplotypes,
+        lai=lai,
+        samples=list(sample_ids),
+        ancestry_map=anc_str,
+        chromosomes=np.asarray([f"chr{int(c)}" for c in chromosomes], dtype=object),
+        physical_pos=np.column_stack([starts, ends]),
+    )
+    res_num = run_admixture_mapping(
+        phe_path=phe_obj,
+        lai_source=lai_num,
+        results_path=tmp_path / "num_chrom",
+        keep_hla=True,
+    )
+    assert res_num["#CHROM"].dtype == np.int64
+
+    chrom_mixed = np.asarray([str(int(c)) for c in chromosomes], dtype=object)
+    chrom_mixed[-1] = "X"
+    lai_mix = LocalAncestryObject(
+        haplotypes=haplotypes,
+        lai=lai,
+        samples=list(sample_ids),
+        ancestry_map=anc_str,
+        chromosomes=chrom_mixed,
+        physical_pos=np.column_stack([starts, ends]),
+    )
+    res_mix = run_admixture_mapping(
+        phe_path=phe_obj,
+        lai_source=lai_mix,
+        results_path=tmp_path / "mix_chrom",
+        keep_hla=True,
+    )
+    assert res_mix["#CHROM"].dtype == object
+
+
+def test_mapping_uses_named_haplotype_pairs(tmp_path):
+    from snputils.ancestry.io.local.read import MSPReader
+
+    samples = [f"s{i}" for i in range(12)]
+    dosage = np.repeat([0, 1], 6)
+    y = dosage + 0.1 * np.cos(np.arange(12))
+    phe = PhenotypeObject(samples, y)
+    labels = [f"{sid}.{phase}" for phase in (1, 0) for sid in reversed(samples)]
+    calls = np.r_[dosage[::-1], np.zeros(12, dtype=int)]
+    path = tmp_path / "reordered.msp"
+    path.write_text(
+        "#Subpopulation order/codes: A=0\tB=1\n"
+        + "#chm\tspos\tepos\t" + "\t".join(labels) + "\n"
+        + "1\t1\t100\t" + "\t".join(map(str, calls)) + "\n"
+    )
+    kwargs = dict(chromosomes=np.array(["1"]), physical_pos=np.array([[1, 100]]),
+                  ancestry_map={"0": "A", "1": "B"})
+    unordered = LocalAncestryObject(haplotypes=labels, lai=calls[None, :], **kwargs)
+    for source in (path, MSPReader(path).read(), unordered):
+        rows = run_admixture_mapping(phe, source, results_path=tmp_path / "mapped.tsv")
+        row = rows.loc[rows.ANCESTRY == "B"].iloc[0]
+        assert row.OBS_CT == len(y)
+        assert row.BETA == pytest.approx(stats.linregress(dosage, y).slope)
+
+
+def test_admixture_intervals_follow_complete_case_rank(tmp_path):
+    names = [f"s{i}" for i in range(12)]
+    g = np.tile([0, 1, 2], 4)
+    calls = np.column_stack((g > 0, g > 1)).astype(np.int8).ravel()
+    lai = np.stack([calls, calls])
+    lai[1, :2] = -1
+    obj = LocalAncestryObject(
+        haplotypes=[f"{name}.{phase}" for name in names for phase in (0, 1)],
+        lai=lai, chromosomes=np.array(["1", "1"]), physical_pos=np.array([[1, 10], [11, 20]]),
+        ancestry_map={"0": "A", "1": "B"},
+    )
+    y = g + 0.5 * np.cos(np.arange(len(g)))
+    batch = (np.arange(len(g)) == 0).astype(float)
+    cov = CovariateObject(names, np.column_stack([batch, batch]), covariate_names=["c1", "c2"])
+    rows = run_admixture_mapping(PhenotypeObject(names, y), obj, covar=cov, ci=0.95,
+                                 results_path=tmp_path / "intervals.tsv")
+    for row in rows.loc[rows.ANCESTRY == "B"].itertuples(index=False):
+        start = 0 if row.POS == 1 else 1
+        design = np.column_stack([np.ones(len(g)), g, batch])[start:]
+        df = len(design) - np.linalg.matrix_rank(design)
+        margin = stats.t.ppf(0.975, df) * row.SE
+        np.testing.assert_allclose([row.L95, row.U95], [row.BETA - margin, row.BETA + margin])

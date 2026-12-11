@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import warnings
 import numpy as np
+import pandas as pd
 import copy
 import pathlib
 from typing import TYPE_CHECKING, Tuple, Optional, Union, List, NamedTuple, Sequence
@@ -373,7 +374,11 @@ class _VariantOrder(NamedTuple):
             if values is not None and len(values):
                 if len(values) != size:
                     raise ValueError(f"{field} must be aligned with the genotype variant axis.")
-                array = np.asarray(values)
+                array = np.asanyarray(values)
+                if np.ma.is_masked(array):
+                    array = np.ma.asarray(array, dtype=object).filled(None)
+                if array.dtype.kind == "O" and (missing := pd.isna(array)).any():
+                    array = np.where(missing, None, array)
                 metadata[field] = array.copy() if snapshot else array
         return cls(indices, metadata, full_axis=True)
 
@@ -392,7 +397,7 @@ class _VariantOrder(NamedTuple):
                 counts[key] += 1
         return np.array([ok and counts[key] == 1 for ok, key in zip(valid, keys)], dtype=bool)
 
-    def validate(self, other):
+    def validate(self, other, *, same_source):
         error = "Projection SNPs must match the fitted variant order."
         common = self.metadata.keys() & other.metadata.keys()
         for field in common:
@@ -408,8 +413,18 @@ class _VariantOrder(NamedTuple):
                     continue
                 raise ValueError(f"{error} Mismatch in {field}.")
 
-        if np.array_equal(self.indices, other.indices):
+        if same_source and np.array_equal(self.indices, other.indices):
             return
+        if not same_source:
+            for field in ("variants_ref", "variants_alt"):
+                if field not in common:
+                    raise ValueError(f"{error} Cross-cohort projection requires complete REF and ALT.")
+                left = self.metadata[field]
+                if self.full_axis:
+                    left = left[self.indices]
+                right = other.metadata[field][other.indices]
+                if any(_is_missing_variant_id(value) for column in (left, right) for value in column):
+                    raise ValueError(f"{error} Cross-cohort projection requires complete REF and ALT.")
         # Once offsets differ, verify identity for the entire selection. A duplicate
         # from a larger file can occupy the same offset by chance in a smaller file.
         unresolved = np.arange(len(self.indices))
@@ -534,6 +549,8 @@ class PCA:
         self._cached_input = None
         self._cached_row_ids = None
         self._fitted_variant_order = None
+        self._fitted_snpobj = None
+        self._fitted_allele_shape = None
         self.__sample_row_ids = None
         self.__dict__.update(state)
         if "_PCA__sample_row_ids" in state or self.haplotypes_ is None:
@@ -967,20 +984,48 @@ class PCA:
     def _prepare_matrix(self, source: _PCAInput) -> Union[np.ndarray, torch.Tensor]:
         """Build the sample-by-variant matrix using the resolved selection."""
         snpobj, average_haplotypes, samples_subset, snps_subset = source
-        if snpobj.genotypes.ndim == 2:
-            X = np.transpose(snpobj.genotypes.astype(float), (1,0))
-        elif snpobj.genotypes.ndim == 3:
-            X = np.transpose(snpobj.genotypes.astype(float), (1,0,2))
-        else:
-            raise ValueError(f"Invalid shape for `genotypes`: expected a 2D or 3D array, but got {snpobj.genotypes.ndim}D array.")
-
         from .dimred_tabular import _pca_subset_indexer
 
-        sample_index = _pca_subset_indexer(samples_subset, X.shape[0])
-        snp_index = _pca_subset_indexer(snps_subset, X.shape[1])
-        X = X[sample_index][:, snp_index]
+        genotypes = snpobj.genotypes
+        if genotypes.ndim not in (2, 3):
+            raise ValueError(f"Invalid shape for `genotypes`: expected a 2D or 3D array, but got {genotypes.ndim}D array.")
 
-        if np.any(~np.isfinite(X) | (X < 0)):
+        sample_index = _pca_subset_indexer(samples_subset, genotypes.shape[1])
+        snp_index = _pca_subset_indexer(snps_subset, genotypes.shape[0])
+        if isinstance(sample_index, np.ndarray) and isinstance(snp_index, np.ndarray):
+            selected = genotypes[np.ix_(snp_index, sample_index)]
+        else:
+            selected = genotypes[snp_index, sample_index]
+        integer_pairs = genotypes.ndim == 3 and average_haplotypes and selected.dtype.kind in 'biu'
+        X = (selected if integer_pairs else selected.astype(float)).swapaxes(0, 1)
+
+        ploidy = getattr(snpobj, "calldata_ploidy", None)
+        ploidy_t = None
+        if ploidy is not None:
+            if isinstance(sample_index, np.ndarray) and isinstance(snp_index, np.ndarray):
+                ploidy_t = ploidy[np.ix_(snp_index, sample_index)].T
+            else:
+                ploidy_t = ploidy[snp_index, sample_index].T
+
+        if np.ma.is_masked(X):
+            raise ValueError("PCA does not support missing or non-finite genotype values.")
+
+        if snpobj.genotypes.ndim == 3 and ploidy_t is not None and np.any(ploidy_t != 2):
+            if np.any((ploidy_t < 1) | (ploidy_t > 2)):
+                raise ValueError("PCA requires valid haploid or diploid dosages.")
+            haploid = ploidy_t == 1
+            second_called = np.isfinite(X[:, :, 1]) & (X[:, :, 1] >= 0)
+            if np.any(haploid & second_called):
+                raise ValueError("A called genotype is incompatible with its recorded ploidy.")
+            first_valid = np.isfinite(X[:, :, 0]) & (X[:, :, 0] >= 0)
+            second_valid = haploid | second_called
+            if not (np.all(first_valid) and np.all(second_valid)):
+                raise ValueError("PCA does not support missing or non-finite genotype values.")
+            if not average_haplotypes:
+                raise ValueError("Haplotype PCA requires diploid genotypes.")
+            X = X.astype(float, copy=True)
+            X[:, :, 1] = np.where(haploid, X[:, :, 0], X[:, :, 1])
+        elif np.any(~np.isfinite(X) | (X < 0)):
             raise ValueError("PCA does not support missing or non-finite genotype values.")
 
         if snpobj.variants_alt is not None:
@@ -1001,6 +1046,10 @@ class PCA:
                 X = np.transpose(X, (0, 2, 1)).reshape(-1, X.shape[1])
         elif np.any(X > 2):
             raise ValueError("PCA currently supports only biallelic dosages between 0 and 2.")
+        elif ploidy_t is not None:
+            if np.any((ploidy_t < 1) | (ploidy_t > 2) | (X > ploidy_t)):
+                raise ValueError("PCA requires valid haploid or diploid dosages.")
+            X *= 2 / ploidy_t
         
         if self.backend == "pytorch":
             torch = _require_torch()
@@ -1052,6 +1101,8 @@ class PCA:
         order = _VariantOrder.from_input(source, snapshot=True)
         self.pca.fit(matrix)
         self._fitted_variant_order = order
+        self._fitted_snpobj = source.snpobj
+        self._fitted_allele_shape = source.snpobj.genotypes.shape[2:]
         self._cache_input(matrix, source)
         self.X_new_ = None
         self.haplotypes_ = None
@@ -1085,6 +1136,9 @@ class PCA:
                 prepared matrix. With only selection or haplotype arguments,
                 apply them to the last input object, keeping its other settings.
                 An explicit object uses the constructor defaults for omitted options.
+                A different SNPObject requires identifiable variants and complete
+                matching REF and ALT. Diploid dosages and paired alleles are
+                projected on the scale used during fitting.
             average_haplotypes (bool, optional):
                 Whether to average two-haplotype genotypes into one mean allele-count row per
                 sample.
@@ -1117,7 +1171,18 @@ class PCA:
             _validate_projection_shape(matrix, self.components_)
         if source is not None:
             if self._fitted_variant_order is not None:
-                self._fitted_variant_order.validate(_VariantOrder.from_input(source))
+                self._fitted_variant_order.validate(
+                    _VariantOrder.from_input(source), same_source=source.snpobj is self._fitted_snpobj,
+                )
+                fit_shape = self._fitted_allele_shape
+                shape = source.snpobj.genotypes.shape[2:]
+                if fit_shape is None:
+                    if self._cached_input is None or source.snpobj is not self._cached_input.snpobj:
+                        raise ValueError("Refit the PCA model to verify the projection genotype scale.")
+                elif shape != fit_shape:
+                    if {shape, fit_shape} != {(), (2,)}:
+                        raise ValueError("Projection requires matching allele shapes or diploid dosage equivalents.")
+                    matrix = matrix / 2 if fit_shape else matrix * 2
             elif self.components_ is not None and source.snps_subset is not None:
                 raise ValueError("Refit this saved PCA model to validate the fitted variant order for a SNP selection.")
         scores = self.pca.transform(matrix)
@@ -1164,6 +1229,8 @@ class PCA:
         order = _VariantOrder.from_input(source, snapshot=True)
         self.X_new_ = self.pca.fit_transform(matrix)
         self._fitted_variant_order = order
+        self._fitted_snpobj = source.snpobj
+        self._fitted_allele_shape = source.snpobj.genotypes.shape[2:]
         self._cache_input(matrix, source)
 
         # Update attributes based on the fitted model

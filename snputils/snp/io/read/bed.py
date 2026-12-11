@@ -35,7 +35,7 @@ def _normalized_non_diploid_chromosome(chrom: Any) -> Optional[str]:
         value = value[3:]
     elif value.startswith("chm"):
         value = value[3:]
-    if value in {"x", "y", "m", "mt", "mitochondria", "mitochondrial", "mitochondrion"}:
+    if value in {"x", "y", "xy", "par1", "par2", "m", "mt", "mitochondria", "mitochondrial", "mitochondrion", "23", "24", "25", "26"}:
         return value
     return None
 

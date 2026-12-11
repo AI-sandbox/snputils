@@ -442,8 +442,49 @@ class IBDObject:
         # Coerce ancestry to str for robust comparisons
         anc_str = str(ancestry)
 
-        # Coerce LAI values to str once for comparisons
-        lai_str = lai.astype(str)
+        from snputils._utils.ancestry import canonical_chromosome, normalize_window_lai_codes
+        import pandas as pd
+
+        lai = normalize_window_lai_codes(lai)
+
+        # Store one boolean per haplotype and window for this target ancestry.
+        if lai.dtype.kind in "iu":
+            # Integer codes have a unique decimal spelling. Preserve the string
+            # comparison semantics for targets such as "01", "+1", or "1.0".
+            try:
+                code = int(anc_str)
+            except ValueError:
+                code = None
+            limits = np.iinfo(lai.dtype)
+            if code is not None and str(code) == anc_str and limits.min <= code <= limits.max:
+                matches = lai == code
+            else:
+                ancestry_map = getattr(laiobj, "ancestry_map", None)
+                mapped_codes: List[int] = []
+                if isinstance(ancestry_map, dict):
+                    for map_key, map_val in ancestry_map.items():
+                        if str(map_val) == anc_str:
+                            try:
+                                k_int = int(str(map_key))
+                                if limits.min <= k_int <= limits.max:
+                                    mapped_codes.append(k_int)
+                            except ValueError:
+                                pass
+                        elif str(map_key) == anc_str:
+                            try:
+                                v_int = int(str(map_val))
+                                if limits.min <= v_int <= limits.max:
+                                    mapped_codes.append(v_int)
+                            except ValueError:
+                                pass
+                if mapped_codes:
+                    matches = np.isin(lai, mapped_codes)
+                else:
+                    matches = np.zeros(lai.shape, dtype=bool)
+        else:
+            matches = lai.astype(str, copy=False) == anc_str
+        # A masked haplotype contributes no match. Its partner can still match.
+        matches = np.ma.filled(matches, False)
 
         # Prepare arrays for the restricted segments
         out_sample_id_1: List[str] = []
@@ -456,17 +497,57 @@ class IBDObject:
         out_length_cm: List[float] = []
         out_segment_type: List[str] = [] if self.__segment_type is not None else None  # type: ignore
 
-        # Vectorize chrom compare by making LAI chromosome strings
-        chr_lai = np.asarray(chromosomes).astype(str)
+        # Vectorize chrom compare by canonicalizing LAI chromosome strings
+        chr_lai_raw = np.asarray(chromosomes).astype(str)
+        chr_lai_canon = np.asarray([canonical_chromosome(c) for c in chr_lai_raw], dtype=object)
 
-        # Helper to compute cM length for a trimmed interval using LAI windows
-        def _approx_cm_len(chr_mask: np.ndarray, start_bp: int, end_bp: int) -> Optional[float]:
+        starts_all = physical_pos[:, 0]
+        ends_all = physical_pos[:, 1]
+        invalid_windows = (
+            pd.isna(np.asarray(chromosomes))
+            | np.ma.getmask(chromosomes)
+            | pd.isna(np.asarray(starts_all))
+            | np.ma.getmask(starts_all)
+            | pd.isna(np.asarray(ends_all))
+            | np.ma.getmask(ends_all)
+        )
+        valid_window_mask = ~np.asarray(invalid_windows, dtype=bool)
+        raw_physical_pos = np.asarray(physical_pos)
+
+        # Search ordered endpoints on each chromosome. Keep the original row
+        # order when endpoints are unsorted, as clipping uses row adjacency.
+        by_chromosome = {}
+        for chrom_key in np.unique(chr_lai_canon[valid_window_mask]):
+            rows = np.flatnonzero(valid_window_mask & (chr_lai_canon == chrom_key))
+            starts, ends = raw_physical_pos[rows].T
+            is_point_markers = bool(starts.size > 1 and np.all(starts == ends))
+            ordered = (
+                starts.dtype.kind in "iu"
+                and np.all(starts[:-1] <= starts[1:])
+                and np.all(ends[:-1] <= ends[1:])
+            )
+            if is_point_markers and not ordered:
+                order_idx = np.argsort(starts.astype(np.float64), kind="stable")
+                rows = rows[order_idx]
+                starts = starts[order_idx]
+                ends = ends[order_idx]
+                ordered = bool(
+                    starts.dtype.kind in "iu"
+                    and np.all(starts[:-1] <= starts[1:])
+                    and np.all(ends[:-1] <= ends[1:])
+                )
+            by_chromosome[chrom_key] = (rows, starts, ends, ordered, is_point_markers)
+
+        def _approx_cm_len(
+            rows, win_st, win_en, start_bp: int, end_bp: int, is_point_markers: bool, i0: int, i1: int
+        ) -> Optional[float]:
             if centimorgan_pos is None:
                 return None
-            win_st = physical_pos[chr_mask, 0]
-            win_en = physical_pos[chr_mask, 1]
-            win_cm_st = centimorgan_pos[chr_mask, 0]
-            win_cm_en = centimorgan_pos[chr_mask, 1]
+            win_cm_st, win_cm_en = centimorgan_pos[rows].T
+            if is_point_markers:
+                if i1 <= i0:
+                    return None
+                return max(0.0, float(win_cm_en[i1] - win_cm_st[i0]))
             cm_total = 0.0
             for ws, we, cs, ce in zip(win_st, win_en, win_cm_st, win_cm_en):
                 # Overlap with [start_bp, end_bp]
@@ -480,6 +561,22 @@ class IBDObject:
                 cm_total += frac * float(ce - cs)
             return cm_total
 
+        def _get_cols(sample: str) -> Tuple[int, int]:
+            a = hap_to_col.get(f"{sample}.0")
+            b = hap_to_col.get(f"{sample}.1")
+            if a is None or b is None:
+                raise ValueError(f"Sample '{sample}' not found in LAI haplotypes.")
+            return a, b
+
+        def _individual_ancestry_mask(rows, haplotype_id, col0, col1):
+            if require_both_haplotypes:
+                return matches[rows, col0] & matches[rows, col1]
+            if haplotype_id == 1:
+                return matches[rows, col0]
+            if haplotype_id == 2:
+                return matches[rows, col1]
+            return matches[rows, col0] | matches[rows, col1]
+
         # Iterate over segments
         for i in range(self.n_segments):
             chrom = str(self.__chrom[i])
@@ -488,15 +585,23 @@ class IBDObject:
             if seg_end < seg_start:
                 continue
 
-            # Subset LAI windows on this chromosome that overlap the segment
-            idx_chr = (chr_lai == chrom)
-            if not np.any(idx_chr):
+            windows = by_chromosome.get(canonical_chromosome(chrom))
+            if windows is None:
                 continue
-            lai_st = physical_pos[idx_chr, 0]
-            lai_en = physical_pos[idx_chr, 1]
-            overlaps = (lai_en >= seg_start) & (lai_st <= seg_end)
-            if not np.any(overlaps):
-                continue
+            rows, lai_st, lai_en, ordered, is_point_markers = windows
+            if ordered:
+                lo = lai_en.searchsorted(seg_start, side="left")
+                hi = lai_st.searchsorted(seg_end, side="right")
+                if lo >= hi:
+                    continue
+                rows = rows[lo:hi]
+                lai_st = lai_st[lo:hi]
+                lai_en = lai_en[lo:hi]
+                overlaps = None
+            else:
+                overlaps = (lai_en >= seg_start) & (lai_st <= seg_end)
+                if not np.any(overlaps):
+                    continue
 
             # Build per-window ancestry mask for both individuals
             s1 = str(self.__sample_id_1[i])
@@ -504,51 +609,18 @@ class IBDObject:
             h1 = int(self.__haplotype_id_1[i]) if self.__haplotype_id_1 is not None else -1
             h2 = int(self.__haplotype_id_2[i]) if self.__haplotype_id_2 is not None else -1
 
-            # Resolve haplotype column indices for each sample
-            # Known haplotypes are 1-based in inputs; convert to {0,1}
-            def _get_cols(sample: str) -> Tuple[int, int]:
-                a = hap_to_col.get(f"{sample}.0")
-                b = hap_to_col.get(f"{sample}.1")
-                if a is None or b is None:
-                    raise ValueError(f"Sample '{sample}' not found in LAI haplotypes.")
-                return a, b
-
             s1_a, s1_b = _get_cols(s1)
             s2_a, s2_b = _get_cols(s2)
 
-            # LAI rows for this chromosome
-            lai_rows = lai_str[idx_chr, :]
+            s1_mask = _individual_ancestry_mask(rows, h1, s1_a, s1_b)
+            s2_mask = _individual_ancestry_mask(rows, h2, s2_a, s2_b)
 
-            def _individual_ancestry_mask(
-                haplotype_id: int,
-                haplotype_0_col: int,
-                haplotype_1_col: int,
-            ) -> np.ndarray:
-                if haplotype_id in (1, 2):
-                    selected_col = haplotype_0_col if haplotype_id == 1 else haplotype_1_col
-                    mask = lai_rows[:, selected_col] == anc_str
-                    if require_both_haplotypes:
-                        other_col = haplotype_1_col if haplotype_id == 1 else haplotype_0_col
-                        mask = mask & (lai_rows[:, other_col] == anc_str)
-                    return mask
-                if require_both_haplotypes:
-                    return (
-                        (lai_rows[:, haplotype_0_col] == anc_str)
-                        & (lai_rows[:, haplotype_1_col] == anc_str)
-                    )
-                return (
-                    (lai_rows[:, haplotype_0_col] == anc_str)
-                    | (lai_rows[:, haplotype_1_col] == anc_str)
-                )
-
-            s1_mask = _individual_ancestry_mask(h1, s1_a, s1_b)
-            s2_mask = _individual_ancestry_mask(h2, s2_a, s2_b)
-
-            keep = overlaps & s1_mask & s2_mask
+            keep = s1_mask & s2_mask
+            if overlaps is not None:
+                keep &= overlaps
 
             if method == 'strict':
-                # In strict mode, ALL overlapping windows must have target ancestry
-                if not np.array_equal(overlaps, keep):
+                if not (keep.all() if overlaps is None else np.array_equal(overlaps, keep)):
                     continue  # Drop entire segment
 
                 # Apply length filters to original segment
@@ -580,10 +652,13 @@ class IBDObject:
 
                 # Identify contiguous windows where keep=True
                 idx_keep = np.where(keep)[0]
-                # Split on either nonconsecutive rows or gaps in physical coverage.
+                # Split on either nonconsecutive rows or gaps in physical interval coverage.
                 index_gaps = np.diff(idx_keep) > 1
-                coordinate_gaps = lai_st[idx_keep[1:]] > (lai_en[idx_keep[:-1]] + 1)
-                breaks = np.where(index_gaps | coordinate_gaps)[0]
+                if is_point_markers:
+                    breaks = np.where(index_gaps)[0]
+                else:
+                    coordinate_gaps = lai_st[idx_keep[1:]] > (lai_en[idx_keep[:-1]] + 1)
+                    breaks = np.where(index_gaps | coordinate_gaps)[0]
                 run_starts = np.r_[0, breaks + 1]
                 run_ends = np.r_[breaks, idx_keep.size - 1]
 
@@ -601,7 +676,7 @@ class IBDObject:
                         continue
 
                     # Compute cM length if possible, else approximate or None
-                    cm_len = _approx_cm_len(idx_chr, sub_start, sub_end)
+                    cm_len = _approx_cm_len(rows, lai_st, lai_en, sub_start, sub_end, is_point_markers, i0, i1)
                     if cm_len is None and self.__length_cm is not None:
                         # Scale the original segment length by bp fraction
                         total_bp = max(1, int(seg_end - seg_start + 1))

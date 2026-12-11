@@ -47,8 +47,22 @@ def read_sample_table(filename, separator, *, headerless_columns, schema, psam=F
 def select_samples(table, sample_ids, sample_idxs):
     """Return requested rows, sorted unique pgenlib indices, and optional output order."""
     if sample_ids is not None:
-        table = table.filter(pl.col("IID").is_in(sample_ids))
-        return table, table["index"].to_numpy(), None
+        requested_ids = [str(sample) for sample in np.atleast_1d(sample_ids).ravel()]
+        indices_by_iid: dict[str, list[int]] = {}
+        for idx, iid in enumerate(table["IID"].to_list()):
+            indices_by_iid.setdefault(str(iid), []).append(idx)
+        missing = [sample for sample in requested_ids if sample not in indices_by_iid]
+        if missing:
+            raise ValueError(f"The following specified samples were not found: {missing}")
+        resolved: list[int] = []
+        for sample in requested_ids:
+            resolved.extend(indices_by_iid[sample])
+        requested = np.asarray(resolved, dtype=np.uint32)
+        rows = table[requested]
+        if requested.size <= 1 or np.all(requested[1:] > requested[:-1]):
+            return rows, requested, None
+        native_indices, order = np.unique(requested, return_inverse=True)
+        return rows, native_indices, order
     if sample_idxs is None:
         return table, None, None
 

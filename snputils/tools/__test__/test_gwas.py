@@ -416,6 +416,88 @@ def test_gwas_quantitative_covariates_matches_reference(tmp_path: Path):
     np.testing.assert_allclose(merged["P"].to_numpy(), merged["P_ref"].to_numpy(), rtol=3e-2, atol=1e-8)
 
 
+@pytest.mark.parametrize("perturbation", [0.0, 1e-8], ids=["exact", "nearly-exact"])
+def test_gwas_distinguishes_exact_fit_from_small_residuals(tmp_path: Path, perturbation: float):
+    dosage = np.array([[0, 0, 1, 1, 2]], dtype=np.int8)
+    samples = [f"s{i}" for i in range(dosage.shape[1])]
+    y = 10.0 + 2.0 * dosage[0]
+    y[-1] += perturbation
+    snpobj = _make_snpobj_from_dosage(samples, dosage, ["1"], [100], ["v1"], ["A"], ["G"])
+
+    observed = run_gwas(
+        phe_path=PhenotypeObject(samples, y, phenotype_name="toy", quantitative=True),
+        snp_path=snpobj,
+        results_path=tmp_path / "linear_fit.tsv.gz",
+        batch_size=1,
+    ).iloc[0]
+
+    if perturbation == 0.0:
+        assert observed["ERRCODE"] == "DEGENERATE"
+        assert np.isnan(observed["P"])
+    else:
+        assert observed["ERRCODE"] == "."
+        assert 0.0 < observed["P"] < 1e-20
+        assert observed["BETA"] == pytest.approx(2.0)
+
+
+def test_logistic_gwas_with_many_covariates_respects_memory_budget(tmp_path: Path):
+    rng = np.random.default_rng(118)
+    n_samples = 3_000
+    samples = [f"s{i}" for i in range(n_samples)]
+    dosage = rng.integers(0, 3, size=(1, n_samples), dtype=np.int8)
+    covar = rng.standard_normal((n_samples, 120))
+    y = rng.binomial(1, expit(-0.3 + 0.35 * dosage[0] + 0.45 * covar[:, 0]))
+    snpobj = _make_snpobj_from_dosage(samples, dosage, ["1"], [100], ["v1"], ["A"], ["G"])
+
+    observed = run_gwas(
+        phe_path=PhenotypeObject(samples, y, phenotype_name="toy", quantitative=False),
+        snp_path=snpobj,
+        results_path=tmp_path / "covar_memory.tsv.gz",
+        covar=CovariateObject(samples, covar),
+        batch_size=1,
+        memory=64,
+    )
+
+    assert observed["TEST"].tolist() == ["ADD"]
+    assert observed["ERRCODE"].tolist() == ["."]
+    assert observed["OBS_CT"].tolist() == [n_samples]
+    assert np.isfinite(observed["BETA"]).all()
+    assert np.isfinite(observed["P"]).all()
+
+
+@pytest.mark.parametrize("n_covar", [46, 4096], ids=["no-residual-df", "wide-design"])
+def test_logistic_gwas_skips_covariate_pairs_with_too_few_observations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, n_covar: int,
+):
+    n_samples = 48
+    samples = [f"s{i}" for i in range(n_samples)]
+    dosage = (np.arange(n_samples, dtype=np.int8) % 3)[None, :]
+    y = np.arange(n_samples) % 2
+    covar = np.random.default_rng(119).standard_normal((n_samples, n_covar))
+    snpobj = _make_snpobj_from_dosage(samples, dosage, ["1"], [100], ["v1"], ["A"], ["G"])
+
+    triu_indices = np.triu_indices
+
+    def check_triu_indices(n, *args, **kwargs):
+        assert n != n_covar + 1, "Covariate pairs should only be built for a fit with residual degrees of freedom"
+        return triu_indices(n, *args, **kwargs)
+
+    monkeypatch.setattr(np, "triu_indices", check_triu_indices)
+    observed = run_gwas(
+        phe_path=PhenotypeObject(samples, y, phenotype_name="toy", quantitative=False),
+        snp_path=snpobj,
+        results_path=tmp_path / "insufficient_observations.tsv.gz",
+        covar=CovariateObject(samples, covar),
+        batch_size=1,
+        memory=64,
+    )
+
+    assert observed["TEST"].tolist() == ["ADD"]
+    assert observed["ERRCODE"].tolist() == ["NO_OBS"]
+    assert observed["OBS_CT"].tolist() == [n_samples]
+    assert observed["P"].isna().all()
+
+
 def test_gwas_accepts_in_memory_covariate_object(tmp_path: Path):
     sample_ids, dosage, chromosomes, positions, variant_ids, refs, alts = _build_synthetic_gwas(
         n_samples=90,
@@ -1160,3 +1242,360 @@ def test_gwas_alignment_is_invariant_to_phenotype_and_covar_order(tmp_path: Path
         atol=1e-12,
         equal_nan=True,
     )
+
+
+def test_run_gwas_preserves_int64_chrom_dtype_and_large_mean_linear_precision(tmp_path: Path):
+    rng = np.random.default_rng(7123)
+    n_samples, n_variants = 120, 10
+    sample_ids = [f"S{i:04d}" for i in range(n_samples)]
+    dosage = rng.integers(0, 3, size=(n_variants, n_samples), dtype=np.uint8)
+    y_large_mean = 1e8 + 0.5 * dosage[0].astype(np.float64) + rng.normal(0.0, 1.0, size=n_samples)
+
+    snp_num = _make_snpobj_from_dosage(
+        sample_ids=sample_ids,
+        dosage=dosage,
+        chromosomes=["chr1"] * 5 + ["22"] * 5,
+        positions=list(range(100, 100 + 10 * n_variants, 10)),
+        variant_ids=[f"rs{i}" for i in range(n_variants)],
+        refs=["A"] * n_variants,
+        alts=["G"] * n_variants,
+    )
+    phe_obj = PhenotypeObject(samples=sample_ids, values=y_large_mean, phenotype_name="quant", quantitative=True)
+    res_num = run_gwas(
+        phe_path=phe_obj,
+        snp_path=snp_num,
+        results_path=tmp_path / "num.tsv.gz",
+        batch_size=4,
+    )
+    assert res_num["#CHROM"].dtype == np.int64
+    # Direct centered OLS avoids catastrophic cancellation in sum(y^2) - n * ybar^2 at mean 1e8
+    res_lin = stats.linregress(dosage[0].astype(np.float64), y_large_mean)
+    np.testing.assert_allclose(float(res_num.loc[0, "BETA"]), float(res_lin.slope), rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(float(res_num.loc[0, "SE"]), float(res_lin.stderr), rtol=1e-10, atol=1e-12)
+
+    snp_mix = _make_snpobj_from_dosage(
+        sample_ids=sample_ids,
+        dosage=dosage,
+        chromosomes=["1"] * 9 + ["X"],
+        positions=list(range(100, 100 + 10 * n_variants, 10)),
+        variant_ids=[f"rs{i}" for i in range(n_variants)],
+        refs=["A"] * n_variants,
+        alts=["G"] * n_variants,
+    )
+    res_mix = run_gwas(
+        phe_path=phe_obj,
+        snp_path=snp_mix,
+        results_path=tmp_path / "mix.tsv.gz",
+        batch_size=4,
+    )
+    assert res_mix["#CHROM"].dtype == object
+
+
+def test_run_gwas_keeps_mixed_chromosome_labels_across_batch_sizes(tmp_path: Path):
+    samples = ["a", "b", "c", "d", "e", "f"]
+    phenotype = PhenotypeObject(
+        samples=samples, values=np.arange(6, dtype=float), phenotype_name="quant", quantitative=True,
+    )
+    snpobj = SNPObject(
+        genotypes=np.array([[0, 1, 2, 0, 1, 2], [0, 1, 2, 1, 2, 0]]),
+        samples=np.array(samples),
+        variants_chrom=np.array([1.0, 1], dtype=object),
+        variants_pos=np.array([25, 25]),
+        variants_ref=np.array(["A", "A"]),
+        variants_alt=np.array(["C", "G"]),
+    )
+
+    for batch_size in (1, 2):
+        path = tmp_path / f"batch_{batch_size}.tsv"
+        result = run_gwas(phenotype, snpobj, path, batch_size=batch_size)
+
+        assert result["#CHROM"].tolist() == ["1.0", 1]
+        assert result["ID"].tolist() == ["1.0:25", "1:25"]
+        written = pd.read_csv(path, sep="\t", dtype={"#CHROM": str})
+        assert written["#CHROM"].tolist() == ["1.0", "1"]
+        assert written["ID"].tolist() == ["1.0:25", "1:25"]
+
+
+def test_run_gwas_logistic_with_covariates_large_effect_and_firth_fallback(tmp_path: Path):
+    rng = np.random.default_rng(9104)
+    n_samples, n_variants = 240, 18
+    sample_ids = [f"S{i:04d}" for i in range(n_samples)]
+    covar = rng.normal(size=(n_samples, 3)).astype(np.float64)
+    dosage = rng.integers(0, 3, size=(n_variants, n_samples), dtype=np.uint8)
+    dosage[0, :] = 0  # monomorphic -> NO_VARIATION
+
+    # Generate binary trait with strong effect on variant 1 so |delta0| > 0.5 exercises damped path
+    linpred = -0.3 + 0.6 * covar[:, 0] - 0.4 * covar[:, 1] + 1.8 * dosage[1].astype(np.float64)
+    y_bin = (rng.random(n_samples) < expit(linpred)).astype(np.int8)
+    # Quasi-complete separation on variant 2 -> FIRTH fallback
+    dosage[2, :] = 0
+    dosage[2, np.flatnonzero(y_bin == 1)[:4]] = 1
+
+    snpobj = _make_snpobj_from_dosage(
+        sample_ids=sample_ids,
+        dosage=dosage,
+        chromosomes=["1"] * n_variants,
+        positions=list(range(100, 100 + n_variants * 10, 10)),
+        variant_ids=[f"rs{i}" for i in range(n_variants)],
+        refs=["A"] * n_variants,
+        alts=["G"] * n_variants,
+    )
+    phe_obj = PhenotypeObject(samples=sample_ids, values=y_bin, phenotype_name="bin", quantitative=False)
+    cov_obj = CovariateObject(samples=sample_ids, covariate_names=["C1", "C2", "C3"], values=covar)
+
+    out_tsv = tmp_path / "log_cov.tsv.gz"
+    res = run_gwas(
+        phe_path=phe_obj,
+        snp_path=snpobj,
+        results_path=out_tsv,
+        covar=cov_obj,
+        batch_size=7,
+        ci=0.95,
+        adjust=True,
+    )
+    from_disk = pd.read_csv(out_tsv, sep="\t")
+    assert res.loc[0, "ERRCODE"] == "NO_VARIATION"
+    assert np.isnan(float(res.loc[0, "BETA"]))
+    assert res.loc[2, "TEST"] == "FIRTH"
+    assert np.isfinite(float(res.loc[2, "BETA"]))
+
+    # Check standard converged variants (including strong-effect variant 1) against BFGS MLE
+    x_cov = np.column_stack([np.ones(n_samples), np.zeros(n_samples), covar])
+    for vidx in [1, 3, 7, 12]:
+        assert res.loc[vidx, "TEST"] == "ADD"
+        x_v = x_cov.copy()
+        x_v[:, 1] = dosage[vidx].astype(np.float64)
+        y_f = y_bin.astype(np.float64)
+        opt = minimize(
+            lambda b: float(np.sum(np.logaddexp(0.0, x_v @ b) - y_f * (x_v @ b))),
+            np.zeros(x_v.shape[1]),
+            jac=lambda b: x_v.T @ (expit(x_v @ b) - y_f),
+            hess=lambda b: x_v.T @ (x_v * (expit(x_v @ b) * expit(-x_v @ b))[:, None]),
+            method="Newton-CG",
+            options={"xtol": 1e-11, "maxiter": 200},
+        )
+        assert opt.success
+        mu = expit(x_v @ opt.x)
+        se_ref = float(np.sqrt(np.linalg.inv(x_v.T @ (x_v * (mu * (1.0 - mu))[:, None]))[1, 1]))
+        np.testing.assert_allclose(float(res.loc[vidx, "BETA"]), float(opt.x[1]), rtol=1e-7, atol=1e-9)
+        np.testing.assert_allclose(float(res.loc[vidx, "LOG(OR)_SE"]), se_ref, rtol=1e-7, atol=1e-9)
+
+    for col in ("BETA", "OR", "LOG(OR)_SE", "Z_STAT", "P", "BONF", "FDR_BH"):
+        np.testing.assert_allclose(
+            pd.to_numeric(res[col], errors="coerce").to_numpy(),
+            pd.to_numeric(from_disk[col], errors="coerce").to_numpy(),
+            rtol=1e-12,
+            atol=1e-14,
+            equal_nan=True,
+        )
+
+
+def test_run_gwas_logistic_covar_rare_imbalanced_and_batch_size_invariance(tmp_path: Path):
+    rng = np.random.default_rng(7)
+    n_samples, n_variants = 400, 90
+    sample_ids = [f"S{i:04d}" for i in range(n_samples)]
+    # Mix large-offset unstandardized covariates with strong high-leverage predictors on an imbalanced trait
+    covar = np.column_stack(
+        [
+            1e4 + rng.standard_normal(n_samples),
+            rng.standard_normal(n_samples),
+            rng.standard_normal(n_samples),
+        ]
+    )
+    linpred = -2.8 + 8.0 * covar[:, 1] - 5.0 * covar[:, 2]
+    y_bin = (rng.random(n_samples) < expit(np.clip(linpred, -30.0, 30.0))).astype(np.int8)
+
+    dosage = rng.binomial(2, rng.uniform(0.002, 0.025, size=(n_variants, 1)), size=(n_variants, n_samples)).astype(
+        np.uint8
+    )
+    dosage[0, :] = 0  # monomorphic
+
+    snpobj = _make_snpobj_from_dosage(
+        sample_ids=sample_ids,
+        dosage=dosage,
+        chromosomes=["1"] * n_variants,
+        positions=list(range(1000, 1000 + 10 * n_variants, 10)),
+        variant_ids=[f"rs{i}" for i in range(n_variants)],
+        refs=["A"] * n_variants,
+        alts=["G"] * n_variants,
+    )
+    phe_obj = PhenotypeObject(samples=sample_ids, values=y_bin, phenotype_name="bin", quantitative=False)
+    cov_obj = CovariateObject(samples=sample_ids, covariate_names=["OFFSET", "C1", "C2"], values=covar)
+
+    res_full = run_gwas(
+        phe_path=phe_obj,
+        snp_path=snpobj,
+        results_path=tmp_path / "bs_full.tsv.gz",
+        covar=cov_obj,
+        batch_size=256,
+    )
+    res_bs7 = run_gwas(
+        phe_path=phe_obj,
+        snp_path=snpobj,
+        results_path=tmp_path / "bs_7.tsv.gz",
+        covar=cov_obj,
+        batch_size=7,
+    )
+    res_bs1 = run_gwas(
+        phe_path=phe_obj,
+        snp_path=snpobj,
+        results_path=tmp_path / "bs_1.tsv.gz",
+        covar=cov_obj,
+        batch_size=1,
+    )
+
+    assert res_full["#CHROM"].dtype == np.int64
+    add_rows = res_full[(res_full["TEST"] == "ADD") & (res_full["ERRCODE"] == ".")]
+    assert len(add_rows) > 0
+    assert (res_full["TEST"] == "FIRTH").sum() > 0
+    # Standard logistic must never claim convergence with runaway |BETA| or singular SE
+    assert np.all(np.abs(add_rows["BETA"].to_numpy(dtype=np.float64)) <= 15.0)
+    assert np.all(add_rows["LOG(OR)_SE"].to_numpy(dtype=np.float64) <= 10.0)
+
+    num_cols = ["BETA", "OR", "LOG(OR)_SE", "Z_STAT", "P"]
+    for other in (res_bs7, res_bs1):
+        assert other["#CHROM"].dtype == np.int64
+        pd.testing.assert_series_equal(res_full["TEST"], other["TEST"], check_names=False)
+        pd.testing.assert_series_equal(res_full["ERRCODE"], other["ERRCODE"], check_names=False)
+        np.testing.assert_allclose(
+            res_full[num_cols].to_numpy(dtype=np.float64),
+            other[num_cols].to_numpy(dtype=np.float64),
+            rtol=1e-10,
+            atol=1e-12,
+            equal_nan=True,
+        )
+
+
+@pytest.mark.parametrize("duplicate_variable", [False, True])
+def test_quantitative_gwas_uses_effective_covariate_rank(tmp_path, duplicate_variable):
+    g = np.resize([0, 1], 40)
+    g[0] = 2
+    y = -g + 0.1 * np.sin(np.arange(len(g)))
+    y[0] = 15
+    names = np.array([f"s{i}" for i in range(len(g))])
+    batch = np.r_[np.ones(len(g)), 2]
+    # The second batch disappears at the phenotype/genotype intersection.
+    cov = batch[:, None]
+    reference = stats.linregress(g, y)
+    expected = [reference.slope, reference.stderr, reference.pvalue]
+    df = len(g) - 2
+    if duplicate_variable:
+        age = np.arange(len(batch))
+        cov = np.column_stack([batch, age, 2 * age + 10])
+        design = np.column_stack([np.ones(len(g)), age[:-1], g])
+        beta = np.linalg.lstsq(design, y, rcond=None)[0]
+        df = len(g) - 3
+        se = np.sqrt(np.sum((y - design @ beta) ** 2) / df * np.linalg.inv(design.T @ design)[-1, -1])
+        expected = [beta[-1], se, 2 * stats.t.sf(abs(beta[-1] / se), df)]
+    cov_obj = CovariateObject(samples=[*names, "extra"], values=cov,
+                              covariate_names=[f"c{i}" for i in range(cov.shape[1])])
+    row = run_gwas(PhenotypeObject(names, y, quantitative=True), SNPObject(samples=names, genotypes=g[None, :]),
+                   covar=cov_obj, ci=0.95, results_path=tmp_path / "rank.tsv").iloc[0]
+    assert row.ERRCODE == "."
+    np.testing.assert_allclose([row.BETA, row.SE, row.P], expected, rtol=1e-10)
+    margin = stats.t.ppf(0.975, df) * expected[1]
+    np.testing.assert_allclose([row.L95, row.U95], [expected[0] - margin, expected[0] + margin])
+
+
+@pytest.mark.parametrize("control, case", [(1, 2), (0, 1)])
+def test_binary_gwas_excludes_missing_code_before_trait_inference(tmp_path, control, case):
+    g = np.repeat([0, 1, 2], 100)
+    y = np.repeat([control, case, control, case, control, case, -9], [80, 20, 50, 50, 10, 40, 50])
+    names = np.array([f"s{i}" for i in range(len(y))])
+    obj = SNPObject(samples=names, genotypes=g[None, :])
+    path = tmp_path / "traits.phe"
+    pd.DataFrame({"IID": names, "trait": y}).to_csv(path, sep="\t", index=False)
+    row = run_gwas(path, obj, phe_id="trait", results_path=tmp_path / "binary.tsv").iloc[0]
+    assert row.TEST == "ADD" and row.OBS_CT == 250
+    assert row.OR == pytest.approx(4.0)
+    forced = run_gwas(path, obj, phe_id="trait", quantitative=True, results_path=tmp_path / "linear.tsv").iloc[0]
+    assert forced.TEST == "LINEAR" and forced.OBS_CT == 300
+    assert forced.BETA == pytest.approx(stats.linregress(g, y).slope)
+
+
+def test_quantitative_gwas_rejects_genotype_in_covariate_span(tmp_path):
+    g = np.resize([0, 1, 2], 40)
+    samples = np.array([f"s{i}" for i in range(len(g))])
+    phe = PhenotypeObject(samples, np.sin(np.arange(len(g))), quantitative=True)
+    cov = CovariateObject(samples=samples, values=np.column_stack([g, g]), covariate_names=["c1", "c2"])
+    row = run_gwas(phe, SNPObject(genotypes=g[None, :], samples=samples), covar=cov,
+                   results_path=tmp_path / "collinear.tsv").iloc[0]
+    assert row.ERRCODE == "NO_VARIATION" and np.isnan(row.BETA) and np.isnan(row.P)
+
+
+@pytest.mark.parametrize("phased", [False, True])
+def test_gwas_validates_masks_after_sample_selection(tmp_path, phased):
+    names = np.array(["a", "b", "c", "d", "e", "f"])
+    g = np.array([[0, 1, 2, 0, 2, 1]], dtype=np.uint8)
+    calls = np.stack([g > 0, g > 1], axis=2) if phased else g
+    gt = np.ma.array(calls, mask=False)
+    gt.mask[0, 2] = True
+    obj = SNPObject(samples=names, genotypes=gt)
+    y = np.array([0.1, 1, 2, 0.3, 1.8, 1.2])
+    path = tmp_path / "masked.tsv"
+    with pytest.raises(ValueError, match="no missing values"):
+        run_gwas(PhenotypeObject(names, y), obj, results_path=path)
+    use = names != "c"
+    row = run_gwas(PhenotypeObject(names[use], y[use]), obj, results_path=path).iloc[0]
+    assert row.OBS_CT == use.sum()
+    assert row.BETA == pytest.approx(stats.linregress(g[0, use], y[use]).slope)
+
+
+def test_gwas_uses_diploid_equivalent_haploid_dosage(tmp_path):
+    names = ["a", "b", "c", "d", "e", "f"]
+    obj = SNPObject(genotypes=np.array([[1, 1, 0, 2, 0, 1]]), samples=names,
+                    calldata_ploidy=np.array([[1, 2, 1, 2, 2, 1]]))
+    y = [1.9, 0.7, 0.1, 2.2, -0.2]
+    row = run_gwas(PhenotypeObject(names[:-1], y), obj, results_path=tmp_path / "x.tsv").iloc[0]
+    assert row.BETA == pytest.approx(stats.linregress([2, 1, 0, 2, 0], y).slope)
+
+
+@pytest.mark.parametrize("extension", ["bed", "pgen"])
+def test_gwas_mixed_ploidy_matches_plink_exports(tmp_path, extension):
+    from snputils.snp.io.read.vcf import VCFReader
+
+    samples = [f"s{i}" for i in range(120)]
+    calls = np.repeat(["1", "0/1", "1/1"], 40)
+    source = tmp_path / "mixed.vcf"
+    source.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t"
+        + "\t".join(samples) + "\n"
+        "X\t20000000\trsMixed\tA\tG\t.\tPASS\t.\tGT\t" + "\t".join(calls) + "\n"
+    )
+    values = np.repeat([10., 0., 2.], 40) + np.tile(np.linspace(-.5, .5, 40), 3)
+    phenotype = PhenotypeObject(samples, values, quantitative=True)
+    snp = VCFReader(source).read(genotype_mode="dosage")
+    original = snp.genotypes.copy()
+    exported = tmp_path / f"mixed.{extension}"
+    getattr(snp, f"save_{extension}")(exported)
+    np.testing.assert_array_equal(snp.genotypes, original)
+
+    before = run_gwas(phenotype, source, results_path=tmp_path / "original.tsv")
+    after = run_gwas(phenotype, exported, results_path=tmp_path / "exported.tsv")
+    assert after.iloc[0]["A1"] == before.iloc[0]["A1"] == "G"
+    assert after.iloc[0]["OBS_CT"] == before.iloc[0]["OBS_CT"] == 120
+    np.testing.assert_allclose(after[["BETA", "SE", "P"]], before[["BETA", "SE", "P"]])
+
+
+@pytest.mark.parametrize("extension", [None, "bed", "pgen"])
+def test_gwas_rejects_ambiguous_matched_individual_ids(tmp_path, extension):
+    snp = SNPObject(
+        genotypes=np.array([[0, 1, 2, 1, 2]], dtype=np.int8),
+        samples=["a", "b", "c", "d", "a"],
+        sample_fid=["one", "one", "one", "one", "two"],
+        variants_chrom=["1"], variants_pos=[3], variants_id=["v"],
+        variants_ref=["A"], variants_alt=["G"],
+    )
+    source = snp
+    if extension is not None:
+        source = tmp_path / f"duplicates.{extension}"
+        getattr(snp, f"save_{extension}")(source)
+
+    phenotype = PhenotypeObject(["a", "b", "c", "d"], [1., 2., 5., 4.], quantitative=True)
+    with pytest.raises(ValueError, match="sample ID 'a' matches multiple samples"):
+        run_gwas(phenotype, source, results_path=tmp_path / "results.tsv")
+
+    phenotype = PhenotypeObject(["b", "c", "d"], [2., 5., 4.], quantitative=True)
+    result = run_gwas(phenotype, source, results_path=tmp_path / "results.tsv")
+    assert result.iloc[0]["OBS_CT"] == 3

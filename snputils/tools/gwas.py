@@ -11,7 +11,7 @@ import pandas as pd
 from snputils.phenotype.io.read import PhenotypeReader
 from snputils.phenotype.genobj import CovariateObject, PhenotypeObject
 from snputils.snp.genobj import SNPObject
-from snputils.snp.io.read import BEDReader, PGENReader, SNPReader, VCFReader
+from snputils.snp.io.read import BCFReader, BEDReader, BGENReader, PGENReader, SNPReader, VCFReader
 from snputils.snp.io.read.vcf import VCFReaderPolars
 from ._association import (
     _apply_multiple_testing_adjustment,
@@ -23,15 +23,18 @@ from ._association import (
     _coerce_covar_source,
     _confidence_interval_label,
     _enforce_memory_budget,
-    _fit_linear_batch,
+    _finalize_chrom_column,
     _fit_linear_batch_with_covariates,
+    _fit_linear_dosage_batch,
     _fit_logistic_batch,
     _fit_logistic_batch_with_covariates,
+    _format_float_col_for_tsv,
     _get_process_rss_mb,
     _normalize_chromosome,
     _odds_ratio_batch,
     _open_tsv_for_write,
     _prepare_fwl,
+    _prepare_logistic_covar_state,
     _read_sample_list,
     _resolve_output_path,
 )
@@ -229,7 +232,7 @@ def _read_snp_samples(snp_reader: object) -> List[str]:
     if isinstance(snp_reader, (VCFReaderPolars, VCFReader)):
         return _read_vcf_sample_ids(getattr(snp_reader, "filename"))
 
-    if isinstance(snp_reader, (BEDReader, PGENReader)):
+    if isinstance(snp_reader, (BEDReader, PGENReader, BCFReader, BGENReader)):
         sample_obj = snp_reader.read(fields=["IID"])
         samples = sample_obj.samples
         if samples is None:
@@ -268,7 +271,18 @@ def _coerce_phenotype_source(
 
 
 def _coerce_snp_source(
-    snp_source: Union[str, Path, SNPObject, SNPReader, BEDReader, PGENReader, VCFReader, VCFReaderPolars],
+    snp_source: Union[
+        str,
+        Path,
+        SNPObject,
+        SNPReader,
+        BCFReader,
+        BEDReader,
+        BGENReader,
+        PGENReader,
+        VCFReader,
+        VCFReaderPolars,
+    ],
     *,
     vcf_backend: str,
 ) -> object:
@@ -287,9 +301,21 @@ def _read_variant_list(path: Union[str, Path]) -> Set[str]:
             parts = [part for part in line.split() if part]
             if not parts:
                 continue
-            selected.update(parts)
-            if len(parts) >= 2:
+            if len(parts) == 1:
+                token = parts[0]
+                selected.add(token)
+                if ":" in token:
+                    chrom_part, rest = token.split(":", 1)
+                    selected.add(f"{_normalize_chromosome(chrom_part)}:{rest}")
+            elif len(parts) == 2:
                 selected.add(f"{parts[0]}:{parts[1]}")
+                selected.add(f"{_normalize_chromosome(parts[0])}:{parts[1]}")
+            else:
+                selected.add(f"{parts[0]}:{parts[1]}")
+                selected.add(f"{_normalize_chromosome(parts[0])}:{parts[1]}")
+                for extra in parts[2:]:
+                    if extra != ".":
+                        selected.add(extra)
     return selected
 
 
@@ -314,6 +340,7 @@ def _align_samples_to_snp_order(
     y_aligned: List[Union[int, float]] = []
     covar_aligned: List[np.ndarray] = []
     aligned_samples: List[str] = []
+    matched_ids: Set[str] = set()
 
     for snp_idx, sid in enumerate(snp_samples):
         sid_str = str(sid)
@@ -331,6 +358,12 @@ def _align_samples_to_snp_order(
             if cov_idx is None:
                 continue
 
+        if sid_str in matched_ids:
+            raise ValueError(
+                f"Genotype sample ID {sid_str!r} matches multiple samples. "
+                "GWAS requires unique matched individual IDs. Use distinct IDs in the genotype and phenotype inputs."
+            )
+        matched_ids.add(sid_str)
         snp_indexes.append(snp_idx)
         yi = y[phe_idx]
         y_aligned.append(float(yi) if quantitative else int(yi))
@@ -364,21 +397,27 @@ def _iter_snp_chunks(
 ) -> Iterator[Dict[str, Optional[np.ndarray]]]:
     if isinstance(snp_reader, SNPObject):
         if snp_reader.genotypes is None:
-            return
-        gt = np.asarray(snp_reader.genotypes)
+            if snp_reader.calldata_gp is None:
+                return
+            gt = np.asanyarray(snp_reader.dosage())
+        else:
+            gt = np.asanyarray(snp_reader.genotypes)
         if gt.ndim not in (2, 3):
             raise ValueError("GWAS expects SNPObject.genotypes with shape (variants, samples[, haplotypes]).")
 
         sample_indices = np.asarray(sample_indices, dtype=np.int64)
+        identity_samples = (
+            sample_indices.shape[0] == int(gt.shape[1])
+            and np.array_equal(sample_indices, np.arange(int(gt.shape[1]), dtype=np.int64))
+        )
         n_variants = int(gt.shape[0])
         for start in range(0, n_variants, int(chunk_size)):
             stop = min(start + int(chunk_size), n_variants)
-            if gt.ndim == 2:
-                genotypes = gt[start:stop, :][:, sample_indices]
-            else:
-                genotypes = gt[start:stop, :, :][:, sample_indices, :]
+            selected = slice(None) if identity_samples else sample_indices
+            ploidy = snp_reader.calldata_ploidy
             yield {
-                "genotypes": genotypes,
+                "genotypes": gt[start:stop][:, selected],
+                "calldata_ploidy": None if ploidy is None else ploidy[start:stop][:, selected],
                 "variants_chrom": None if snp_reader.variants_chrom is None else snp_reader.variants_chrom[start:stop],
                 "variants_pos": None if snp_reader.variants_pos is None else snp_reader.variants_pos[start:stop],
                 "variants_id": None if snp_reader.variants_id is None else snp_reader.variants_id[start:stop],
@@ -396,6 +435,7 @@ def _iter_snp_chunks(
         ):
             yield {
                 "genotypes": chunk.genotypes,
+                "calldata_ploidy": chunk.calldata_ploidy,
                 "variants_chrom": chunk.variants_chrom,
                 "variants_pos": chunk.variants_pos,
                 "variants_id": chunk.variants_id,
@@ -413,6 +453,7 @@ def _iter_snp_chunks(
         ):
             yield {
                 "genotypes": chunk.genotypes,
+                "calldata_ploidy": chunk.calldata_ploidy,
                 "variants_chrom": chunk.variants_chrom,
                 "variants_pos": chunk.variants_pos,
                 "variants_id": chunk.variants_id,
@@ -423,14 +464,7 @@ def _iter_snp_chunks(
 
     if isinstance(snp_reader, VCFReader):
         full = snp_reader.read(
-            fields=[
-                "variants/CHROM",
-                "variants/POS",
-                "variants/ID",
-                "variants/REF",
-                "variants/ALT",
-                "calldata/GT",
-            ],
+            fields=["#CHROM", "CHROM", "POS", "ID", "REF", "ALT", "GT"],
             samples=list(aligned_samples),
             genotype_mode="dosage",
         )
@@ -441,6 +475,28 @@ def _iter_snp_chunks(
             stop = min(start + int(chunk_size), n_variants)
             yield {
                 "genotypes": full.genotypes[start:stop],
+                "calldata_ploidy": None if full.calldata_ploidy is None else full.calldata_ploidy[start:stop],
+                "variants_chrom": None if full.variants_chrom is None else full.variants_chrom[start:stop],
+                "variants_pos": None if full.variants_pos is None else full.variants_pos[start:stop],
+                "variants_id": None if full.variants_id is None else full.variants_id[start:stop],
+                "variants_ref": None if full.variants_ref is None else full.variants_ref[start:stop],
+                "variants_alt": None if full.variants_alt is None else full.variants_alt[start:stop],
+            }
+        return
+
+    if isinstance(snp_reader, (BCFReader, BGENReader)):
+        full = snp_reader.read(
+            sample_idxs=np.asarray(sample_indices, dtype=np.int64),
+            genotype_mode="dosage",
+        )
+        if full.genotypes is None:
+            return
+        n_variants = int(full.genotypes.shape[0])
+        for start in range(0, n_variants, int(chunk_size)):
+            stop = min(start + int(chunk_size), n_variants)
+            yield {
+                "genotypes": full.genotypes[start:stop],
+                "calldata_ploidy": None if full.calldata_ploidy is None else full.calldata_ploidy[start:stop],
                 "variants_chrom": None if full.variants_chrom is None else full.variants_chrom[start:stop],
                 "variants_pos": None if full.variants_pos is None else full.variants_pos[start:stop],
                 "variants_id": None if full.variants_id is None else full.variants_id[start:stop],
@@ -488,10 +544,17 @@ def _coerce_variant_chrom_array(
     if arr.size != length:
         raise ValueError("Variant chromosome length mismatch for GWAS chunk.")
 
+    cache: Dict[str, Union[int, str]] = {}
     for idx, raw in enumerate(arr.tolist()):
         text = str(raw).strip()
-        if text and text.upper() != "NAN":
-            out[idx] = _normalize_chromosome(text)
+        norm = cache.get(text)
+        if norm is None:
+            if text and text.upper() != "NAN":
+                norm = _normalize_chromosome(text)
+            else:
+                norm = "."
+            cache[text] = norm
+        out[idx] = norm
     return out
 
 
@@ -500,15 +563,23 @@ def _coerce_variant_pos_array(
     length: int,
     offset: int,
 ) -> np.ndarray:
-    out = np.arange(offset + 1, offset + length + 1, dtype=np.int64)
     if values is None:
-        return out
+        return np.arange(offset + 1, offset + length + 1, dtype=np.int64)
 
     arr = np.asarray(values).reshape(-1)
     if arr.size == 0:
-        return out
+        return np.arange(offset + 1, offset + length + 1, dtype=np.int64)
     if arr.size != length:
         raise ValueError("Variant position length mismatch for GWAS chunk.")
+
+    if np.issubdtype(arr.dtype, np.integer):
+        return arr.astype(np.int64, copy=False)
+
+    out = np.arange(offset + 1, offset + length + 1, dtype=np.int64)
+    if np.issubdtype(arr.dtype, np.floating):
+        valid = np.isfinite(arr)
+        out[valid] = arr[valid].astype(np.int64)
+        return out
 
     numeric = pd.to_numeric(pd.Series(arr), errors="coerce").to_numpy(dtype=np.float64)
     valid = np.isfinite(numeric)
@@ -523,26 +594,33 @@ def _build_variant_id_array(
     offset: int,
 ) -> np.ndarray:
     length = int(pos.shape[0])
-    out = np.empty(length, dtype=object)
+    out_list: List[str] = []
+    chrom_list = chrom.tolist()
+    pos_list = pos.tolist()
 
-    raw = None
+    raw_list: Optional[List[object]] = None
     if values is not None:
         arr = np.asarray(values, dtype=object).reshape(-1)
         if arr.size not in (0, length):
             raise ValueError("Variant ID length mismatch for GWAS chunk.")
-        raw = arr if arr.size == length else None
+        raw_list = arr.tolist() if arr.size == length else None
 
-    for idx in range(length):
-        if raw is not None:
-            text = str(raw[idx]).strip()
+    if raw_list is not None:
+        for idx, raw_val in enumerate(raw_list):
+            text = str(raw_val).strip()
             if text and text != "." and text.upper() != "NAN":
-                out[idx] = text
-                continue
-        chrom_text = str(chrom[idx])
-        pos_val = int(pos[idx])
-        out[idx] = f"{chrom_text}:{pos_val}" if chrom_text != "." else f"v{offset + idx + 1}"
+                out_list.append(text)
+            else:
+                chrom_text = str(chrom_list[idx])
+                pos_val = int(pos_list[idx])
+                out_list.append(f"{chrom_text}:{pos_val}" if chrom_text != "." else f"v{offset + idx + 1}")
+    else:
+        for idx in range(length):
+            chrom_text = str(chrom_list[idx])
+            pos_val = int(pos_list[idx])
+            out_list.append(f"{chrom_text}:{pos_val}" if chrom_text != "." else f"v{offset + idx + 1}")
 
-    return out
+    return np.asarray(out_list, dtype=object)
 
 
 def _extract_chunk_arrays(
@@ -553,6 +631,8 @@ def _extract_chunk_arrays(
     if gt is None:
         raise ValueError("Missing genotype calls in GWAS chunk.")
 
+    if np.ma.is_masked(gt):
+        raise ValueError("GWAS requires hard-call genotypes with no missing values.")
     genotypes = np.asarray(gt)
     if genotypes.ndim not in (2, 3):
         raise ValueError("GWAS expects genotype chunks with shape (variants, samples).")
@@ -563,27 +643,77 @@ def _extract_chunk_arrays(
 
     if np.issubdtype(genotypes.dtype, np.complexfloating):
         raise ValueError("GWAS requires real-valued hard-call genotypes.")
-    try:
-        numeric = genotypes.astype(np.float64, copy=False)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("GWAS requires numeric hard-call genotypes.") from exc
 
-    allowed = (0, 1) if numeric.ndim == 3 else (0, 1, 2)
-    if np.any(~np.isfinite(numeric)) or not np.all(np.isin(numeric, allowed)):
-        raise ValueError(
-            "GWAS currently requires diploid dosages encoded as 0/1/2 with no missing values."
-        )
+    ploidy = chunk.get("calldata_ploidy")
+    if genotypes.ndim == 3 and ploidy is not None:
+        if ploidy.shape != genotypes.shape[:2] or np.any((ploidy < 1) | (ploidy > 2)):
+            raise ValueError("GWAS requires haploid or diploid hard-call genotypes.")
+        haploid = ploidy == 1
+        if np.any(haploid):
+            second = genotypes[:, :, 1]
+            second_called = (
+                (second >= 0)
+                if genotypes.dtype.kind in "biu"
+                else (np.isfinite(second.astype(np.float64, copy=False)) & (second.astype(np.float64, copy=False) >= 0.0))
+            )
+            if np.any(haploid & second_called):
+                raise ValueError("GWAS requires haploid or diploid hard-call genotypes.")
+            genotypes = genotypes.copy()
+            genotypes[:, :, 1][haploid] = 0
 
-    dosage = numeric.sum(axis=2) if numeric.ndim == 3 else numeric
+    if genotypes.dtype == np.bool_:
+        if genotypes.ndim == 3:
+            dosage_uint8 = genotypes[:, :, 0].astype(np.uint8) + genotypes[:, :, 1].astype(np.uint8)
+        else:
+            dosage_uint8 = genotypes.astype(np.uint8)
+    elif genotypes.dtype.kind in "iu":
+        max_allowed = 1 if genotypes.ndim == 3 else 2
+        if genotypes.size > 0:
+            if genotypes.dtype.kind == "i" and int(genotypes.min()) < 0:
+                raise ValueError(
+                    "GWAS currently requires diploid dosages encoded as 0/1/2 with no missing values."
+                )
+            if int(genotypes.max()) > max_allowed:
+                raise ValueError(
+                    "GWAS currently requires diploid dosages encoded as 0/1/2 with no missing values."
+                )
+        if genotypes.ndim == 3:
+            dosage_uint8 = genotypes[:, :, 0].astype(np.uint8) + genotypes[:, :, 1].astype(np.uint8)
+        else:
+            dosage_uint8 = genotypes.astype(np.uint8, copy=False)
+    else:
+        try:
+            numeric = genotypes.astype(np.float64, copy=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("GWAS requires numeric hard-call genotypes.") from exc
 
-    dosage_uint8 = dosage.astype(np.uint8, copy=False)
+        max_allowed_f = 1.0 if numeric.ndim == 3 else 2.0
+        rounded = np.rint(numeric)
+        if numeric.size > 0:
+            if not np.all(
+                np.isfinite(numeric)
+                & (np.abs(numeric - rounded) <= 1e-5)
+                & (rounded >= 0.0)
+                & (rounded <= max_allowed_f)
+            ):
+                raise ValueError(
+                    "GWAS currently requires diploid dosages encoded as 0/1/2 with no missing values."
+                )
+        dosage = rounded.sum(axis=2) if rounded.ndim == 3 else rounded
+        dosage_uint8 = dosage.astype(np.uint8, copy=False)
+
+    if ploidy is not None:
+        if ploidy.shape != dosage_uint8.shape or np.any((ploidy < 1) | (ploidy > 2) | (dosage_uint8 > ploidy)):
+            raise ValueError("GWAS requires haploid or diploid hard-call genotypes.")
+        dosage_uint8 = np.where(ploidy == 1, 2 * dosage_uint8, dosage_uint8)
+
     n_variants = int(dosage_uint8.shape[0])
     chrom = _coerce_variant_chrom_array(chunk.get("variants_chrom"), n_variants)
     pos = _coerce_variant_pos_array(chunk.get("variants_pos"), n_variants, offset=variant_offset)
     variant_id = _build_variant_id_array(chunk.get("variants_id"), chrom, pos, offset=variant_offset)
     ref = _coerce_variant_text_array(chunk.get("variants_ref"), n_variants, default="N")
     alt = _coerce_variant_text_array(chunk.get("variants_alt"), n_variants, default=".")
-    if np.any(np.char.find(alt.astype(str), ",") >= 0):
+    if any("," in str(a) for a in alt.tolist()):
         raise ValueError("GWAS currently supports only biallelic variants.")
     return dosage_uint8, chrom, pos, variant_id, ref, alt
 
@@ -626,30 +756,20 @@ def _filter_chunk_variants(
     )
 
 
-def _compute_linear_stats_from_dosage_batch(
-    dosage_batch: np.ndarray,
-    y: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    y_f64 = y.astype(np.float64, copy=False)
-    y_sq = y_f64 * y_f64
-    n_variants = int(dosage_batch.shape[0])
-
-    n_batch = np.empty((n_variants, 3), dtype=np.float64)
-    sum_y_batch = np.empty((n_variants, 3), dtype=np.float64)
-    sum_y2_batch = np.empty((n_variants, 3), dtype=np.float64)
-
-    for dosage_code in (0, 1, 2):
-        mask = dosage_batch == dosage_code
-        n_batch[:, dosage_code] = np.sum(mask, axis=1, dtype=np.int64)
-        sum_y_batch[:, dosage_code] = mask @ y_f64
-        sum_y2_batch[:, dosage_code] = mask @ y_sq
-
-    return n_batch, sum_y_batch, sum_y2_batch
-
-
 def run_gwas(
     phe_path: Union[str, Path, PhenotypeObject],
-    snp_path: Union[str, Path, SNPObject, SNPReader, BEDReader, PGENReader, VCFReader, VCFReaderPolars],
+    snp_path: Union[
+        str,
+        Path,
+        SNPObject,
+        SNPReader,
+        BCFReader,
+        BEDReader,
+        BGENReader,
+        PGENReader,
+        VCFReader,
+        VCFReaderPolars,
+    ],
     results_path: Union[str, Path] = "gwas.tsv.gz",
     phe_id: Optional[str] = None,
     batch_size: int = 256,
@@ -676,7 +796,7 @@ def run_gwas(
     an in-memory :class:`CovariateObject`; ``covar_path`` is retained as a
     backward-compatible alias. ``phe_id`` is required only when the phenotype
     input is a file path. Results are written to ``results_path`` (default:
-    gwas.tsv.gz).
+    gwas.tsv.gz). Haploid calls use the diploid-equivalent 0/2 scale in the regression.
     """
     if covar is not None and covar_path is not None:
         raise TypeError("Pass only one of `covar` or `covar_path`.")
@@ -728,6 +848,7 @@ def run_gwas(
         memory_mib=memory,
         covariates_present=covariates_present,
         quantitative=trait_is_quantitative,
+        n_covar=n_covar,
     )
 
     obs_ct = int(y_aligned.size)
@@ -755,24 +876,43 @@ def run_gwas(
     covar_f64: Optional[np.ndarray] = None
     y_resid: Optional[np.ndarray] = None
     q_fwl: Optional[np.ndarray] = None
+    y_centered: Optional[np.ndarray] = None
+    syy_total = 0.0
+    case_idx: Optional[np.ndarray] = None
+    logistic_cov_state = None
     if trait_is_quantitative:
         y_f64 = y_aligned.astype(np.float64, copy=False)
         if covariates_present:
             covar_f64 = covar_aligned.astype(np.float64, copy=False)
             y_resid, q_fwl = _prepare_fwl(y_f64, covar_f64)
+        else:
+            if obs_ct > 0:
+                y_centered = y_f64 - float(np.mean(y_f64))
+                y_centered = y_centered - float(np.mean(y_centered))
+            else:
+                y_centered = y_f64
+            syy_total = float(np.dot(y_centered, y_centered))
     else:
         y_binary = y_aligned.astype(np.int64, copy=False)
         if covariates_present:
             covar_f64 = covar_aligned.astype(np.float64, copy=False)
+            logistic_cov_state = _prepare_logistic_covar_state(y_binary, covar_f64, memory_mib=memory)
+        else:
+            case_idx = np.flatnonzero(y_binary != 0)
 
-    records: List[Dict[str, object]] = [] if return_results else []
+    col_chunks: Optional[Dict[str, List[np.ndarray]]] = (
+        {col: [] for col in columns_without_adjust if col not in ("OBS_CT",)}
+        if return_results
+        else None
+    )
     collected_p_values: Optional[List[float]] = [] if adjust else None
 
     variants_processed_total = 0
+    raw_variant_offset = 0
     chunk_index = 0
     try:
         with _open_tsv_for_write(output_file) as handle:
-            writer = csv.writer(handle, delimiter="\t")
+            writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
             writer.writerow(columns_without_adjust)
 
             if verbose:
@@ -786,8 +926,9 @@ def run_gwas(
             ):
                 dosage_batch, chrom_arr, pos_arr, id_arr, ref_arr, alt_arr = _extract_chunk_arrays(
                     chunk,
-                    variant_offset=variants_processed_total,
+                    variant_offset=raw_variant_offset,
                 )
+                raw_variant_offset += int(dosage_batch.shape[0])
                 dosage_batch, chrom_arr, pos_arr, id_arr, ref_arr, alt_arr = _filter_chunk_variants(
                     dosage_batch,
                     chrom_arr,
@@ -809,6 +950,14 @@ def run_gwas(
                     )
                 chunk_index += 1
 
+                pos_i64 = pos_arr.astype(np.int64, copy=False)
+                chrom_list = chrom_arr.tolist()
+                pos_list = pos_i64.tolist()
+                id_list = id_arr.tolist()
+                ref_list = ref_arr.tolist()
+                alt_list = alt_arr.tolist()
+                obs_list = [obs_ct] * n_variants
+
                 if trait_is_quantitative:
                     if covariates_present:
                         if covar_f64 is None or y_resid is None or q_fwl is None:
@@ -817,13 +966,12 @@ def run_gwas(
                             dosage_batch,
                             y_resid,
                             q_fwl,
-                            n_covar=n_covar,
                         )
-                        df_linear = float(obs_ct - (2 + n_covar))
+                        df_linear = float(obs_ct - q_fwl.shape[1] - 1)
                     else:
-                        n_batch, sy_batch, sy2_batch = _compute_linear_stats_from_dosage_batch(dosage_batch, y_f64)
-                        beta_arr, se_arr, t_arr, p_arr, errcode_arr = _fit_linear_batch(
-                            n_batch, sy_batch, sy2_batch
+                        assert y_centered is not None
+                        beta_arr, se_arr, t_arr, p_arr, errcode_arr = _fit_linear_dosage_batch(
+                            dosage_batch, y_centered, syy_total
                         )
                         df_linear = float(obs_ct - 2)
 
@@ -837,37 +985,48 @@ def run_gwas(
                     else:
                         ci_low_arr = ci_high_arr = None
 
-                    chunk_data: Dict[str, object] = {
-                        "#CHROM": chrom_arr,
-                        "POS": pos_arr.astype(np.int64, copy=False),
-                        "END": pos_arr.astype(np.int64, copy=False),
-                        "ID": id_arr,
-                        "REF": ref_arr,
-                        "ALT": alt_arr,
-                        "A1": alt_arr,
-                        "TEST": "LINEAR",
-                        "OBS_CT": obs_ct,
-                        "BETA": beta_arr,
-                        "SE": se_arr,
-                        "T_STAT": t_arr,
-                        "P": p_arr,
-                    }
+                    test_list = ["LINEAR"] * n_variants
+                    beta_fmt = _format_float_col_for_tsv(beta_arr)
+                    se_fmt = _format_float_col_for_tsv(se_arr)
+                    t_fmt = _format_float_col_for_tsv(t_arr)
+                    p_fmt = _format_float_col_for_tsv(p_arr)
+                    err_list = errcode_arr.tolist()
                     if ci is not None and ci_low_arr is not None and ci_high_arr is not None:
-                        chunk_data[ci_cols[0]] = ci_low_arr
-                        chunk_data[ci_cols[1]] = ci_high_arr
-                    chunk_data["ERRCODE"] = errcode_arr
-                    chunk_df = pd.DataFrame(chunk_data)[columns_without_adjust]
-                    chunk_df.to_csv(
-                        handle,
-                        sep="\t",
-                        header=False,
-                        index=False,
-                        lineterminator="\n",
-                    )
-                    if return_results:
-                        records.extend(chunk_df.to_dict("records"))
+                        ci_lo_fmt = _format_float_col_for_tsv(ci_low_arr)
+                        ci_hi_fmt = _format_float_col_for_tsv(ci_high_arr)
+                        writer.writerows(
+                            zip(
+                                chrom_list, pos_list, pos_list, id_list, ref_list, alt_list, alt_list,
+                                test_list, obs_list, beta_fmt, se_fmt, t_fmt, p_fmt,
+                                ci_lo_fmt, ci_hi_fmt, err_list,
+                            )
+                        )
+                    else:
+                        writer.writerows(
+                            zip(
+                                chrom_list, pos_list, pos_list, id_list, ref_list, alt_list, alt_list,
+                                test_list, obs_list, beta_fmt, se_fmt, t_fmt, p_fmt, err_list,
+                            )
+                        )
+
+                    if col_chunks is not None:
+                        col_chunks["#CHROM"].append(chrom_arr)
+                        col_chunks["POS"].append(pos_i64)
+                        col_chunks["END"].append(pos_i64)
+                        col_chunks["ID"].append(id_arr)
+                        col_chunks["REF"].append(ref_arr)
+                        col_chunks["ALT"].append(alt_arr)
+                        col_chunks["A1"].append(alt_arr)
+                        col_chunks["BETA"].append(beta_arr)
+                        col_chunks["SE"].append(se_arr)
+                        col_chunks["T_STAT"].append(t_arr)
+                        col_chunks["P"].append(p_arr)
+                        if ci is not None and ci_low_arr is not None and ci_high_arr is not None:
+                            col_chunks[ci_cols[0]].append(ci_low_arr)
+                            col_chunks[ci_cols[1]].append(ci_high_arr)
+                        col_chunks["ERRCODE"].append(errcode_arr)
                     if collected_p_values is not None:
-                        collected_p_values.extend(float(x) for x in p_arr.ravel())
+                        collected_p_values.extend(p_arr.ravel().tolist())
                 else:
                     if covariates_present:
                         if covar_f64 is None:
@@ -876,11 +1035,13 @@ def run_gwas(
                             dosage_batch,
                             y_binary,
                             covar_f64,
+                            precomputed=logistic_cov_state,
                         )
                     else:
                         n_counts_batch, c_counts_batch = _compute_group_counts_batch(
                             dosage_batch,
                             y_binary,
+                            case_idx=case_idx,
                         )
                         beta_arr, se_arr, z_arr, p_arr, test_arr, errcode_arr = _fit_logistic_batch(
                             n_counts_batch,
@@ -892,38 +1053,51 @@ def run_gwas(
                     else:
                         ci_low_arr = ci_high_arr = None
 
-                    chunk_data = {
-                        "#CHROM": chrom_arr,
-                        "POS": pos_arr.astype(np.int64, copy=False),
-                        "END": pos_arr.astype(np.int64, copy=False),
-                        "ID": id_arr,
-                        "REF": ref_arr,
-                        "ALT": alt_arr,
-                        "A1": alt_arr,
-                        "TEST": test_arr,
-                        "OBS_CT": obs_ct,
-                        "BETA": beta_arr,
-                        "OR": or_arr,
-                        "LOG(OR)_SE": se_arr,
-                        "Z_STAT": z_arr,
-                        "P": p_arr,
-                    }
+                    test_list = test_arr.tolist()
+                    beta_fmt = _format_float_col_for_tsv(beta_arr)
+                    or_fmt = _format_float_col_for_tsv(or_arr)
+                    se_fmt = _format_float_col_for_tsv(se_arr)
+                    z_fmt = _format_float_col_for_tsv(z_arr)
+                    p_fmt = _format_float_col_for_tsv(p_arr)
+                    err_list = errcode_arr.tolist()
                     if ci is not None and ci_low_arr is not None and ci_high_arr is not None:
-                        chunk_data[ci_cols[0]] = ci_low_arr
-                        chunk_data[ci_cols[1]] = ci_high_arr
-                    chunk_data["ERRCODE"] = errcode_arr
-                    chunk_df = pd.DataFrame(chunk_data)[columns_without_adjust]
-                    chunk_df.to_csv(
-                        handle,
-                        sep="\t",
-                        header=False,
-                        index=False,
-                        lineterminator="\n",
-                    )
-                    if return_results:
-                        records.extend(chunk_df.to_dict("records"))
+                        ci_lo_fmt = _format_float_col_for_tsv(ci_low_arr)
+                        ci_hi_fmt = _format_float_col_for_tsv(ci_high_arr)
+                        writer.writerows(
+                            zip(
+                                chrom_list, pos_list, pos_list, id_list, ref_list, alt_list, alt_list,
+                                test_list, obs_list, beta_fmt, or_fmt, se_fmt, z_fmt, p_fmt,
+                                ci_lo_fmt, ci_hi_fmt, err_list,
+                            )
+                        )
+                    else:
+                        writer.writerows(
+                            zip(
+                                chrom_list, pos_list, pos_list, id_list, ref_list, alt_list, alt_list,
+                                test_list, obs_list, beta_fmt, or_fmt, se_fmt, z_fmt, p_fmt, err_list,
+                            )
+                        )
+
+                    if col_chunks is not None:
+                        col_chunks["#CHROM"].append(chrom_arr)
+                        col_chunks["POS"].append(pos_i64)
+                        col_chunks["END"].append(pos_i64)
+                        col_chunks["ID"].append(id_arr)
+                        col_chunks["REF"].append(ref_arr)
+                        col_chunks["ALT"].append(alt_arr)
+                        col_chunks["A1"].append(alt_arr)
+                        col_chunks["TEST"].append(test_arr)
+                        col_chunks["BETA"].append(beta_arr)
+                        col_chunks["OR"].append(or_arr)
+                        col_chunks["LOG(OR)_SE"].append(se_arr)
+                        col_chunks["Z_STAT"].append(z_arr)
+                        col_chunks["P"].append(p_arr)
+                        if ci is not None and ci_low_arr is not None and ci_high_arr is not None:
+                            col_chunks[ci_cols[0]].append(ci_low_arr)
+                            col_chunks[ci_cols[1]].append(ci_high_arr)
+                        col_chunks["ERRCODE"].append(errcode_arr)
                     if collected_p_values is not None:
-                        collected_p_values.extend(float(x) for x in p_arr.ravel())
+                        collected_p_values.extend(p_arr.ravel().tolist())
 
                 variants_processed_total += n_variants
                 _enforce_memory_budget(memory, rss_baseline_mb, context="GWAS chunk processing")
@@ -937,23 +1111,34 @@ def run_gwas(
     if verbose and variants_processed_total > 0:
         print(f"  Done. Processed {variants_processed_total:,} variants.", flush=True)
 
+    if return_results and col_chunks is not None and variants_processed_total > 0:
+        df_dict: Dict[str, object] = {}
+        for col in columns_without_adjust:
+            if col == "#CHROM":
+                df_dict[col] = _finalize_chrom_column(col_chunks[col])
+            elif col == "OBS_CT":
+                df_dict[col] = np.full(variants_processed_total, obs_ct, dtype=np.int64)
+            elif col == "TEST" and trait_is_quantitative:
+                df_dict[col] = np.full(variants_processed_total, "LINEAR", dtype=object)
+            else:
+                df_dict[col] = np.concatenate(col_chunks[col])
+        results = pd.DataFrame(df_dict)
+    else:
+        results = pd.DataFrame(columns=final_columns)
+
     if adjust:
         if collected_p_values is None:
             raise ValueError("Internal error: adjusted p-values requested but collection is unavailable.")
         _apply_multiple_testing_adjustment(output_file, collected_p_values)
-        if return_results and records:
+        if return_results and len(results) > 0:
             bonf_arr, fdr_arr = _compute_multiple_testing_adjustments(
                 np.asarray(collected_p_values, dtype=np.float64)
             )
-            for rec, bonf_val, fdr_val in zip(records, bonf_arr.tolist(), fdr_arr.tolist()):
-                rec["BONF"] = bonf_val
-                rec["FDR_BH"] = fdr_val
+            results["BONF"] = bonf_arr
+            results["FDR_BH"] = fdr_arr
 
     if return_results:
-        results = pd.DataFrame.from_records(records)
         results = results.reindex(columns=final_columns)
-    else:
-        results = pd.DataFrame(columns=final_columns)
 
     log.info("GWAS results written to %s", output_file)
     return results

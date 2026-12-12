@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from snputils.phenotype.genobj.covarobj import CovariateObject
-from snputils.phenotype.io.read.phenotypeReader import _open_text
+from snputils.phenotype.io.read.phenotypeReader import _open_text, _table_layout
 
 log = logging.getLogger(__name__)
 
@@ -64,21 +64,11 @@ def read_covar_file(
     variance_standardize: bool = False,
 ) -> Tuple[List[str], List[str], np.ndarray]:
     """Read a PLINK-style covariate table with an ``IID`` column."""
-    with _open_text(Path(path)) as handle:
-        covar_df = pd.read_csv(handle, sep=r"\s+", dtype=str)
-    if covar_df.empty:
-        raise ValueError("Empty covariate file.")
-
-    columns = list(covar_df.columns)
-    lowered = [str(col).lstrip("#").upper() for col in columns]
-    if "IID" not in lowered:
+    sep, columns = _table_layout(Path(path))
+    if columns is None:
         raise ValueError("Covariate file must include an IID column in the header.")
+    lowered = [col.lstrip("#").upper() for col in columns]
     iid_col = columns[lowered.index("IID")]
-    iid_series = covar_df[iid_col].astype(str)
-    if iid_series.duplicated().any():
-        raise ValueError("Covariate IID values must be unique.")
-    sample_ids = iid_series.tolist()
-
     covar_start = lowered.index("IID") + 1
     if covar_start >= len(columns):
         raise ValueError("Covariate file header does not contain covariate columns.")
@@ -93,6 +83,17 @@ def read_covar_file(
     selected_rel = parse_covar_col_nums(col_nums, len(all_covar_cols))
     selected_cols = [all_covar_cols[idx] for idx in selected_rel]
     covar_names = [str(name) for name in selected_cols]
+
+    with _open_text(Path(path)) as handle:
+        covar_df = pd.read_csv(handle, sep=sep, dtype=str, usecols=[iid_col, *selected_cols])
+    if covar_df.empty:
+        raise ValueError("Empty covariate file.")
+    iid_series = covar_df[iid_col].astype(str).str.strip()
+    if covar_df[iid_col].isna().any() or iid_series.eq("").any():
+        raise ValueError("Covariate IID column contains empty values.")
+    if iid_series.duplicated().any():
+        raise ValueError("Covariate IID values must be unique.")
+    sample_ids = iid_series.tolist()
 
     covar_numeric = covar_df[selected_cols].copy()
     for col in selected_cols:
@@ -253,7 +254,7 @@ def covariate_object_from_global_ancestry(
     ancestry_names: Optional[Sequence[str]] = None,
 ) -> CovariateObject:
     """Build covariates from ADMIXTURE-style global ancestry proportions."""
-    q = np.asarray(admobj.Q, dtype=np.float64)
+    q = np.asanyarray(admobj.Q, dtype=np.float64)
     if q.ndim != 2:
         raise ValueError("GlobalAncestryObject.Q must be a 2D array.")
 

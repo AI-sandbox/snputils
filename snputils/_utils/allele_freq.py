@@ -4,14 +4,7 @@ from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-
-def _genotypes_with_missing(genotypes: np.ndarray) -> np.ndarray:
-    values = np.asarray(genotypes)
-    if np.ma.is_masked(genotypes):
-        if values.dtype.kind == "u":
-            values = values.astype(np.promote_types(values.dtype, np.int8))
-        values = np.where(np.ma.getmaskarray(genotypes), -1, values)
-    return values
+from .genotypes import _genotypes_with_missing
 
 
 def _membership_matrix(pop_indices: np.ndarray, n_pops: int, weights: Optional[np.ndarray] = None) -> np.ndarray:

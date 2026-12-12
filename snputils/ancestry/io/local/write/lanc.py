@@ -86,6 +86,8 @@ class LANCWriter(LAIBaseWriter):
         return Path(file_str + suffix + comp_ext)
 
     def _coerce_lai(self) -> np.ndarray:
+        if np.ma.is_masked(self.laiobj.lai):
+            raise ValueError("LANC cannot represent masked ancestry calls.")
         lai = np.asarray(self.laiobj.lai)
         if lai.ndim != 2 or lai.shape[1] % 2 != 0:
             raise ValueError("LocalAncestryObject.lai must have shape (n_windows, 2 * n_samples).")

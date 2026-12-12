@@ -290,3 +290,33 @@ def test_fstats_fast_path_degenerate_self_contrasts():
         block_size=10,
     ).iloc[0]
     assert np.isnan(ratio_row["est"]) and np.isnan(ratio_row["z"]) and np.isnan(ratio_row["p"])
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint32, np.int8, np.bool_, np.float32, np.float64])
+def test_frequency_contrasts_are_independent_of_unrelated_missing_data(dtype):
+    from snputils.stats import f4_ratio
+
+    # The first four populations have contrasts -1, -1, +1, -1.
+    af = np.array([[0, 1, 1, 0, 0], [0, 1, 1, 0, 1],
+                   [1, 0, 1, 0, 0], [0, 1, 1, 0, 0]], dtype=dtype)
+    counts = np.full(af.shape, 2, dtype=np.uint8)
+    data = (af, counts, list("ABCDE"))
+    for count in (2, 0):
+        counts[0, -1] = count
+        for stat in (f4, d_stat):
+            row = stat(data, ["A"], ["B"], ["C"], ["D"], block_size=1).iloc[0]
+            assert row.est == pytest.approx(-0.5)
+            assert row.se == pytest.approx(0.5)
+            assert row.n_snps == 4
+        row = f4_ratio(data, [tuple("ABCD")], [tuple("ACBD")], block_size=1).iloc[0]
+        assert row.est == pytest.approx(2 / 3)
+        assert f3(data, ["A"], ["B"], ["C"], block_size=1).est.iloc[0] == pytest.approx(0.75)
+
+
+@pytest.mark.parametrize("masked_field", ["frequency", "count"])
+def test_masked_frequency_inputs_exclude_unobserved_loci(masked_field):
+    af = np.ma.array([[0, 1, 1, 0], [1, 0, 1, 0]], dtype=np.uint8, mask=False)
+    counts = np.ma.array(np.full(af.shape, 2), mask=False)
+    (af if masked_field == "frequency" else counts).mask[1, 1] = True
+    row = f4((af, counts, list("ABCD")), ["A"], ["B"], ["C"], ["D"]).iloc[0]
+    assert row.n_snps == 1 and row.est == -1

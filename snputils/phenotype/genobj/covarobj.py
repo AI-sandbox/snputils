@@ -6,10 +6,11 @@ from typing import Any, Optional, Sequence, Union
 import numpy as np
 
 from snputils._utils.printing import array_shape, format_repr
+from ._observations import unmasked_rows
 
 
 class CovariateObject:
-    """Sample-aligned covariate matrix for association analyses."""
+    """Sample-aligned covariates, excluding rows with any masked values."""
 
     def __init__(
         self,
@@ -23,6 +24,7 @@ class CovariateObject:
         if len(set(sample_ids)) != len(sample_ids):
             raise ValueError("Covariate sample IDs must be unique.")
 
+        sample_ids, values = unmasked_rows(sample_ids, values)
         try:
             values_f64 = np.asarray(values, dtype=np.float64)
         except (TypeError, ValueError) as exc:

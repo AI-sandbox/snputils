@@ -6,6 +6,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tupl
 
 import numpy as np
 
+from snputils._utils.genotypes import _genotypes_with_gp_mask
 from snputils._utils.ancestry import (
     align_lai_columns,
     canonical_chromosome,
@@ -42,6 +43,7 @@ def _iter_snpobject_chunks(snpobj: Any, chunk_size: int) -> Iterator[Any]:
         stop = min(start + int(chunk_size), n_snps)
         yield SNPObject(
             genotypes=_slice_variant_axis(snpobj.genotypes, start, stop),
+            calldata_gp=_slice_variant_axis(snpobj.calldata_gp, start, stop),
             samples=None if snpobj.samples is None else np.asanyarray(snpobj.samples),
             variants_ref=_slice_variant_axis(snpobj.variants_ref, start, stop),
             variants_alt=_slice_variant_axis(snpobj.variants_alt, start, stop),
@@ -386,9 +388,12 @@ def _frequency_chunks_with_lai(chunks, ancestry, lai_object, lai_window_mapper):
     """Resolve ancestry and verify the sample axis before scanning or counting."""
     first = True
     for chunk in chunks:
+        if ancestry is None and getattr(chunk, "calldata_gp", None) is not None:
+            chunk = chunk._with_probability_calls(count_partial=True)
         if chunk is None or getattr(chunk, "genotypes", None) is None:
             continue
-        gt = np.asanyarray(chunk.genotypes)
+        gt = _genotypes_with_gp_mask(chunk.genotypes, getattr(chunk, "calldata_gp", None))
+        gt = np.asanyarray(gt)
         if gt.ndim not in (2, 3):
             raise ValueError("'genotypes' must be 2D or 3D array")
         n_samples = gt.shape[1]
@@ -696,10 +701,11 @@ def ancestry_allele_freq_stream(
     first_samples = None
     counts_parts, alt_parts = [], []
     for chunk in chunks:
-        genotype_mask = np.ma.getmask(chunk.genotypes)
+        calls = _genotypes_with_gp_mask(chunk.genotypes, getattr(chunk, "calldata_gp", None))
+        genotype_mask = np.ma.getmask(calls)
         # Zero is a valid placeholder for every supported dtype, including
         # unsigned calls. Exclude these placeholders from the denominator below.
-        gt = np.asarray(np.ma.filled(chunk.genotypes, 0))
+        gt = np.asarray(np.ma.filled(calls, 0))
         if gt.ndim != 3 or gt.shape[2] != 2:
             raise ValueError("Phased genotypes with two haplotypes per sample are required.")
         gt = _validate_allele_freq_genotypes(gt, chunk.variants_alt)

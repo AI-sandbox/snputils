@@ -1,4 +1,3 @@
-import copy
 from typing import List, Optional, Sequence, Union
 
 import numpy as np
@@ -55,7 +54,7 @@ class MultiPhenotypeObject:
         normalized.columns = ordered_columns
 
         sample_series = normalized.iloc[:, 0].astype(str).str.strip()
-        if sample_series.eq("").any():
+        if normalized.iloc[:, 0].isna().any() or sample_series.eq("").any():
             raise ValueError("Phenotype sample IDs contain empty values.")
         if sample_series.duplicated().any():
             raise ValueError("Phenotype sample IDs must be unique.")

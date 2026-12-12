@@ -2409,6 +2409,22 @@ def test_mixed_calls_and_probabilities_use_both_inputs_in_qc(axis, reverse, pair
     np.testing.assert_array_equal(combined.genotypes, original)
 
 
+def test_gwas_after_mixed_merge_uses_all_called_samples(tmp_path):
+    from snputils import run_gwas
+    from scipy.stats import linregress
+
+    gt = np.tile([0, 0, 1, 2], 4)
+    y = np.arange(16, dtype=float) + 2 * gt
+    ids = np.array([f"s{i}" for i in range(16)])
+    calls = SNPObject(genotypes=gt[None, :8], samples=ids[:8])
+    probs = SNPObject(calldata_gp=np.eye(3)[gt[None, 8:]], samples=ids[8:])
+    phe = PhenotypeObject(ids, y, quantitative=True)
+    for obj in (calls.merge(probs), probs.merge(calls)):
+        result = run_gwas(phe, obj, tmp_path / "out.tsv").iloc[0]
+        assert result.OBS_CT == len(ids)
+        assert result.BETA == pytest.approx(linregress(gt, y).slope)
+
+
 def test_probability_fallback_respects_explicit_masks_and_observed_hard_calls():
     gt = np.ma.array([[0, 0, -1, -1]], mask=[[False, True, False, False]])
     gp = np.ma.array(np.eye(3)[[[2, 2, 2, 2]]], mask=False)
@@ -2501,6 +2517,45 @@ def test_variable_genotypes_compare_haploids_on_diploid_scale(padding):
         np.testing.assert_array_equal(filtered.variants_id, ["a", "d"])
         np.testing.assert_allclose(filtered.dosage(), [[1, 1], [0, 1]])
     np.testing.assert_allclose(obj.dosage(), [[1, 1], [1, 2], [0, 0], [0, 1]])
+
+
+def test_probability_exclusions_apply_before_selecting_call_source(tmp_path):
+    from snputils import PCA, run_gwas
+    from snputils.stats import allele_freq_stream, f2, fst
+
+    gt = np.array([[2, 0, 0, 1, 2, 0], [0, 2, 0, 1, 2, 1], [0, 1, 2, 1, 2, 0]])
+    mask = np.zeros_like(gt, dtype=bool)
+    mask[0, 0] = mask[1, 1] = True
+    gp = np.ma.array(np.eye(3)[gt], mask=False)
+    gp.mask[..., 1] = mask
+    gp[0, 1] = np.nan  # Absent GP, valid GT.
+    gp[2, 2] = [0.75, 0.25, 0]  # Both sources present and intentionally different.
+    ids = np.array(list("abcdef"))
+    obj = SNPObject(samples=ids, genotypes=gt, calldata_gp=gp)
+    hard = SNPObject(samples=ids, genotypes=np.where(mask, -1, gt))
+    expected = np.where(mask, np.nan, gt)
+    expected[2, 2] = 0.25
+    dosage = SNPObject(samples=ids, genotypes=expected)
+    np.testing.assert_allclose(obj.dosage(), expected)
+    np.testing.assert_allclose(obj.to_dosage().allele_freq(), dosage.allele_freq())
+    np.testing.assert_allclose(obj.relatedness(), dosage.relatedness())
+    np.testing.assert_allclose(obj._ld_dosages(), expected)
+    np.testing.assert_array_equal(obj.ld_prune_mask(window_size=3), dosage.ld_prune_mask(window_size=3))
+    for method in ("allele_freq", "maf", "mac", "sample_call_rate", "variant_call_rate", "hwe_pvalue"):
+        np.testing.assert_allclose(getattr(obj, method)(), getattr(hard, method)())
+    np.testing.assert_allclose(allele_freq_stream(obj, chunk_size=1), hard.allele_freq())
+    np.testing.assert_array_equal(obj.filter_complete_genotypes().genotypes, gt[2:])
+    labels = ["A"] * 3 + ["B"] * 3
+    for stat, opts in [(f2, {}), (fst, {}), (fst, {"method": "weir_cockerham"})]:
+        kwargs = dict(sample_labels=labels, block_size=1, **opts)
+        pd.testing.assert_frame_equal(stat(obj, ["A"], ["B"], **kwargs), stat(hard, ["A"], ["B"], **kwargs))
+    with pytest.raises(ValueError, match="missing"):
+        PCA(n_components=1).fit(obj)
+    with pytest.raises(ValueError, match="no missing values"):
+        run_gwas(PhenotypeObject(ids, np.arange(6.), quantitative=True), obj, tmp_path / "out.tsv")
+    obj.to_dosage(inplace=True)
+    np.testing.assert_array_equal(obj.genotypes.mask, mask)
+    np.testing.assert_allclose(obj.dosage(), expected)
 
 
 @pytest.mark.parametrize("inplace", [False, True])

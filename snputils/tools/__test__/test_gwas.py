@@ -618,7 +618,8 @@ def test_gwas_bed_and_pgen_match_vcf_results(tmp_path: Path, ext: str):
     )
 
 
-def test_gwas_accepts_in_memory_phenotype_and_snp_objects(tmp_path: Path):
+@pytest.mark.parametrize("as_list", [False, True])
+def test_gwas_accepts_in_memory_phenotype_and_snp_objects(tmp_path: Path, as_list):
     sample_ids, dosage, chromosomes, positions, variant_ids, refs, alts = _build_synthetic_gwas(
         n_samples=96,
         n_variants=28,
@@ -645,6 +646,8 @@ def test_gwas_accepts_in_memory_phenotype_and_snp_objects(tmp_path: Path):
 
     phen = PhenotypeObject(sample_ids, y_binary, phenotype_name="toy")
     snpobj = _make_snpobj_from_dosage(sample_ids, dosage, chromosomes, positions, variant_ids, refs, alts)
+    if as_list:
+        snpobj.genotypes = snpobj.genotypes.tolist()
     in_memory = run_gwas(
         phe_path=phen,
         snp_path=snpobj,
@@ -1541,10 +1544,50 @@ def test_gwas_validates_masks_after_sample_selection(tmp_path, phased):
     assert row.BETA == pytest.approx(stats.linregress(g[0, use], y[use]).slope)
 
 
-def test_gwas_uses_diploid_equivalent_haploid_dosage(tmp_path):
+@pytest.mark.parametrize("source", ["gp", "mixed", "paired"])
+@pytest.mark.parametrize("batch_size", [1, 3])
+def test_gwas_resolves_only_selected_probability_chunks(tmp_path, monkeypatch, source, batch_size):
+    names = np.array(list("abcdefg"))
+    keep = names != "c"
+    y = np.array([0.1, 1, 2, 0.3, 1.8, 1.2])
+    phe = PhenotypeObject(names[keep], y, quantitative=True)
+    dosage = np.array([[0, 1, 2, 0, 2, 1, 2], [1, 2, 1, 0, 1, 2, 1], [2, 0, 1, 1, 0, 2, 0]])
+    gp = np.eye(3)[dosage]
+    gt = None
+    if source != "gp":
+        gt = dosage.copy()
+        if source == "paired":
+            gt = np.stack([gt > 0, gt > 1], axis=2).astype(np.int8)
+            gt[0, 2] = [2, 0]  # Incompatible allele outside the selected samples.
+        gt[:, 0] = -1
+        gp[:, 1] = [1, 0, 0]  # Observed GT takes precedence.
+    if source != "paired":
+        gp[0, 2] = [0.5, np.nan, 0.5]
+    obj = SNPObject(genotypes=gt, calldata_gp=gp, samples=names)
+    resolve = SNPObject._with_probability_calls
+    shapes = []
+
+    def record_chunk(chunk, **kwargs):
+        shapes.append(chunk.calldata_gp.shape[:2])
+        return resolve(chunk, **kwargs)
+
+    monkeypatch.setattr(SNPObject, "_with_probability_calls", record_chunk)
+    results = run_gwas(phe, obj, tmp_path / "gwas.tsv", batch_size=batch_size)
+    assert shapes == [(batch_size, len(y))] * (len(dosage) // batch_size)
+    np.testing.assert_allclose(results.BETA, [stats.linregress(row[keep], y).slope for row in dosage])
+
+    # The same invalid sample must still fail validation when selected.
+    with pytest.raises(ValueError, match="biallelic|probability rows"):
+        run_gwas(PhenotypeObject(names, np.arange(7.), quantitative=True), obj, tmp_path / "all.tsv")
+
+
+@pytest.mark.parametrize("as_list", [False, True])
+def test_gwas_uses_diploid_equivalent_haploid_dosage(tmp_path, as_list):
     names = ["a", "b", "c", "d", "e", "f"]
     obj = SNPObject(genotypes=np.array([[1, 1, 0, 2, 0, 1]]), samples=names,
                     calldata_ploidy=np.array([[1, 2, 1, 2, 2, 1]]))
+    if as_list:
+        obj.calldata_ploidy = obj.calldata_ploidy.tolist()
     y = [1.9, 0.7, 0.1, 2.2, -0.2]
     row = run_gwas(PhenotypeObject(names[:-1], y), obj, results_path=tmp_path / "x.tsv").iloc[0]
     assert row.BETA == pytest.approx(stats.linregress([2, 1, 0, 2, 0], y).slope)
@@ -1599,3 +1642,70 @@ def test_gwas_rejects_ambiguous_matched_individual_ids(tmp_path, extension):
     phenotype = PhenotypeObject(["b", "c", "d"], [2., 5., 4.], quantitative=True)
     result = run_gwas(phenotype, source, results_path=tmp_path / "results.tsv")
     assert result.iloc[0]["OBS_CT"] == 3
+
+
+@pytest.mark.parametrize("phased", [False, True])
+@pytest.mark.parametrize("quantitative", [False, True])
+def test_gwas_bgen_ploidy_across_input_modes(tmp_path, phased, quantitative):
+    from snputils import read_bgen
+    from snputils.snp.io.write.bgen import BGENWriter
+
+    # Include an unmatched sample and a diploid variant in a separate batch.
+    samples = np.array([f"s{i}" for i in range(25)])
+    calls = np.repeat([[0, 0], [1, -1], [0, 0], [1, 1]], [1, 8, 8, 8], axis=0)
+    obj = SNPObject(
+        samples=samples,
+        genotypes=np.stack([np.arange(50).reshape(25, 2) // 3 % 2, calls]).astype(np.int8),
+        calldata_ploidy=np.stack([np.full(25, 2), (calls >= 0).sum(axis=1)]),
+        variants_chrom=np.array(["1", "X"]), variants_pos=np.array([100, 200]),
+        variants_id=np.array(["v1", "v2"]), variants_ref=np.array(["A", "C"]),
+        variants_alt=np.array(["G", "T"]),
+    )
+    path = tmp_path / "mixed.bgen"
+    BGENWriter(obj, path).write(phased=phased)
+    gp = read_bgen(path)
+    y = np.concatenate([np.arange(8) < n for n in (1, 4, 5)]).astype(float)
+    phe = PhenotypeObject(samples[:0:-1], y[::-1], quantitative=quantitative)
+    if quantitative:
+        ref = stats.linregress(np.repeat([2, 0, 2], 8), y)
+        beta, p = ref.slope, ref.pvalue
+    else:
+        # Six cases and ten controls at dosage two, four of each at zero.
+        beta = np.log(6 / 10) / 2
+        se = np.sqrt(1 / 6 + 1 / 10 + 2 / 4) / 2
+        p = 2 * stats.norm.sf(abs(beta / se))
+
+    for source in (path, gp, gp.to_dosage(), read_bgen(path, genotype_mode="dosage")):
+        result = run_gwas(phe, source, tmp_path / "out.tsv", batch_size=1)
+        row = result.set_index("ID").loc["v2"]
+        assert row.OBS_CT == 24 and row.A1 == "T" and row.ERRCODE == "."
+        assert row.BETA == pytest.approx(beta)
+        assert row.P == pytest.approx(p)
+    assert gp.genotypes is None
+
+
+@pytest.mark.parametrize("hidden", [0, 2])
+def test_gwas_after_filtering_masked_genotypes(tmp_path, hidden):
+    samples = np.array(list("abcdef"))
+    gt = np.ma.array([[0, 1, 2, 0, 1, 2], [0, 1, 2, 0, 1, hidden]], mask=False)
+    gt.mask[1, -1] = True
+    obj = SNPObject(samples=samples, genotypes=gt, variants_id=np.array(["complete", "partial"]))
+    phe = PhenotypeObject(samples, [0.1, 1, 2, 0.3, 1.8, 1.2])
+    with pytest.raises(ValueError, match="no missing values"):
+        run_gwas(phe, obj.filter_variants(indexes=[1]), tmp_path / "partial.tsv")
+    result = run_gwas(phe, obj.filter_complete_genotypes(), tmp_path / "complete.tsv")
+    assert result.ID.tolist() == ["complete"]
+    assert result.BETA.iloc[0] == pytest.approx(stats.linregress(gt.data[0], phe.values).slope)
+
+
+@pytest.mark.parametrize("dtype", [bool, np.uint8, np.int8, float])
+def test_gwas_accepts_masks_only_on_unused_haploid_alleles(dtype):
+    gt = np.ma.array([[[1, 1], [0, 1], [0, 1]]], dtype=dtype, mask=False)
+    gt.mask[0, :2, 1] = True
+    chunk = {"genotypes": gt, "calldata_ploidy": np.array([[1, 1, 2]])}
+    np.testing.assert_array_equal(_extract_chunk_arrays(chunk, 0)[0], [[2, 0, 1]])
+    for i, j in [(0, 0), (2, 1)]:
+        gt.mask[0, i, j] = True
+        with pytest.raises(ValueError, match="no missing values"):
+            _extract_chunk_arrays(chunk, 0)
+        gt.mask[0, i, j] = False

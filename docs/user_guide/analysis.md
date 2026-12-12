@@ -8,6 +8,50 @@ myst:
 
 Use snputils for population-genetics workflows including dimensionality reduction, allele frequencies, f-statistics, association analysis, simulation, and command-line execution.
 
+## Choosing between genotype calls and probabilities
+
+An `SNPObject` can hold both genotype calls (`genotypes`, or GT) and genotype
+probabilities (`calldata_gp`, or GP). Each method chooses a source separately
+for each variant and sample.
+
+| Methods | When both sources are present | When the preferred source is absent |
+| --- | --- | --- |
+| `dosage()`, `to_dosage()`, `relatedness()`, `ld_prune()`, BGEN export | Use GP to compute expected dosage or preserve the distribution on export | An unmasked all-NaN GP row can use GT |
+| `allele_freq()`, `allele_freq_stream()`, `maf()`, `mac()`, frequency-based f-statistics, sample PCA, call rates, differential missingness, completeness and variability filters | Use observed GT | A fully absent, unmasked GT can use GP dosage |
+| `run_gwas()` on an in-memory object | Use observed GT | GP can supply an integer dosage. GWAS requires complete hard calls for the selected samples |
+
+An explicit NumPy mask on a required allele or probability excludes the call
+from fallback in both directions. This applies even if the masked GP row
+contains only NaNs. In contrast, `merge()` and `concat()` use unmasked
+placeholders for absent data. Unused haploid allele slots and trailing NaN
+probability padding do not exclude an otherwise valid call.
+
+Allele frequencies count observed alleles in a partially called genotype.
+Call rates require a complete genotype. Ancestry-specific frequencies and
+haplotype PCA require phased calls. Weir-Cockerham FST, `hwe_pvalue()`,
+`sample_heterozygosity()` and `sample_inbreeding_coefficient()` use diploid
+hard calls. These methods, `sex_check()` and hard-call exports (VCF, BCF,
+PLINK and FLARE) honor GP masks and never fill missing GT from GP.
+
+For example, these two diploid samples have three observed ALT copies across
+four alleles. Their probabilities imply only half an ALT copy in total.
+
+```python
+import numpy as np
+from snputils import SNPObject
+
+obj = SNPObject(
+    genotypes=np.array([[2, 1]]),
+    calldata_gp=np.array([[[0.5, 0.5, 0.0], [1.0, 0.0, 0.0]]]),
+)
+np.testing.assert_allclose(obj.allele_freq(), [0.75])
+np.testing.assert_allclose(obj.dosage(), [[0.5, 0.0]])
+np.testing.assert_allclose(obj.to_dosage().allele_freq(), [0.125])
+```
+
+`to_dosage()` stores expected dosages in the returned object's `genotypes`
+array. Use the original object to keep analyzing the observed hard calls.
+
 ## Dimensionality Reduction
 
 ### PCA

@@ -8,6 +8,7 @@ import pathlib
 from typing import TYPE_CHECKING, Tuple, Optional, Union, List, NamedTuple, Sequence
 from sklearn.decomposition import PCA as skPCA 
 
+from snputils._utils.genotypes import _genotypes_with_missing, _validate_probability_shape
 from snputils.snp.genobj.snpobj import SNPObject, _is_missing_variant_id
 
 if TYPE_CHECKING:
@@ -354,6 +355,11 @@ class _PCAInput(NamedTuple):
     samples_subset: Optional[Union[int, Sequence[int], np.ndarray]]
     snps_subset: Optional[Union[int, Sequence[int], np.ndarray]]
 
+    @property
+    def allele_shape(self):
+        gt = self.snpobj.genotypes
+        return () if gt is None else gt.shape[2:]
+
 
 class _VariantOrder(NamedTuple):
     indices: np.ndarray
@@ -365,7 +371,7 @@ class _VariantOrder(NamedTuple):
     def from_input(cls, source: _PCAInput, *, snapshot=False):
         from .dimred_tabular import _pca_subset_indexer
 
-        size = source.snpobj.genotypes.shape[0]
+        size = source.snpobj.n_snps
         index = _pca_subset_indexer(source.snps_subset, size)
         indices = np.arange(size)[index]
         metadata = {}
@@ -457,7 +463,9 @@ class PCA:
     The ``fitting`` parameter selects exact SVD (``"exact"``) or approximate
     low-rank SVD (``"lowrank"``) for both backends. Diploid/two-haplotype genotype
     arrays can be averaged into one row per sample or expanded into one row per
-    haplotype with ``average_haplotypes``.
+    haplotype with ``average_haplotypes``. For sample PCA, genotype probabilities
+    supply missing calls while observed hard calls retain precedence. Probabilities
+    cannot supply missing haplotypes for haplotype PCA.
 
     If ``snpobj`` is passed to the constructor, PCA is performed immediately by
     calling :meth:`fit_transform`.
@@ -987,30 +995,42 @@ class PCA:
         from .dimred_tabular import _pca_subset_indexer
 
         genotypes = snpobj.genotypes
-        if genotypes.ndim not in (2, 3):
+        gp = getattr(snpobj, "calldata_gp", None)
+        if genotypes is None and gp is None:
+            raise ValueError("PCA requires genotype calls or probabilities.")
+        if genotypes is not None and genotypes.ndim not in (2, 3):
             raise ValueError(f"Invalid shape for `genotypes`: expected a 2D or 3D array, but got {genotypes.ndim}D array.")
 
-        sample_index = _pca_subset_indexer(samples_subset, genotypes.shape[1])
-        snp_index = _pca_subset_indexer(snps_subset, genotypes.shape[0])
+        if gp is not None:
+            _validate_probability_shape(gp, genotypes)
+        n_variants, n_samples = (gp if genotypes is None else genotypes).shape[:2]
+        sample_index = _pca_subset_indexer(samples_subset, n_samples)
+        snp_index = _pca_subset_indexer(snps_subset, n_variants)
+        index = (snp_index, sample_index)
         if isinstance(sample_index, np.ndarray) and isinstance(snp_index, np.ndarray):
-            selected = genotypes[np.ix_(snp_index, sample_index)]
-        else:
-            selected = genotypes[snp_index, sample_index]
-        integer_pairs = genotypes.ndim == 3 and average_haplotypes and selected.dtype.kind in 'biu'
-        X = (selected if integer_pairs else selected.astype(float)).swapaxes(0, 1)
-
+            index = np.ix_(snp_index, sample_index)
+        selected = None if genotypes is None else genotypes[index]
         ploidy = getattr(snpobj, "calldata_ploidy", None)
-        ploidy_t = None
         if ploidy is not None:
-            if isinstance(sample_index, np.ndarray) and isinstance(snp_index, np.ndarray):
-                ploidy_t = ploidy[np.ix_(snp_index, sample_index)].T
+            ploidy = ploidy[index]
+
+        # Resolve only the requested slice. Keep the original object for
+        # projection identity, allele scale and row labels.
+        if gp is not None:
+            calls = SNPObject(genotypes=selected, calldata_gp=gp[index], calldata_ploidy=ploidy)
+            if average_haplotypes:
+                calls = calls._with_probability_calls()
+                selected, ploidy = calls.genotypes, calls.calldata_ploidy
             else:
-                ploidy_t = ploidy[snp_index, sample_index].T
+                selected = calls._masked_hard_calls()
+        if selected is None:
+            raise ValueError("Haplotype PCA requires genotype calls.")
+        selected = _genotypes_with_missing(selected)
+        integer_pairs = selected.ndim == 3 and average_haplotypes and selected.dtype.kind in 'biu'
+        X = (selected if integer_pairs else selected.astype(float)).swapaxes(0, 1)
+        ploidy_t = None if ploidy is None else ploidy.T
 
-        if np.ma.is_masked(X):
-            raise ValueError("PCA does not support missing or non-finite genotype values.")
-
-        if snpobj.genotypes.ndim == 3 and ploidy_t is not None and np.any(ploidy_t != 2):
+        if selected.ndim == 3 and ploidy_t is not None and np.any(ploidy_t != 2):
             if np.any((ploidy_t < 1) | (ploidy_t > 2)):
                 raise ValueError("PCA requires valid haploid or diploid dosages.")
             haploid = ploidy_t == 1
@@ -1031,13 +1051,13 @@ class PCA:
         if snpobj.variants_alt is not None:
             alternate_alleles = np.asarray(snpobj.variants_alt, dtype=object).ravel()
             if alternate_alleles.size:
-                if alternate_alleles.size != snpobj.genotypes.shape[0]:
+                if alternate_alleles.size != n_variants:
                     raise ValueError("`variants_alt` must be aligned with the genotype variant axis.")
                 alternate_alleles = alternate_alleles[snp_index]
                 if any("," in str(alt) for alt in alternate_alleles if alt is not None):
                     raise ValueError("PCA currently supports only biallelic variants.")
 
-        if snpobj.genotypes.ndim == 3:
+        if selected.ndim == 3:
             if np.any((X != 0) & (X != 1)):
                 raise ValueError("PCA currently supports only biallelic allele calls encoded as 0/1.")
             if average_haplotypes:
@@ -1051,6 +1071,10 @@ class PCA:
                 raise ValueError("PCA requires valid haploid or diploid dosages.")
             X *= 2 / ploidy_t
         
+        if selected.ndim == 2 and source.allele_shape == (2,):
+            # Resolved 3D calls use the same mean-allele scale as complete pairs.
+            X /= 2
+
         if self.backend == "pytorch":
             torch = _require_torch()
             print(f"Converting data to PyTorch tensor on device {self.device}")
@@ -1102,7 +1126,7 @@ class PCA:
         self.pca.fit(matrix)
         self._fitted_variant_order = order
         self._fitted_snpobj = source.snpobj
-        self._fitted_allele_shape = source.snpobj.genotypes.shape[2:]
+        self._fitted_allele_shape = source.allele_shape
         self._cache_input(matrix, source)
         self.X_new_ = None
         self.haplotypes_ = None
@@ -1175,7 +1199,7 @@ class PCA:
                     _VariantOrder.from_input(source), same_source=source.snpobj is self._fitted_snpobj,
                 )
                 fit_shape = self._fitted_allele_shape
-                shape = source.snpobj.genotypes.shape[2:]
+                shape = source.allele_shape
                 if fit_shape is None:
                     if self._cached_input is None or source.snpobj is not self._cached_input.snpobj:
                         raise ValueError("Refit the PCA model to verify the projection genotype scale.")
@@ -1230,7 +1254,7 @@ class PCA:
         self.X_new_ = self.pca.fit_transform(matrix)
         self._fitted_variant_order = order
         self._fitted_snpobj = source.snpobj
-        self._fitted_allele_shape = source.snpobj.genotypes.shape[2:]
+        self._fitted_allele_shape = source.allele_shape
         self._cache_input(matrix, source)
 
         # Update attributes based on the fitted model

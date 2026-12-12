@@ -74,9 +74,8 @@ class BEDWriter:
         """
         log.info(f"Writing .bed file: {self.__filename}")
 
-        gt_arr = np.asarray(self.__snpobj.genotypes)
         hardcalls = plink_hardcalls(
-            gt_arr,
+            self.__snpobj._masked_hard_calls(),
             ploidy=self.__snpobj.calldata_ploidy,
             rename_missing_values=rename_missing_values,
             before=before,

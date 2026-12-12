@@ -6,6 +6,7 @@ from typing import Optional, Sequence, Union
 
 import numpy as np
 
+from snputils._utils.genotypes import _signed_alleles
 from snputils.snp.genobj import SNPObject
 
 log = logging.getLogger(__name__)
@@ -64,6 +65,17 @@ def _vcf_allele_index(value: object, field: str = "GT") -> int:
 def _encode_vcf_genotypes(
     genotypes: np.ndarray, before: Union[int, float, str], replacement: Optional[int],
 ) -> np.ndarray:
+    if np.ma.is_masked(genotypes):
+        # Validate only observed alleles. A mask has no dependency on the caller's marker.
+        mask = np.ma.getmaskarray(genotypes)
+        observed = _encode_vcf_genotypes(genotypes.data[~mask], before, replacement)
+        code = -1 if replacement is None else replacement
+        if code < 0 and observed.dtype == np.uint64:
+            observed = _signed_alleles(observed)
+        encoded = np.full(genotypes.shape, code, dtype=np.result_type(observed.dtype, np.min_scalar_type(code)))
+        encoded[~mask] = observed
+        return encoded
+    genotypes = np.asarray(genotypes)
     if not genotypes.dtype.isnative and genotypes.dtype.kind in "biuf":
         genotypes = genotypes.astype(genotypes.dtype.newbyteorder("="))
 
@@ -116,10 +128,7 @@ def _encode_vcf_genotypes(
         if before == replacement or not np.any(missing):
             return genotypes
         if replacement < 0 and genotypes.dtype == np.uint64:
-            max_allele = int(genotypes.max(initial=0, where=~missing))
-            if max_allele > np.iinfo(np.int64).max:
-                raise ValueError(f"VCF GT allele index {max_allele} is out of range for a signed 64-bit integer.")
-            encoded = genotypes.astype(np.int64)
+            encoded = _signed_alleles(genotypes, where=~missing)
             encoded[missing] = replacement
             return encoded
         out_dtype = np.result_type(genotypes.dtype, np.int16 if replacement < 0 else np.min_scalar_type(replacement))
@@ -138,6 +147,29 @@ def _encode_vcf_genotypes(
     np.frompyfunc(_vcf_allele_index, 1, 1)(indices, where=np.logical_not(missing), out=indices)
     indices[missing] = replacement
     return np.asarray(indices, dtype=np.int64)
+
+
+def _validate_haploid_padding(second: np.ndarray, before: Union[int, float, str]) -> None:
+    """Validate only visible values in the unused second allele slot."""
+    if np.ma.isMaskedArray(second):
+        second = second.compressed()
+    if not second.size:
+        return
+    marker = _decode_vcf_bytes(before)
+    if second.dtype.kind in "biuf":
+        missing = np.isnan(second) | (second == -1) | (second == -9)
+        if isinstance(marker, (int, float, np.integer, np.floating)) and np.isfinite(marker):
+            missing |= second == marker
+    else:
+        if second.dtype.kind == "S":
+            second = np.char.decode(second, "ascii")
+        elif second.dtype.kind == "O":
+            second = np.frompyfunc(_decode_vcf_bytes, 1, 1)(second)
+        missing = (second == ".") | (second == marker)
+        if second.dtype.kind == "O":
+            missing |= (second != second) | (second == -1) | (second == -9)
+    if not np.all(missing):
+        raise ValueError("A called genotype is incompatible with its recorded ploidy.")
 
 
 def _vcf_alt_text(alt: object) -> str:
@@ -264,7 +296,7 @@ class VCFWriter:
         """
         replacement = _vcf_allele_index(after, "after") if rename_missing_values else None
         data = copy(self.__snpobj)
-        genotypes = np.asarray(data.genotypes)
+        genotypes = np.asanyarray(data._masked_hard_calls())
         if data.n_samples:
             ploidy = None if data.calldata_ploidy is None else np.asarray(data.calldata_ploidy)
             if genotypes.ndim == 2 and ploidy is not None:
@@ -272,40 +304,27 @@ class VCFWriter:
                     raise ValueError("VCFWriter requires matching haploid or diploid ploidy.")
                 if not np.all(ploidy == 1):
                     raise ValueError("VCFWriter requires diploid genotype arrays with shape (n_variants, n_samples, 2).")
-                encoded_1d = _encode_vcf_genotypes(genotypes, before, replacement)
-                signed_dtype = np.promote_types(encoded_1d.dtype, np.int8)
-                padded = np.full(genotypes.shape + (2,), -2, dtype=signed_dtype)
+                encoded_1d = _signed_alleles(_encode_vcf_genotypes(genotypes, before, replacement))
+                padded = np.full(genotypes.shape + (2,), -2, dtype=encoded_1d.dtype)
                 padded[..., 0] = encoded_1d
                 data.genotypes = padded
             else:
                 if genotypes.ndim != 3 or genotypes.shape[2] != 2:
                     raise ValueError("VCFWriter requires diploid genotype arrays with shape (n_variants, n_samples, 2).")
+                haploid = None
                 if ploidy is not None:
                     if ploidy.shape != genotypes.shape[:2] or np.any((ploidy < 1) | (ploidy > 2)):
                         raise ValueError("VCFWriter requires matching haploid or diploid ploidy.")
-                    haploid = ploidy == 1
-                    if np.any(haploid):
-                        second_raw = genotypes[..., 1]
-                        if isinstance(before, (float, np.floating)) and np.isnan(before):
-                            second_missing = np.not_equal(second_raw, second_raw)
-                        elif np.issubdtype(second_raw.dtype, np.number) and isinstance(before, (int, float, np.integer, np.floating)) and float(before) < 0:
-                            second_missing = (second_raw < 0) | (~np.isfinite(second_raw) if second_raw.dtype.kind == "f" else False)
-                        else:
-                            decoded_before = _decode_vcf_bytes(before)
-                            second_check = np.char.decode(second_raw, "ascii") if second_raw.dtype.kind == "S" else (
-                                np.frompyfunc(_decode_vcf_bytes, 1, 1)(second_raw) if second_raw.dtype == object else second_raw
-                            )
-                            second_missing = (second_check == decoded_before) | (second_check == ".")
-                        if np.any(haploid & ~second_missing):
-                            raise ValueError("A called genotype is incompatible with its recorded ploidy.")
-                        if replacement is None and genotypes.dtype.kind == "i" and np.any(haploid & (second_raw < 0)):
-                            genotypes = genotypes.copy()
-                            genotypes[..., 1][haploid] = 0
+                    if np.any(ploidy == 1):
+                        haploid = ploidy == 1
+                        _validate_haploid_padding(genotypes[..., 1][haploid], before)
+                        # Padding is structural. Keep it out of missing-marker conversion.
+                        genotypes = genotypes.copy()
+                        genotypes[..., 1][haploid] = 0
                 encoded = _encode_vcf_genotypes(genotypes, before, replacement)
-                if ploidy is not None and np.any(ploidy == 1):
-                    signed_dtype = np.promote_types(encoded.dtype, np.int8)
-                    encoded = np.array(encoded, dtype=signed_dtype, copy=True)
-                    encoded[..., 1][ploidy == 1] = -2
+                if haploid is not None:
+                    encoded = _signed_alleles(encoded)
+                    encoded[..., 1][haploid] = -2
                 data.genotypes = encoded
             _validate_vcf_allele_bounds(data)
         elif genotypes.ndim not in (2, 3):

@@ -228,6 +228,41 @@ def test_vcf_writer_encodes_custom_missing_marker(tmp_path, alleles, before, aft
     np.testing.assert_array_equal(snpobj.genotypes, original)
 
 
+@pytest.mark.parametrize("rename", [False, True])
+@pytest.mark.parametrize("gt", [
+    np.array([[1]], dtype=np.uint64),
+    np.array([[[1, 9]]], dtype=np.uint64),
+    np.array([[[1., -1.]]]),
+    np.array([[[1., np.nan]]]),
+    np.ma.array([[[b"1", b"\xff"]]], mask=[[[False, True]]]),
+    np.ma.array([[[1, b"\xff"]]], dtype=object, mask=[[[False, True]]]),
+])
+def test_vcf_haploid_padding_is_independent_of_missing_renaming(tmp_path, gt, rename):
+    obj = _single_sample_snpobj([1, 0])
+    obj.genotypes = gt.copy()
+    obj.calldata_ploidy = np.array([[1]])
+    path = tmp_path / "haploid.vcf"
+    VCFWriter(obj, path).write(rename_missing_values=rename, before=9 if gt.dtype.kind == "u" else -1)
+    assert path.read_text().splitlines()[-1].split("\t")[-1] == "1"
+    np.testing.assert_array_equal(np.ma.getdata(obj.genotypes), np.ma.getdata(gt))
+    np.testing.assert_array_equal(np.ma.getmaskarray(obj.genotypes), np.ma.getmaskarray(gt))
+
+
+@pytest.mark.parametrize("second", [0., 1., np.inf, -np.inf])
+def test_vcf_haploid_rejects_non_padding_second_allele(tmp_path, second):
+    obj = _single_sample_snpobj([1., second])
+    obj.calldata_ploidy = np.array([[1]])
+    with pytest.raises(ValueError, match="ploidy|allele indexes"):
+        VCFWriter(obj, tmp_path / "invalid.vcf").write(rename_missing_values=False)
+
+
+def test_vcf_haploid_rejects_uint64_overflow(tmp_path):
+    obj = _single_sample_snpobj(np.uint64(2**63))
+    obj.calldata_ploidy = np.array([[1]])
+    with pytest.raises(ValueError, match="out of range"):
+        VCFWriter(obj, tmp_path / "overflow.vcf").write()
+
+
 def test_vcf_writer_rejects_uint64_allele_overflow_when_replacing_missing(tmp_path):
     path = tmp_path / "overflow.vcf"
     snpobj = _single_sample_snpobj(np.array([99, np.iinfo(np.uint64).max], dtype=np.uint64))

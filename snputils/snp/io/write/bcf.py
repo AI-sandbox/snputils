@@ -10,8 +10,9 @@ from typing import Optional, Sequence, Union
 
 import numpy as np
 
+from snputils._utils.genotypes import _probabilities_and_exclusions
 from snputils.snp.genobj import SNPObject
-from snputils.snp.io.write._genotype_encoding import validate_hardcall_ploidy
+from snputils.snp.io.write._genotype_encoding import _writer_genotypes, validate_hardcall_ploidy
 
 try:
     from snputils.snp.io.write import _bcf as _native_bcf
@@ -169,15 +170,6 @@ def _normalise_qual_bits(values: Optional[Sequence[object]], n_variants: int) ->
     return np.ascontiguousarray(bits, dtype=np.uint32)
 
 
-def _missing_mask(values: np.ndarray, before: Union[int, float, str]) -> np.ndarray:
-    if np.issubdtype(values.dtype, np.number):
-        if isinstance(before, (float, np.floating)) and np.isnan(before):
-            return np.isnan(values)
-        if isinstance(before, (int, np.integer, float, np.floating)) and float(before) < 0:
-            return values < 0
-    return values == before
-
-
 def _normalise_genotypes(
     genotypes: Optional[np.ndarray],
     *,
@@ -188,39 +180,36 @@ def _normalise_genotypes(
     if genotypes is None:
         return None, 0, 0, 1
 
-    arr = np.asarray(genotypes)
+    arr = _writer_genotypes(
+        genotypes, rename_missing_values=rename_missing_values, before=before, missing_value=-1,
+    )
     if arr.ndim not in (2, 3):
         raise ValueError("BCFWriter requires `genotypes` to be a 2D hard-call or 3D allele array.")
 
-    if arr.dtype.kind in "iu":
-        gt = arr.astype(np.int16, copy=False)
-        missing = _missing_mask(gt, before) if rename_missing_values else gt < 0
-    elif arr.dtype.kind == "f":
-        gt_float = arr.astype(np.float64, copy=False)
-        missing = np.isnan(gt_float)
-        if rename_missing_values:
-            missing |= _missing_mask(gt_float, before)
-        nonmissing = ~missing
-        if np.any(nonmissing & (gt_float != np.floor(gt_float))):
-            raise ValueError("BCF genotypes must contain integer allele or dosage values.")
-        gt = np.zeros(arr.shape, dtype=np.int16)
-        gt[nonmissing] = gt_float[nonmissing].astype(np.int16)
-    else:
-        text = arr.astype(str)
-        missing = np.isin(np.char.lower(np.char.strip(text)), ["", ".", "nan", "none"])
-        if rename_missing_values:
-            missing |= text == str(before)
-        gt = np.zeros(arr.shape, dtype=np.int16)
-        if np.any(~missing):
-            gt[~missing] = text[~missing].astype(np.int16)
+    if arr.dtype.kind not in "biuf":
+        text = np.char.strip(arr.astype(str))
+        missing = np.isin(np.char.lower(text), ["", ".", "nan", "none"])
+        arr = np.where(missing, "-1", text).astype(np.float64)
 
+    missing = arr < 0
+    if arr.dtype.kind == "f":
+        missing |= np.isnan(arr)
+        if np.any(np.isinf(arr)) or np.any(~missing & (arr != np.floor(arr))):
+            raise ValueError("BCF genotypes must contain integer allele or dosage values.")
+
+    # Check the original values before narrowing to the native writer's buffer.
+    limit = 2 if arr.ndim == 2 else np.iinfo(np.int16).max
+    if np.any((arr > limit) & ~missing):
+        if arr.ndim == 2:
+            raise ValueError("2D BCF genotypes must contain hard-call dosages 0, 1, 2, or missing values.")
+        raise ValueError("BCF genotype allele index exceeds the int16 writer range.")
     if np.any(missing):
-        gt = gt.copy()
-        gt[missing] = -1
+        gt = np.full(arr.shape, -1, dtype=np.int16)
+        np.copyto(gt, arr, where=~missing, casting="unsafe")
+    else:
+        gt = arr.astype(np.int16, copy=False)
 
     if arr.ndim == 2:
-        if np.any((gt >= 0) & ((gt < 0) | (gt > 2))):
-            raise ValueError("2D BCF genotypes must contain hard-call dosages 0, 1, 2, or missing values.")
         if ploidy is not None:
             validate_hardcall_ploidy(gt, ploidy)
             haploid = ploidy == 1
@@ -236,8 +225,6 @@ def _normalise_genotypes(
     gt_width = gt.shape[2]
     if gt_width not in (1, 2):
         raise ValueError("BCFWriter supports haploid or diploid GT fields.")
-    if np.any(gt < -1):
-        raise ValueError("BCF genotype allele values must be >= 0 or missing.")
     if ploidy is not None and gt_width == 2:
         if ploidy.shape != gt.shape[:2] or np.any((ploidy < 1) | (ploidy > 2)):
             raise ValueError("BCFWriter requires matching haploid or diploid ploidy.")
@@ -259,16 +246,16 @@ def _normalise_genotypes(
     return np.ascontiguousarray(gt, dtype=np.int16), 3, gt_width, gt_type_size
 
 
-def _normalise_gp(calldata_gp: Optional[np.ndarray], n_variants: int) -> Optional[np.ndarray]:
-    if calldata_gp is None:
+def _normalise_gp(data: SNPObject, n_variants: int) -> Optional[np.ndarray]:
+    if data.calldata_gp is None:
         return None
-    gp = np.asarray(calldata_gp, dtype=np.float32)
-    if gp.ndim != 3:
-        raise ValueError("BCF FORMAT/GP must have shape (n_variants, n_samples, n_probabilities).")
-    if gp.shape[0] != n_variants:
-        raise ValueError(f"calldata_gp length ({gp.shape[0]}) must match number of variants ({n_variants}).")
+    gp, _ = _probabilities_and_exclusions(
+        data.calldata_gp, np.float32, genotypes=data.genotypes, ploidy=data.calldata_ploidy,
+    )
     if gp.shape[2] < 1:
         raise ValueError("BCF FORMAT/GP must contain at least one probability per sample.")
+    if gp.shape[0] != n_variants:
+        raise ValueError(f"calldata_gp length ({gp.shape[0]}) must match number of variants ({n_variants}).")
     return np.ascontiguousarray(gp, dtype=np.float32)
 
 
@@ -515,8 +502,8 @@ def _build_header(
             f'##INFO=<ID={info_id},Number={meta.number},Type={meta.type},'
             f'Description="Written by snputils",IDX={meta.idx}>'
         )
-    for contig in contigs:
-        lines.append(f"##contig=<ID={_escape_header_value(contig)}>")
+    for idx, contig in enumerate(contigs):
+        lines.append(f"##contig=<ID={_escape_header_value(contig)},IDX={idx}>")
 
     cols = ["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO"]
     if len(samples) > 0 and (has_gt or has_gp):
@@ -707,12 +694,12 @@ class BCFWriter:
         variants_pos = _normalise_positions(data.variants_pos, n_variants)
         qual_bits = _normalise_qual_bits(data.variants_qual, n_variants)
         genotypes, gt_mode, gt_width, gt_type_size = _normalise_genotypes(
-            data.genotypes,
+            data._masked_hard_calls(),
             rename_missing_values=rename_missing_values,
             before=before,
             ploidy=data.calldata_ploidy,
         )
-        gp = _normalise_gp(data.calldata_gp, n_variants)
+        gp = _normalise_gp(data, n_variants)
 
         n_samples = _infer_sample_count(genotypes, gp, data.samples)
         if n_samples > 0 and genotypes is None and gp is None:

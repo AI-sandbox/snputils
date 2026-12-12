@@ -260,3 +260,34 @@ def test_dosage_ploidy_uses_each_variants_observed_probability_width():
     freq, counts = converted.allele_freq(return_counts=True)
     np.testing.assert_array_equal(freq, [1, 1])
     np.testing.assert_array_equal(counts, [2, 4])
+
+
+@pytest.mark.parametrize("phased", [False, True])
+@pytest.mark.parametrize("bit_depth", [8, 16])
+@pytest.mark.parametrize("with_missing", [False, True])
+def test_bgen_hardcall_probabilities_and_dosages_are_exact(tmp_path, phased, bit_depth, with_missing):
+    # 12 samples exercise both the AVX2 fast path (when complete) and the scalar path.
+    raw = np.tile([[[0, 0], [0, 1], [1, 0], [1, 1]]], (1, 3, 1)).astype(np.int8)
+    expected = np.tile([0.0, 1.0, 1.0, 2.0], 3).astype(np.float32)
+    if with_missing:
+        raw[0, -1] = -1
+        expected[-1] = np.nan
+    obj = SNPObject(
+        genotypes=raw,
+        samples=np.array([f"s{i}" for i in range(raw.shape[1])]),
+        variants_chrom=np.array(["1"]),
+        variants_pos=np.array([10]),
+        variants_id=np.array(["rs1"]),
+        variants_ref=np.array(["A"]),
+        variants_alt=np.array(["G"]),
+    )
+    path = tmp_path / "exact.bgen"
+    BGENWriter(obj, path).write(phased=phased, bit_depth=bit_depth)
+
+    dos = BGENReader(path).read(genotype_mode="dosage").genotypes[0]
+    np.testing.assert_array_equal(dos, expected)
+    gp_obj = BGENReader(path).read(fields=["GP"])
+    np.testing.assert_array_equal(gp_obj.dosage()[0], expected)
+    probs = gp_obj.calldata_gp[0]
+    finite = probs[np.isfinite(probs)]
+    assert np.all((finite == 0.0) | (finite == 1.0))

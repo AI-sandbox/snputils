@@ -384,3 +384,33 @@ def test_flare_writer_parallel_bgzf_zst_big_endian_float32_qual_and_nan(tmp_path
     with pytest.raises(ValueError, match="NaN"):
         FLAREWriter(bad_lai, nan_path, snpobj=snp_1).write()
     assert not nan_path.exists()
+
+
+def test_flare_writer_preserves_masked_genotypes_and_ancestry(tmp_path):
+    snps = _make_snpobj()
+    snps.genotypes = np.ma.array(snps.genotypes, mask=False)
+    snps.genotypes.mask[0, 0, 1] = True
+    lai = np.ma.array([[0, 1, 2, 2], [1, 1, 0, 2]], mask=False, dtype=np.uint8)
+    lai.mask[1, 3] = True
+    obj = LocalAncestryObject(haplotypes=["S1.0", "S1.1", "S2.0", "S2.1"], lai=lai)
+    path = tmp_path / "masked.anc.vcf"
+    FLAREWriter(obj, path, snpobj=snps).write()
+    assert "0|.:0:1" in path.read_text()
+    loaded = read_lai(path)
+    np.testing.assert_array_equal(loaded.lai, lai.astype(np.int16).filled(-1))
+    assert "-1" not in loaded.ancestry_map
+
+
+def test_flare_writer_excludes_gp_masks_but_keeps_ancestry(tmp_path):
+    snps = _make_snpobj()
+    gp = np.ma.array(np.eye(3)[snps.genotypes.sum(axis=2)], mask=False)
+    gp.mask[0, 1, 2] = True
+    gp[0, 0] = np.nan
+    snps.calldata_gp = gp
+    obj = LocalAncestryObject(
+        haplotypes=["S1.0", "S1.1", "S2.0", "S2.1"], lai=np.array([[0, 1, 2, 2], [1, 1, 0, 2]])
+    )
+    path = tmp_path / "masked_gp.anc.vcf"
+    FLAREWriter(obj, path, snpobj=snps).write()
+    rows = [line.split("\t")[9:] for line in path.read_text().splitlines() if not line.startswith("#")]
+    assert rows == [["0|1:0:1", ".|.:2:2"], ["0|0:1:1", "0|1:0:2"]]

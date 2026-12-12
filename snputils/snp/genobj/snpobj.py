@@ -13,7 +13,11 @@ from scipy.stats import chi2, fisher_exact, mode
 
 from snputils._utils.allele_freq import aggregate_pop_allele_freq
 from snputils._utils.ancestry import known_lai_values, snp_indices_by_chromosome
-from snputils._utils.genotypes import sum_diploid_genotypes, validate_biallelic_hard_calls
+from snputils._utils.genotypes import (
+    _genotype_exclusions, _genotypes_with_gp_mask, _genotypes_with_missing, _mask_calls,
+    _numeric_genotypes, _probabilities_and_exclusions, _signed_alleles,
+    _validate_probability_shape, sum_diploid_genotypes, validate_biallelic_hard_calls,
+)
 from snputils._utils.printing import array_shape, format_repr
 
 if TYPE_CHECKING:
@@ -125,29 +129,34 @@ def _concatenate_optional_arrays(
     if left is None and right is None:
         return None
 
-    left_array = None if left is None else np.asarray(left)
-    right_array = None if right is None else np.asarray(right)
-    template = left_array if left_array is not None else right_array
-
-    if np.isnan(missing_value):
-        dtype = np.result_type(template.dtype, np.float32)
-    elif template.dtype.kind in "ub":
-        dtype = np.result_type(template.dtype, np.int8)
-    else:
-        dtype = template.dtype
-
-    if left_array is None:
-        left_array = np.full(left_missing_shape, missing_value, dtype=dtype)
-        right_array = right_array.astype(dtype, copy=False)
-    elif right_array is None:
-        left_array = left_array.astype(dtype, copy=False)
-        right_array = np.full(right_missing_shape, missing_value, dtype=dtype)
+    left_array = None if left is None else np.asanyarray(left)
+    right_array = None if right is None else np.asanyarray(right)
+    if left_array is None or right_array is None:
+        present = left_array if left_array is not None else right_array
+        if np.isnan(missing_value):
+            present = present.astype(np.result_type(present.dtype, np.float32), copy=False)
+        elif missing_value < 0 and present.dtype.kind in "ub":
+            present = _signed_alleles(present)
+        if left_array is None:
+            left_array = np.full(left_missing_shape, missing_value, dtype=present.dtype)
+            right_array = present
+        else:
+            left_array = present
+            right_array = np.full(right_missing_shape, missing_value, dtype=present.dtype)
+    elif {left_array.dtype.kind, right_array.dtype.kind} == {"i", "u"}:
+        # NumPy otherwise promotes signed integers mixed with uint64 to float64.
+        if left_array.dtype.kind == "u" and left_array.dtype.itemsize == 8:
+            left_array = _signed_alleles(left_array)
+        if right_array.dtype.kind == "u" and right_array.dtype.itemsize == 8:
+            right_array = _signed_alleles(right_array)
 
     if left_array.ndim != right_array.ndim:
         raise ValueError(f"Cannot concatenate SNPObjects: `{name}` dimensions differ.")
     for dimension in range(left_array.ndim):
         if dimension != axis and left_array.shape[dimension] != right_array.shape[dimension]:
             raise ValueError(f"Cannot concatenate SNPObjects: incompatible `{name}` shapes.")
+    if np.ma.isMaskedArray(left_array) or np.ma.isMaskedArray(right_array):
+        return np.ma.concatenate([left_array, right_array], axis=axis)
     return np.concatenate([left_array, right_array], axis=axis)
 
 
@@ -974,16 +983,23 @@ class SNPObject:
             mask[idx] = value in non_diploid_names
         return mask if np.any(mask) else None
 
-    def _hardcall_dosage_and_ploidy(self) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    def _masked_hard_calls(self):
+        """Return stored GT with any explicit GP exclusions applied."""
+        return _genotypes_with_gp_mask(self.genotypes, self.calldata_gp)
+
+    def _hardcall_dosage_and_ploidy(
+        self, rows: slice = slice(None), *, calls: Optional[np.ndarray] = None
+    ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
         if self.genotypes is None:
             raise ValueError("SNPObject requires either `calldata_gp` or `genotypes` to compute dosage.")
-        gt = np.asarray(self.genotypes)
+        gt = _numeric_genotypes(self.genotypes[rows] if calls is None else calls)
         if gt.ndim not in (2, 3):
             raise ValueError("`genotypes` must be a 2D dosage or 3D allele-call array.")
         validate_biallelic_hard_calls(
-            gt if gt.ndim == 3 else np.empty(0, dtype=np.int8), alternate_alleles=self.variants_alt
+            gt if gt.ndim == 3 else np.empty(0, dtype=np.int8),
+            alternate_alleles=None if self.variants_alt is None else self.variants_alt[rows],
         )
-        ploidy = self.calldata_ploidy
+        ploidy = None if self.calldata_ploidy is None else self.calldata_ploidy[rows]
         if gt.ndim == 2:
             dosage = gt.astype(np.float32, copy=True)
         else:
@@ -1014,9 +1030,13 @@ class SNPObject:
 
         If ``calldata_gp`` is present, this converts BGEN-style genotype
         probabilities to expected alternate-allele dosage. For now this supports
-        biallelic variants, which are the common GWAS case. If genotype calls are
-        present instead, 3D biallelic calls are summed across the allele axis and
-        2D calls are returned as floating-point dosages. Multiallelic hard calls are
+        biallelic variants, which are the common GWAS case. Where probabilities
+        are entirely missing for a sample and variant, stored genotypes supply
+        the dosage and ploidy. Explicit masks on required alleles or probability
+        entries exclude that observation from both sources. Unmasked all-NaN
+        probability rows can still use the stored genotype.
+        3D biallelic calls are summed across the allele axis and 2D calls are
+        returned as floating-point dosages. Multiallelic hard calls are
         rejected because a single dosage value cannot identify the counted ALT allele.
 
         Args:
@@ -1030,7 +1050,7 @@ class SNPObject:
             raise ValueError("allele must be REF, ALT, 0, or 1.")
         reference = selector in ("REF", 0)
         if self.calldata_gp is not None:
-            dosage, ploidy = self._bgen_alt_dosage(with_ploidy=reference)
+            dosage, ploidy, _ = self._bgen_alt_dosage(with_ploidy=reference)
         else:
             dosage, ploidy = self._hardcall_dosage_and_ploidy()
 
@@ -1042,9 +1062,11 @@ class SNPObject:
         """
         Store expected dosages in ``genotypes``.
 
-        This is useful for dosage-based analyses, such as GWAS, after reading a
-        BGEN file where probabilities are stored in ``calldata_gp``. The original
-        probability array is preserved.
+        The original probability array is preserved. When both hard calls
+        and probabilities are present, this replaces observed hard calls with
+        expected dosages wherever probabilities are available. Consequently,
+        ``obj.to_dosage().allele_freq()`` can differ from ``obj.allele_freq()``.
+        Fractional dosages are unsuitable for methods requiring hard calls.
 
         Args:
             inplace: If True, modifies ``self`` and returns None. If False,
@@ -1056,10 +1078,14 @@ class SNPObject:
             target.genotypes = dosage
             target.calldata_ploidy = ploidy
         else:
-            target.genotypes, target.calldata_ploidy = self._bgen_alt_dosage(with_ploidy=True)
+            dosage, target.calldata_ploidy, excluded = self._bgen_alt_dosage(with_ploidy=True)
+            target.genotypes = np.ma.array(dosage, mask=excluded.copy()) if excluded is not None else dosage
         return None if inplace else target
 
-    def _bgen_alt_dosage(self, *, with_ploidy: bool) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    def _bgen_alt_dosage(
+        self, *, with_ploidy: bool
+    ) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+        """Return ALT dosage, optional ploidy and explicit exclusions from either source."""
         if self.calldata_gp is None:
             raise ValueError("Genotype probability data `calldata_gp` is None.")
 
@@ -1073,9 +1099,9 @@ class SNPObject:
                     f"variant {first} has ALT={alt[first]!r}."
                 )
 
-        gp = np.asarray(self.calldata_gp, dtype=np.float32)
-        if gp.ndim != 3:
-            raise ValueError("`calldata_gp` must have shape (n_snps, n_samples, n_probabilities).")
+        gp, excluded = _probabilities_and_exclusions(
+            self.calldata_gp, np.float32, genotypes=self.genotypes, ploidy=self.calldata_ploidy,
+        )
 
         n_snps, n_samples, n_probabilities = gp.shape
         dosage = np.empty((n_snps, n_samples), dtype=np.float32)
@@ -1147,16 +1173,31 @@ class SNPObject:
                     )
                 if np.any(phased):
                     block_dosage[phased] = np.nansum(block[phased, :, 1::2], axis=2, dtype=np.float32)
-            block_dosage[widths == 0] = np.nan
+            missing = widths == 0
+            block_dosage[missing] = np.nan
+            # Merge and concat pad absent probabilities with NaNs. Keep the
+            # genotype and its copy count together for those calls only.
+            blocked = None if excluded is None else excluded[start:stop]
+            absent = missing if blocked is None else missing & ~blocked
+            if self.genotypes is not None and np.any(absent):
+                rows = slice(start, stop)
+                fallback, _ = self._hardcall_dosage_and_ploidy(
+                    rows, calls=_mask_calls(self.genotypes[rows], blocked),
+                )
+                np.copyto(block_dosage, fallback, where=absent & np.isfinite(fallback) & (fallback >= 0))
             dosage[start:stop] = block_dosage
             if with_ploidy:
                 copies = np.where(phased[:, None], widths // 2, widths - 1)
-                copies[widths == 0] = 2
+                # Preserve recorded ploidy even when every missing call is excluded.
+                if self.calldata_ploidy is None:
+                    copies[missing] = 2
+                else:
+                    copies[missing] = self.calldata_ploidy[start:stop][missing]
                 if np.any(copies != 2):
                     if ploidy is None:
                         ploidy = np.full(dosage.shape, 2, dtype=np.uint8)
                     ploidy[start:stop] = copies
-        return dosage, ploidy
+        return dosage, ploidy, excluded
 
     @staticmethod
     def _bgen_biallelic_rows_look_phased(probabilities: np.ndarray, widths: np.ndarray) -> bool:
@@ -1167,6 +1208,63 @@ class SNPObject:
         pairs = probabilities[:, :width].reshape(len(widths), width // 2, 2)
         present = np.arange(0, width, 2) < widths[:, None]
         return np.allclose(pairs.sum(axis=2)[present], 1.0, atol=1e-4, rtol=0)
+
+    def _with_probability_calls(self, *, count_partial: bool = False) -> SNPObject:
+        """Resolve GT padding for analyses without changing stored calls or inferring phase."""
+        if self.calldata_gp is None:
+            return self
+        if self.genotypes is None:
+            dosage, ploidy, _ = self._bgen_alt_dosage(with_ploidy=True)
+        else:
+            calls = self._masked_hard_calls()
+            gt = _numeric_genotypes(calls)
+            _validate_probability_shape(self.calldata_gp, gt)
+            if not gt.shape[0]:
+                return self
+            # Use GP only for absent calls. An explicit mask is an exclusion,
+            # and an observed hard call takes precedence over imputed dosage.
+            absent = (gt < 0) | np.isnan(gt)
+            if gt.ndim == 3:
+                absent = absent.all(axis=2)
+            excluded = _genotype_exclusions(calls, self.calldata_ploidy)
+            if excluded is not None:
+                absent &= ~excluded
+            if absent.any():
+                first = self.calldata_gp[..., 0]
+                if first.dtype.kind in "SUO":
+                    first = first.astype(np.float32)
+                absent &= np.ma.filled(np.isfinite(first), False)
+            if not absent.any():
+                if calls is self.genotypes and calls.dtype.kind in "biuf":
+                    return self
+                view = copy.copy(self)
+                view.genotypes = calls if calls.dtype.kind in "biuf" else gt
+                view.calldata_gp = None
+                return view
+            dosage, ploidy = self._hardcall_dosage_and_ploidy(calls=gt)
+            probabilities = copy.copy(self)
+            probabilities.genotypes = None
+            probabilities.calldata_ploidy = None
+            gp_dosage, gp_ploidy, _ = probabilities._bgen_alt_dosage(with_ploidy=True)
+            np.copyto(dosage, gp_dosage, where=absent)
+            if ploidy is not None or gp_ploidy is not None:
+                ploidy = np.where(absent, 2 if gp_ploidy is None else gp_ploidy,
+                                  2 if ploidy is None else ploidy)
+
+            # Frequency estimates count each observed allele, even when its
+            # partner is missing. Call rates still require complete genotypes.
+            if count_partial and gt.ndim == 3:
+                observed = np.isfinite(gt) & (gt >= 0)
+                partial = observed[..., 0] ^ observed[..., 1]
+                if partial.any():
+                    dosage[partial] = gt[observed & partial[..., None]]
+                    ploidy = np.where(partial, 1, 2 if ploidy is None else ploidy)
+
+        view = copy.copy(self)
+        view.genotypes = dosage
+        view.calldata_ploidy = ploidy
+        view.calldata_gp = None
+        return view
 
     def allele_freq(
         self,
@@ -1179,6 +1277,10 @@ class SNPObject:
     ) -> Any:
         """
         Compute per-SNP alternate allele frequencies from `genotypes`.
+        For unstratified and population frequencies, observed hard calls
+        take precedence. Probabilities supply dosages for absent calls.
+        Explicit masks exclude observations from fallback in either direction.
+        Ancestry masking requires phased calls.
 
         Args:
             sample_labels (sequence, optional):
@@ -1200,10 +1302,11 @@ class SNPObject:
             Frequencies as a NumPy array (or DataFrame if `as_dataframe=True`).
             If `return_counts=True`, returns `(freq, counts)`.
         """
-        if self.genotypes is None:
+        source = self if ancestry is not None else self._with_probability_calls(count_partial=True)
+        if source.genotypes is None:
             raise ValueError("Genotype data `genotypes` is None.")
 
-        gt = np.asanyarray(self.genotypes)
+        gt = np.asanyarray(source._masked_hard_calls() if ancestry is not None else source.genotypes)
         if gt.ndim not in (2, 3):
             raise ValueError("'genotypes' must be 2D or 3D array")
 
@@ -1240,7 +1343,7 @@ class SNPObject:
         afs, counts, pops = aggregate_pop_allele_freq(
             genotypes=gt,
             sample_labels=labels,
-            calldata_ploidy=self.calldata_ploidy,
+            calldata_ploidy=source.calldata_ploidy,
             alternate_alleles=self.variants_alt,
             ancestry=ancestry,
             calldata_lai=calldata_lai,
@@ -1289,11 +1392,14 @@ class SNPObject:
         pops = np.unique(labels)
         return pd.DataFrame(values, columns=pops)
 
-    def _called_genotype_mask(self) -> np.ndarray:
-        if self.genotypes is None:
-            raise ValueError("Genotype data `genotypes` is None.")
-
-        gt = np.asarray(self.genotypes)
+    def _called_genotype_mask(self, gt: Optional[np.ndarray] = None) -> np.ndarray:
+        if gt is None:
+            source = self._with_probability_calls()
+            if source is not self:
+                return source._called_genotype_mask()
+            if self.genotypes is None:
+                raise ValueError("Genotype data `genotypes` is None.")
+            gt = _genotypes_with_missing(self.genotypes)
         if gt.ndim not in (2, 3):
             raise ValueError("'genotypes' must be a 2D or 3D array.")
 
@@ -1315,20 +1421,6 @@ class SNPObject:
         if self.calldata_ploidy is not None:
             return called_entries & (self.calldata_ploidy > 0)
         return called_entries
-
-    def _called_mask_for_samples(
-        self,
-        sample_indexes: np.ndarray,
-        *,
-        context: str,
-    ) -> np.ndarray:
-        sample_indexes = np.asarray(sample_indexes, dtype=int)
-        if self.calldata_gp is not None:
-            dosages = self._diploid_dosages(samples=sample_indexes, context=context)
-            return np.isfinite(dosages)
-
-        called = self._called_genotype_mask()
-        return called[:, sample_indexes]
 
     def _sample_subset_indices(
         self,
@@ -2122,7 +2214,7 @@ class SNPObject:
             raise ValueError("Genotype data `genotypes` is None.")
 
         sample_indexes = self._sample_subset_indices(samples)
-        gt = np.asarray(self.genotypes)
+        gt = _genotypes_with_missing(self._masked_hard_calls())
         if gt.ndim not in (2, 3):
             raise ValueError("'genotypes' must be a 2D or 3D array.")
         ploidy_sub = None if self.calldata_ploidy is None else self.calldata_ploidy[:, sample_indexes]
@@ -2186,13 +2278,10 @@ class SNPObject:
         context: str = "Diploid dosage calculation",
     ) -> np.ndarray:
         sample_indexes = self._sample_subset_indices(samples)
-        ploidy_sub = None if self.calldata_ploidy is None else self.calldata_ploidy[:, sample_indexes]
-
         if self.calldata_gp is not None:
-            dosage = np.asarray(self.dosage(), dtype=float)
-            if dosage.ndim != 2:
-                raise ValueError("Expected dosage data with shape (n_snps, n_samples).")
-            subset = dosage[:, sample_indexes]
+            dosage, ploidy, _ = self._bgen_alt_dosage(with_ploidy=True)
+            ploidy_sub = None if ploidy is None else ploidy[:, sample_indexes]
+            subset = dosage[:, sample_indexes].astype(float, copy=False)
             called = np.isfinite(subset) & (subset >= 0)
             if ploidy_sub is not None and np.any(ploidy_sub != 2):
                 if np.any(called & ((ploidy_sub < 1) | (ploidy_sub > 2) | (subset > ploidy_sub + 1e-6))):
@@ -2207,7 +2296,8 @@ class SNPObject:
         if self.genotypes is None:
             raise ValueError("SNPObject requires either `genotypes` or `calldata_gp` for dosage-based QC.")
 
-        gt = np.asarray(self.genotypes)
+        ploidy_sub = None if self.calldata_ploidy is None else self.calldata_ploidy[:, sample_indexes]
+        gt = _genotypes_with_missing(self.genotypes)
         if gt.ndim not in (2, 3):
             raise ValueError("'genotypes' must be a 2D or 3D array.")
 
@@ -2711,9 +2801,9 @@ class SNPObject:
                     f"variant {first} has ALT={alt[first]!r}."
                 )
 
-        gp = np.asarray(self.calldata_gp, dtype=np.float32)
-        if gp.ndim != 3:
-            raise ValueError("`calldata_gp` must have shape (n_snps, n_samples, n_probabilities).")
+        gp, _ = _probabilities_and_exclusions(
+            self.calldata_gp, np.float32, genotypes=self.genotypes, ploidy=self.calldata_ploidy,
+        )
 
         r2 = np.full(gp.shape[0], np.nan, dtype=float)
         for variant_idx, probabilities in enumerate(gp):
@@ -3202,10 +3292,7 @@ class SNPObject:
         if test == "fisher" and n_groups != 2:
             raise ValueError("Fisher exact differential missingness requires exactly two groups.")
 
-        called = self._called_mask_for_samples(
-            sample_indexes,
-            context="Differential missingness",
-        )
+        called = self._called_genotype_mask()[:, sample_indexes]
         if called.shape[1] != group_ids.shape[0]:
             raise ValueError("Internal error: group labels and selected samples are misaligned.")
 
@@ -3686,7 +3773,7 @@ class SNPObject:
             raise ValueError("Genotype data `genotypes` is None.")
 
         sample_indexes = self._sample_subset_indices(samples)
-        gt = np.asarray(self.genotypes)
+        gt = _genotypes_with_missing(self._masked_hard_calls())
         if gt.ndim not in (2, 3):
             raise ValueError("'genotypes' must be a 2D or 3D array.")
         if gt.dtype.kind == "c":
@@ -4065,7 +4152,7 @@ class SNPObject:
             raise ValueError("SNPObject requires either `genotypes` or `calldata_gp` for dosage-based QC.")
 
         sample_indexes = self._sample_subset_indices(samples)
-        gt = np.asarray(self.genotypes)
+        gt = _genotypes_with_missing(self.genotypes)
         if gt.ndim not in (2, 3):
             raise ValueError("'genotypes' must be a 2D or 3D array.")
         if gt.dtype.kind == "c":
@@ -4635,7 +4722,7 @@ class SNPObject:
                 val = snpobj[key]
                 if val is None:
                     continue
-                arr = np.asarray(val)
+                arr = np.asanyarray(val)
                 if arr.shape[0] != n_snps:
                     # VCF (and similar) readers use length-0 arrays as placeholders when a column
                     # was not loaded; those are not aligned to the SNP axis.
@@ -4696,7 +4783,7 @@ class SNPObject:
         """
         Keep variants with no missing genotype calls across all samples.
 
-        Missing calls are represented as negative or non-finite values in ``genotypes``.
+        Masked, negative and non-finite genotype entries are missing.
         """
         called = self._called_genotype_mask()
         mask = np.all(called, axis=1)
@@ -4709,21 +4796,24 @@ class SNPObject:
         This filters on genotype variability, not allele polymorphism. For example,
         a site where every called sample is heterozygous has one observed genotype
         value and is therefore removed. Phase order is ignored when comparing
-        phased allele calls.
+        phased allele calls. Recorded haploid calls are compared on a diploid
+        scale, so a haploid ALT matches ALT/ALT and differs from REF/ALT.
         """
-        if self.genotypes is None:
+        source = self._with_probability_calls()
+        if source.genotypes is None:
             raise ValueError("Genotype data `genotypes` is None.")
-        gt = np.asarray(self.genotypes)
-        if gt.ndim == 3:
-            called = np.all(gt >= 0, axis=2)
-        elif gt.ndim == 2:
-            called = gt >= 0
-        else:
-            raise ValueError("'genotypes' must be a 2D or 3D array.")
+        gt = _genotypes_with_missing(source.genotypes)
+        called = source._called_genotype_mask(gt)
 
         mask = np.zeros(gt.shape[0], dtype=bool)
         for i in range(gt.shape[0]):
             observed = gt[i, called[i]]
+            if source.calldata_ploidy is not None:
+                haploid = source.calldata_ploidy[i, called[i]] == 1
+                if gt.ndim == 3 and gt.shape[2] == 2:
+                    observed[haploid, 1] = observed[haploid, 0]
+                elif gt.ndim == 2 and haploid.any():
+                    observed = np.where(haploid, 2 * observed, observed)
             if gt.ndim == 3:
                 observed = np.sort(observed, axis=1)
                 mask[i] = np.unique(observed, axis=0).shape[0] >= 2
@@ -5559,14 +5649,18 @@ class SNPObject:
                 A new `SNPObject` with the renamed missing values if `inplace=False`.
                 If `inplace=True`, modifies `self` in place and returns None.
         """
-        # Rename missing values in the `genotypes` attribute based on inplace flag
-        if inplace:
-            self['genotypes'] = np.where(self['genotypes'] == before, after, self['genotypes'])
-            return None
+        target = self if inplace else self.copy()
+        gt = target.genotypes
+        if isinstance(before, (float, np.floating)) and np.isnan(before):
+            matches = np.not_equal(np.asarray(gt), np.asarray(gt))
         else:
-            snpobj = self.copy()
-            snpobj['genotypes'] = np.where(snpobj['genotypes'] == before, after, snpobj['genotypes'])
-            return snpobj
+            matches = np.asarray(gt) == before
+        if np.ma.isMaskedArray(gt):
+            mask = np.ma.getmaskarray(gt)
+            target.genotypes = np.ma.array(np.where(matches & ~mask, after, gt.data), mask=mask)
+        else:
+            target.genotypes = np.where(matches, after, gt)
+        return None if inplace else target
 
     def get_common_variants_intersection(
         self,
@@ -6299,9 +6393,10 @@ class SNPObject:
         flipped_gp = None
         ploidy = 2
         if self.calldata_gp is not None:
-            flipped_gp = np.asarray(self.calldata_gp)[flip_idx_query]
-            if flipped_gp.ndim != 3:
-                raise ValueError("`calldata_gp` must have shape (n_snps, n_samples, n_probabilities).")
+            selected_gp = np.asanyarray(self.calldata_gp)[flip_idx_query]
+            flipped_gp, excluded = _probabilities_and_exclusions(
+                selected_gp, np.result_type(selected_gp.dtype, np.float32),
+            )
             if has_dosages:
                 ploidy = np.empty(flipped_gp.shape[:2], dtype=np.int16)
             for i, probabilities in enumerate(flipped_gp):
@@ -6318,11 +6413,11 @@ class SNPObject:
 
         flipped_gt = None
         if self.genotypes is not None:
-            flipped_gt = np.asarray(self.genotypes)[flip_idx_query]
+            flipped_gt = np.asanyarray(self.genotypes)[flip_idx_query]
             if flipped_gt.ndim not in (2, 3):
                 raise ValueError("`genotypes` must be a 2D dosage or 3D allele-call array.")
             total = 1 if flipped_gt.ndim == 3 else ploidy
-            called = np.isfinite(flipped_gt) & (flipped_gt >= 0)
+            called = np.ma.filled(np.isfinite(flipped_gt) & (flipped_gt >= 0), False)
             flipped_gt[called] = (total - flipped_gt)[called]
 
         info = self.variants_info
@@ -6350,6 +6445,9 @@ class SNPObject:
         if info is not None and len(info):
             corrected.variants_info = info
         if flipped_gp is not None:
+            # Unmasked NaNs from a merge must remain eligible for GT fallback.
+            if excluded is not None:
+                flipped_gp = _mask_calls(flipped_gp, excluded)
             corrected.calldata_gp[flip_idx_query] = flipped_gp
         if flipped_gt is not None:
             corrected.genotypes[flip_idx_query] = flipped_gt
@@ -6438,7 +6536,7 @@ class SNPObject:
 
         Returns:
             Optional[SNPObject]:
-                A new `SNPObject` without shuffled variant positions if `inplace=False`.
+                A new `SNPObject` with shuffled variant positions if `inplace=False`.
                 If `inplace=True`, modifies `self` in place and returns None.
         """
         # Generate a random permutation index for shuffling variant positions
@@ -6451,7 +6549,7 @@ class SNPObject:
                 if key in ('genotypes', 'calldata_lai', 'calldata_gp', 'calldata_ploidy'):
                     target[key] = target[key][shuffle_index, ...]
                 elif 'variant' in key:
-                    arr = np.asarray(target[key])
+                    arr = np.asanyarray(target[key])
                     if arr.shape[0] == 0 and self.n_snps > 0:
                         target[key] = None
                         continue

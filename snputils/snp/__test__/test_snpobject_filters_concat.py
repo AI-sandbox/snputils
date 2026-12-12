@@ -2231,3 +2231,333 @@ def test_dosage_counts_requested_reference_and_preserves_missing(allele, phased)
     np.testing.assert_array_equal(obj.dosage(), [[0, 1, 2, -1]])
     with pytest.raises(ValueError, match="allele"):
         obj.dosage("C")
+
+
+@pytest.mark.parametrize("phased", [False, True])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_masked_genotypes_match_explicit_missing_in_qc(phased, inplace):
+    dosage = np.array([[0, 1, 2, 0], [0, 0, 2, 0], [1, 0, 1, 2]], dtype=np.uint8)
+    calls = np.stack([dosage > 0, dosage > 1], axis=2) if phased else dosage
+    masked = np.ma.array(calls, mask=False)
+    masked.mask[1, 2] = True
+    if phased:
+        masked.mask[2, 3, 1] = True
+    else:
+        masked.mask[2, 3] = True
+    ids = np.array(["complete", "constant", "partial"])
+    obj = SNPObject(genotypes=masked, variants_id=ids)
+    expected = SNPObject(genotypes=masked.astype(np.int8).filled(-1), variants_id=ids)
+
+    for method in ("variant_call_rate", "sample_call_rate", "allele_freq", "dosage",
+                   "hwe_pvalue", "sample_heterozygosity"):
+        np.testing.assert_allclose(getattr(obj, method)(), getattr(expected, method)())
+    assert obj.filter_variable_genotypes().variants_id.tolist() == ["complete", "partial"]
+    assert obj.filter_complete_genotypes().variants_id.tolist() == ["complete"]
+
+    selected = obj.filter_variants(indexes=[0, 2], inplace=inplace)
+    if inplace:
+        selected = obj
+    np.testing.assert_array_equal(np.ma.getmaskarray(selected.genotypes), masked.mask[[0, 2]])
+    np.testing.assert_allclose(selected.variant_call_rate(), [1, 0.75])
+    assert selected.filter_complete_genotypes().variants_id.tolist() == ["complete"]
+
+
+def test_masked_genotypes_survive_sample_and_variant_concatenation():
+    left = SNPObject(genotypes=np.ma.array([[0, 1]], mask=[[False, True]]))
+    right = SNPObject(genotypes=np.array([[1, 2]]))
+    np.testing.assert_allclose(left.merge(right).sample_call_rate(), [1, 0, 1, 1])
+    np.testing.assert_allclose(right.concat(left).variant_call_rate(), [1, 0.5])
+
+
+@pytest.mark.parametrize("operation", ["merge", "concat"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_combined_dosages_preserve_each_input(operation, reverse, inplace):
+    samples = np.array(["a", "b", "c"])
+    calls = SNPObject(
+        genotypes=np.array([[0.25, 1, np.nan], [1, 0, 2]]),
+        calldata_ploidy=np.array([[2, 1, 2], [1, 2, 2]], dtype=np.uint8),
+        samples=samples,
+    )
+    probabilities = SNPObject(
+        calldata_gp=np.array([
+            [[0, 0, 1], [0, 1, 0], [np.nan, np.nan, np.nan]],
+            [[0, 1, np.nan], [0.5, 0.5, 0], [1, 0, 0]],
+        ]),
+        samples=np.array(["d", "e", "f"]) if operation == "merge" else samples,
+    ).to_dosage()
+    inputs = (probabilities, calls) if reverse else (calls, probabilities)
+    axis = 1 if operation == "merge" else 0
+    expected = {
+        allele: np.concatenate([obj.dosage(allele) for obj in inputs], axis=axis)
+        for allele in ("ALT", "REF")
+    }
+    ploidy = np.concatenate([obj.calldata_ploidy for obj in inputs], axis=axis)
+    combined = getattr(inputs[0], operation)(inputs[1], inplace=inplace)
+    for allele in expected:
+        np.testing.assert_allclose(combined.dosage(allele), expected[allele])
+    before = combined.allele_freq(return_counts=True)
+    converted = combined.to_dosage()
+    np.testing.assert_allclose(converted.genotypes, expected["ALT"])
+    np.testing.assert_array_equal(converted.calldata_ploidy, ploidy)
+    np.testing.assert_allclose(converted.allele_freq(return_counts=True), before)
+    np.testing.assert_allclose(converted.to_dosage().genotypes, expected["ALT"])
+
+
+def test_dosage_falls_back_only_for_absent_probabilities():
+    calls = SNPObject(
+        genotypes=np.array([[[0, 1], [1, -1], [0, -1], [1, 1]]]),
+        calldata_ploidy=np.array([[2, 1, 2, 2]]),
+        samples=np.array(["a", "b", "c", "d"]),
+    )
+    gp = SNPObject(
+        calldata_gp=np.array([[[0.75, 0.25, 0], [0, 1, np.nan]]]),
+        samples=np.array(["e", "f"]),
+    )
+    combined = calls.merge(gp)
+    combined.genotypes[0, 4] = [1, 1]
+    expected = [[1, 1, np.nan, 2, 0.25, 1]]
+    np.testing.assert_allclose(combined.dosage(), expected)
+    np.testing.assert_allclose(combined.dosage("REF"), [[1, 0, np.nan, 0, 1.75, 0]])
+    combined.to_dosage(inplace=True)
+    np.testing.assert_allclose(combined.genotypes, expected)
+    np.testing.assert_array_equal(combined.calldata_ploidy, [[2, 1, 2, 2, 2, 1]])
+    assert np.isnan(combined.calldata_gp[0, :4]).all()
+
+
+def test_merge_bgen_dosages_preserves_cohort_counts(tmp_path):
+    from snputils import read_bgen
+
+    metadata = dict(variants_chrom=np.array(["1"]), variants_pos=np.array([100]),
+                    variants_ref=np.array(["A"]), variants_alt=np.array(["G"]))
+    left = SNPObject(samples=np.array(["a", "b"]), genotypes=np.array([[0, 0]]), **metadata)
+    right = SNPObject(samples=np.array(["c", "d"]), genotypes=np.array([[2, 2]]), **metadata)
+    path = tmp_path / "right.bgen"
+    right.save_bgen(path)
+    for obj in (read_bgen(path), read_bgen(path).to_dosage(), read_bgen(path, genotype_mode="dosage")):
+        merged = left.merge(obj).to_dosage()
+        np.testing.assert_array_equal(merged.genotypes, [[0, 0, 2, 2]])
+        freq, counts = merged.allele_freq(return_counts=True)
+        np.testing.assert_allclose(freq, [0.5])
+        np.testing.assert_array_equal(counts, [8])
+
+
+def test_merged_relatedness_uses_ploidy_from_each_source():
+    left = SNPObject(genotypes=np.array([[0, 1], [1, 2]]))
+    right = SNPObject(calldata_gp=np.array([
+        [[0, 1, np.nan], [1, 0, 0]],
+        [[0, 1, 0], [0, 1, np.nan]],
+    ]))
+    expected = SNPObject(genotypes=np.array([[0, 1, 2, 0], [1, 2, 1, 2]]))
+    np.testing.assert_allclose(left.merge(right).relatedness(), expected.relatedness())
+
+
+@pytest.mark.parametrize("padding", [-1, -9, np.nan, "masked"])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_variable_haploid_filter_matches_dosage(padding, inplace):
+    gt = np.array([[[0, -1], [1, -1], [0, -1]],
+                   [[1, -1], [1, -9], [1, -1]],
+                   [[0, -1], [-1, -1], [1, -1]],
+                   [[1, -1], [0, 0], [0, 0]],
+                   [[0, -1], [0, 0], [0, 0]]], dtype=float)
+    ploidy = np.array([[1, 1, 1]] * 3 + [[1, 2, 2], [2, 2, 2]])
+    if padding == "masked":
+        gt = np.ma.array(gt, mask=False)
+        gt.mask[:4, 0, 1] = True
+    else:
+        gt[:4, 0, 1] = padding
+    obj = SNPObject(genotypes=gt, calldata_ploidy=ploidy, variants_id=np.array(list("abcde")))
+    dosage = obj.to_dosage()
+    for source in (obj, dosage):
+        result = source.filter_variable_genotypes(inplace=inplace)
+        filtered = source if inplace else result
+        assert filtered.variants_id.tolist() == ["a", "c", "d"]
+        np.testing.assert_array_equal(filtered.calldata_ploidy, ploidy[[0, 2, 3]])
+
+
+def test_probability_fallback_respects_explicit_masks_and_observed_hard_calls():
+    gt = np.ma.array([[0, 0, -1, -1]], mask=[[False, True, False, False]])
+    gp = np.ma.array(np.eye(3)[[[2, 2, 2, 2]]], mask=False)
+    gp.mask[0, 3] = True
+    obj = SNPObject(genotypes=gt, calldata_gp=gp)
+    np.testing.assert_allclose(obj.allele_freq(return_counts=True), [[.5], [4]])
+    np.testing.assert_array_equal(obj.sample_call_rate(), [1, 0, 1, 0])
+
+
+@pytest.mark.parametrize("seed", [5, 17, 83])
+def test_random_mixed_merge_matches_independent_allele_counts(seed):
+    rng = np.random.default_rng(seed)
+    ploidy = rng.integers(1, 3, size=(13, 19), dtype=np.uint8)
+    gt = rng.binomial(ploidy, 0.4)
+    missing = rng.random(gt.shape) < 0.15
+    gp = np.eye(3)[gt]
+    gp[ploidy == 1, 2] = np.nan
+    gp[missing] = np.nan
+    pairs = np.stack([gt > 0, gt == 2], axis=2).astype(np.int8)
+    pairs[ploidy == 1, 1] = -1
+    pairs[missing] = -1
+    expected_count = np.where(missing, 0, ploidy).sum(axis=1)
+    expected_freq = np.where(missing, 0, gt).sum(axis=1) / expected_count
+    split = rng.integers(1, gt.shape[1])
+    for calls in (pairs, np.where(missing, -1, gt)):
+        left = SNPObject(genotypes=calls[:, :split], calldata_ploidy=ploidy[:, :split])
+        right = SNPObject(calldata_gp=gp[:, split:])
+        for merged in (left.merge(right), right.merge(left)):
+            np.testing.assert_allclose(merged.allele_freq(return_counts=True), [expected_freq, expected_count])
+            np.testing.assert_allclose(merged.variant_call_rate(), (~missing).mean(axis=1))
+
+
+@pytest.mark.parametrize("inplace", [True, False])
+@pytest.mark.parametrize("before", [np.nan, -1])
+def test_rename_missings_preserves_masks_and_handles_nan(inplace, before):
+    gt = np.ma.array([[2, before, 0, 1]], mask=[[True, False, False, False]])
+    obj = SNPObject(genotypes=gt.copy())
+    result = obj.rename_missings(before=before, after=-9, inplace=inplace)
+    observed = (obj if inplace else result).genotypes
+    np.testing.assert_array_equal(observed.mask, gt.mask)
+    np.testing.assert_array_equal(observed.data, [[2, -9, 0, 1]])
+    if not inplace:
+        np.testing.assert_array_equal(obj.genotypes.data, gt.data)
+
+
+@pytest.mark.parametrize("inplace", [True, False])
+def test_shuffle_and_flip_keep_hidden_values_with_their_variants(monkeypatch, inplace):
+    gt = np.ma.array([[0, 0], [1, 1], [2, 2]], mask=[[True, False]] * 3)
+    obj = SNPObject(genotypes=gt.copy(), variants_chrom=np.repeat("1", 3), variants_pos=np.arange(1, 4),
+                    variants_ref=np.repeat("A", 3), variants_alt=np.repeat("C", 3),
+                    variants_qual=np.ma.array([5, 6, 7], mask=[False, True, False]))
+    ref = obj.copy()
+    ref.variants_ref, ref.variants_alt = ref.variants_alt, ref.variants_ref
+    result = obj.correct_flipped_variants(ref, inplace=inplace)
+    flipped = obj if inplace else result
+    np.testing.assert_array_equal(flipped.genotypes.data, [[0, 2], [1, 1], [2, 0]])
+    np.testing.assert_array_equal(flipped.genotypes.mask, gt.mask)
+    monkeypatch.setattr(np.random, "permutation", lambda n: np.array([1, 2, 0]))
+    result = flipped.shuffle_variants(inplace=inplace)
+    shuffled = flipped if inplace else result
+    np.testing.assert_array_equal(shuffled.variants_pos, [2, 3, 1])
+    np.testing.assert_array_equal(shuffled.variants_qual.mask, [True, False, False])
+    np.testing.assert_array_equal(shuffled.variants_qual.data, [6, 7, 5])
+
+
+@pytest.mark.parametrize("padding", [-1, -9, np.nan, "masked"])
+def test_variable_genotypes_compare_haploids_on_diploid_scale(padding):
+    gt = np.array([[[1, -1], [0, 1]], [[1, -1], [1, 1]], [[0, -1], [0, 0]], [[0, -1], [1, 0]]], dtype=float)
+    if padding == "masked":
+        gt = np.ma.array(gt, mask=False)
+        gt.mask[:, 0, 1] = True
+    else:
+        gt[:, 0, 1] = padding
+    obj = SNPObject(genotypes=gt, calldata_ploidy=np.tile([1, 2], (4, 1)), variants_id=np.array(list("abcd")))
+    dosage = obj.to_dosage()
+    for source in (obj, dosage):
+        filtered = source.filter_variable_genotypes()
+        np.testing.assert_array_equal(filtered.variants_id, ["a", "d"])
+        np.testing.assert_allclose(filtered.dosage(), [[1, 1], [0, 1]])
+    np.testing.assert_allclose(obj.dosage(), [[1, 1], [1, 2], [0, 0], [0, 1]])
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("with_gt", [False, True])
+def test_probability_mask_preserved_on_dosage_conversion(inplace, with_gt):
+    gp = np.ma.array([[[0., 1., 0.], [np.nan] * 3, [1., 0., 0.]]], mask=False)
+    gp.mask[0, 0, 1] = True
+    obj = SNPObject(genotypes=np.array([[2, 1, 2]]) if with_gt else None, calldata_gp=gp)
+    converted = obj.to_dosage(inplace=inplace)
+    result = obj if inplace else converted
+    np.testing.assert_array_equal(np.ma.getmaskarray(result.genotypes), [[True, False, False]])
+    np.testing.assert_allclose(result.genotypes.filled(np.nan), [[np.nan, 1 if with_gt else np.nan, 0]])
+
+
+@pytest.mark.parametrize("dtype", [object, str])
+def test_numeric_object_probabilities_fill_missing_calls_only(dtype):
+    gp = np.array([[[0., 1., 0.], [1., 0., 0.], [np.nan] * 3]], dtype=dtype)
+    obj = SNPObject(genotypes=np.array([[-1, 2, -1]]), calldata_gp=gp)
+    np.testing.assert_allclose(obj.allele_freq(), [0.75])
+    np.testing.assert_array_equal(obj.sample_call_rate(), [1, 1, 0])
+
+
+@pytest.mark.parametrize("width", [2, 3, 4])
+def test_zero_ploidy_padding_does_not_hide_explicit_exclusions(width):
+    gp = np.ma.array(np.full((1, 4, width), np.nan), mask=False)
+    gp[0, :3, 0] = 1.
+    gp[0, 1, -1] = 0.
+    gp.mask[0, :, 1] = True
+    gp.mask[0, 2, 0] = True
+    obj = SNPObject(genotypes=np.array([[0, 1, 1, 1]]), calldata_gp=gp)
+    # Only the first call has a mask confined to trailing padding.
+    np.testing.assert_allclose(obj.dosage(), [[0., np.nan, np.nan, np.nan]])
+    np.testing.assert_array_equal(np.ma.getmaskarray(obj.to_dosage().genotypes), [[False, True, True, True]])
+
+
+@pytest.mark.parametrize("with_gt", [True, False])
+def test_only_trailing_masked_nan_probabilities_are_padding(with_gt):
+    gp = np.ma.array([[[0.2, 0.8, np.nan, 0.7], [0.2, 0.8, np.nan, np.nan]]], mask=False)
+    gp.mask[..., 2] = True
+    obj = SNPObject(calldata_gp=gp, genotypes=np.array([[2, 1]]) if with_gt else None)
+    np.testing.assert_allclose(obj.dosage(), [[np.nan, 0.8]])
+    np.testing.assert_array_equal(obj.sample_call_rate(), [0, 1])
+    gp.mask[0, 0, 2] = False
+    with pytest.raises(ValueError, match="BGEN probability rows"):
+        obj.dosage()
+
+
+@pytest.mark.parametrize("operation", ["merge", "concat"])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_mixed_signed_and_uint64_calls_keep_integer_precision(operation, reverse):
+    unsigned = SNPObject(genotypes=np.array([[2**53 + 1]], dtype=np.uint64))
+    signed = SNPObject(genotypes=np.array([[-1]], dtype=np.int8))
+    left, right = (signed, unsigned) if reverse else (unsigned, signed)
+    combined = getattr(left, operation)(right)
+    assert combined.genotypes.dtype == np.int64
+    assert combined.genotypes.ravel().tolist() == ([-1, 2**53 + 1] if reverse else [2**53 + 1, -1])
+
+
+@pytest.mark.parametrize("operation", ["merge", "concat"])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_unsigned_padding_preserves_integer_calls_and_ploidy(operation, reverse):
+    gt = np.ma.array([[1, 2**64 - 1]], mask=[[False, True]], dtype=np.uint64)
+    hard = SNPObject(genotypes=gt, calldata_ploidy=np.array([[1, 2]], dtype=np.uint8))
+    probs = SNPObject(calldata_gp=np.array([[[1., 0., 0.], [0., 0., 1.]]]))
+    left, right = (probs, hard) if reverse else (hard, probs)
+    combined = getattr(left, operation)(right)
+    assert combined.genotypes.dtype == np.int64
+    assert combined.calldata_ploidy.dtype == np.uint8
+    axis = 1 if operation == "merge" else 0
+    order = slice(None, None, -1 if reverse else 1)
+    expected = np.concatenate([[[1, 2]], [[2, 2]]][order], axis=axis)
+    np.testing.assert_array_equal(combined.calldata_ploidy, expected)
+    expected = np.concatenate([[[1, np.nan]], [[0, 2]]][order], axis=axis)
+    np.testing.assert_allclose(combined.dosage(), expected)
+    hard.genotypes.mask[0, 1] = False
+    with pytest.raises(ValueError, match="out of range"):
+        getattr(left, operation)(right)
+
+
+@pytest.mark.parametrize("operation", ["merge", "concat"])
+def test_masked_probabilities_survive_real_merge_and_concat_padding(operation):
+    obj = SNPObject(genotypes=np.array([[2, 1]]))
+    gp = np.ma.array([[[1., 0., 0.], [1., 0., 0.]]], mask=False)
+    gp.mask[0, 0] = True
+    mixed = SNPObject(genotypes=np.array([[2, 1]]), calldata_gp=gp)
+    combined = getattr(obj, operation)(mixed)
+    axis = 1 if operation == "merge" else 0
+    np.testing.assert_allclose(combined.dosage(), np.concatenate([[[2, 1]], [[np.nan, 0]]], axis=axis))
+    np.testing.assert_array_equal(combined._called_genotype_mask(),
+                                  np.concatenate([[[True, True]], [[False, True]]], axis=axis))
+
+
+@pytest.mark.parametrize("other_gp", [[1, 0, 0], [np.nan] * 3])
+@pytest.mark.parametrize("masked_source", ["gt", "gp"])
+def test_masked_haploid_keeps_ploidy_independent_of_neighboring_fallback(other_gp, masked_source):
+    gt = np.ma.array([[1, 1]], mask=False)
+    gp = np.ma.array([[[1, 0, np.nan], other_gp]], mask=False)
+    if masked_source == "gt":
+        gt.mask[0, 0] = True
+    else:
+        gp.mask[0, 0] = True
+    obj = SNPObject(genotypes=gt, calldata_gp=gp, calldata_ploidy=np.array([[1, 2]]))
+    result = obj.to_dosage()
+    np.testing.assert_array_equal(result.calldata_ploidy, [[1, 2]])
+    np.testing.assert_array_equal(result.genotypes.mask, [[True, False]])
+    assert np.isnan(result.dosage()[0, 0])

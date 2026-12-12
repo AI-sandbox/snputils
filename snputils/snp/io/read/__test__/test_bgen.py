@@ -67,6 +67,15 @@ def test_bgen_missing_native_extension_keeps_serial_fallback(tmp_path, monkeypat
     assert dosage.shape == (0, 0)
 
 
+@pytest.mark.parametrize("with_gt", [False, True])
+def test_empty_variant_selection_preserves_sample_axis(with_gt):
+    gt = np.empty((0, 4), dtype=np.int8) if with_gt else None
+    obj = SNPObject(genotypes=gt, calldata_gp=np.empty((0, 4, 0)))
+    assert obj.dosage().shape == (0, 4)
+    assert obj.to_dosage().dosage().shape == (0, 4)
+    assert obj.variant_call_rate().shape == (0,)
+
+
 def test_bgen_reader_matches_vcf_metadata(snpobj_bgen, snpobj_vcf):
     np.testing.assert_array_equal(snpobj_bgen.samples, snpobj_vcf.samples)
     np.testing.assert_array_equal(snpobj_bgen.variants_ref, snpobj_vcf.variants_ref[:100])

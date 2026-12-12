@@ -223,3 +223,25 @@ def test_zigo_model_is_available_as_package_data() -> None:
     model = resources.files("snputils.snp").joinpath("models", "zigo_ratio.json")
     assert model.is_file()
     assert json.loads(model.read_text(encoding="utf-8"))["type"] == "ratio"
+
+
+def test_sex_check_excludes_masked_genotypes():
+    obj = _mixed_chromosome_snpobject()
+    expected = su.sex_check(obj)
+    mask = obj.genotypes < 0
+    obj.genotypes = np.ma.array(np.where(mask, 1, obj.genotypes), mask=mask)
+    pd.testing.assert_frame_equal(su.sex_check(obj), expected)
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_sex_check_excludes_probability_masks_before_counting_x_calls(paired):
+    obj = _mixed_chromosome_snpobject()
+    expected = su.sex_check(obj)
+    missing = obj.genotypes < 0
+    calls = np.where(missing, 1, obj.genotypes)
+    obj.genotypes = np.stack([calls > 0, calls == 2], axis=2) if paired else calls
+    gp = np.ma.array(np.eye(3)[calls], mask=False)
+    gp.mask[..., 1] = missing
+    gp[1, 0] = np.nan
+    obj.calldata_gp = gp
+    pd.testing.assert_frame_equal(su.sex_check(obj), expected)

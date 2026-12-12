@@ -25,7 +25,7 @@ def _to_numpy2d(X: Any) -> np.ndarray:
     """Coerce embedding matrix to a 2D float ndarray (handles torch.Tensor)."""
     if hasattr(X, "detach"):
         return np.asarray(X.detach().cpu().numpy(), dtype=float)
-    a = np.asarray(X, dtype=float)
+    a = np.asanyarray(X, dtype=float)
     if a.ndim != 2:
         raise ValueError(f"embedding must be 2D, got shape {a.shape}")
     return a

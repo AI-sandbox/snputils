@@ -4,6 +4,7 @@ from typing import List, Optional, Sequence
 import numpy as np
 
 from snputils._utils.printing import array_shape, format_repr
+from ._observations import unmasked_rows
 
 
 class PhenotypeObject:
@@ -11,7 +12,8 @@ class PhenotypeObject:
     Generic phenotype container for single-trait analyses.
 
     The object stores sample IDs, normalized phenotype values, inferred/declared
-    trait type, and binary case/control convenience attributes.
+    trait type, and binary case/control convenience attributes. Masked observations
+    are excluded before inferring the trait type.
     """
 
     def __init__(
@@ -27,6 +29,7 @@ class PhenotypeObject:
         if len(set(sample_ids)) != len(sample_ids):
             raise ValueError("Phenotype sample IDs must be unique.")
 
+        sample_ids, values = unmasked_rows(sample_ids, values)
         try:
             values_f64 = np.asarray(values, dtype=np.float64)
         except (TypeError, ValueError) as exc:

@@ -2375,6 +2375,40 @@ def test_variable_haploid_filter_matches_dosage(padding, inplace):
         np.testing.assert_array_equal(filtered.calldata_ploidy, ploidy[[0, 2, 3]])
 
 
+@pytest.mark.parametrize("axis", ["merge", "concat"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("paired", [False, True])
+def test_mixed_calls_and_probabilities_use_both_inputs_in_qc(axis, reverse, paired):
+    from snputils.stats import allele_freq_stream, f2
+
+    gt = np.array([[0, 0, 0, 0], [0, 1, 2, 0], [1, 1, 1, 1]])
+    ids = np.array(list("abcd"))
+    calls = SNPObject(samples=ids, variants_id=np.array(list("xyz")),
+                      genotypes=np.stack([gt // 2, gt - gt // 2], axis=2) if paired else gt)
+    np.testing.assert_array_equal(calls.dosage(), gt)
+    gp = np.array([[[0, 0, 1]] * 4,
+                   [[0, 1, np.nan], [np.nan] * 3, [0, 1, 0], [1, 0, 0]],
+                   [[.25, .50, .25]] * 4])
+    probs = SNPObject(samples=np.array(list("efgh")) if axis == "merge" else ids,
+                      variants_id=calls.variants_id if axis == "merge" else np.array(list("uvw")),
+                      calldata_gp=gp)
+    a, b = (probs, calls) if reverse else (calls, probs)
+    combined = getattr(a, axis)(b)
+    original = combined.genotypes.copy()
+    reference = getattr(a.to_dosage(), axis)(b.to_dosage())
+    labels = ["A", "A", "B", "B"] * (2 if axis == "merge" else 1)
+    for freq in (lambda obj: obj.allele_freq(return_counts=True),
+                 lambda obj: allele_freq_stream(obj, chunk_size=1, return_counts=True)):
+        np.testing.assert_allclose(freq(combined), freq(reference))
+    np.testing.assert_allclose(combined.sample_call_rate(), reference.sample_call_rate())
+    np.testing.assert_allclose(combined.variant_call_rate(), reference.variant_call_rate())
+    for name in ("filter_complete_genotypes", "filter_variable_genotypes", "filter_variants_by_call_rate"):
+        np.testing.assert_array_equal(getattr(combined, name)().variants_id, getattr(reference, name)().variants_id)
+    pd.testing.assert_frame_equal(f2(combined, ["A"], ["B"], sample_labels=labels, block_size=1),
+                                  f2(reference, ["A"], ["B"], sample_labels=labels, block_size=1))
+    np.testing.assert_array_equal(combined.genotypes, original)
+
+
 def test_probability_fallback_respects_explicit_masks_and_observed_hard_calls():
     gt = np.ma.array([[0, 0, -1, -1]], mask=[[False, True, False, False]])
     gp = np.ma.array(np.eye(3)[[[2, 2, 2, 2]]], mask=False)
@@ -2405,6 +2439,18 @@ def test_random_mixed_merge_matches_independent_allele_counts(seed):
         for merged in (left.merge(right), right.merge(left)):
             np.testing.assert_allclose(merged.allele_freq(return_counts=True), [expected_freq, expected_count])
             np.testing.assert_allclose(merged.variant_call_rate(), (~missing).mean(axis=1))
+
+
+def test_mixed_merge_keeps_partial_allele_counts_separate_from_genotype_call_rates():
+    from snputils.stats import allele_freq_stream
+
+    calls = SNPObject(genotypes=np.array([[[1, -1], [1, 1]], [[np.nan, 0], [0, 1]]]))
+    probs = SNPObject(calldata_gp=np.array([[[1., 0., 0.]], [[0., 0., 1.]]]))
+    for obj in (calls.merge(probs), probs.merge(calls)):
+        expected = [[.6, .6], [5, 5]]
+        np.testing.assert_allclose(obj.allele_freq(return_counts=True), expected)
+        np.testing.assert_allclose(allele_freq_stream(obj, return_counts=True, chunk_size=1), expected)
+        np.testing.assert_allclose(obj.variant_call_rate(), [2 / 3, 2 / 3])
 
 
 @pytest.mark.parametrize("inplace", [True, False])

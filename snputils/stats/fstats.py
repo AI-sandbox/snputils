@@ -7,7 +7,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 
-from snputils._utils.allele_freq import _genotypes_with_missing, aggregate_pop_allele_freq
+from snputils._utils.allele_freq import aggregate_pop_allele_freq
+from snputils._utils.genotypes import _genotypes_with_missing
 
 
 def genomic_block_labels(
@@ -296,11 +297,11 @@ def _prepare_inputs(
         is_snpobj = False
 
     if is_snpobj:
-        snpobj = data
+        snpobj = data if ancestry is not None else data._with_probability_calls(count_partial=True)
         if sample_labels is None:
             sample_labels = _default_sample_labels_from_snpobj(snpobj)
         afs, counts, pops = _aggregate_to_pop_allele_freq(
-            snpobj.genotypes,
+            snpobj._masked_hard_calls() if ancestry is not None else snpobj.genotypes,
             sample_labels,
             ancestry=ancestry,
             snpobj=snpobj,
@@ -311,6 +312,12 @@ def _prepare_inputs(
 
     if isinstance(data, tuple) and len(data) == 3:
         afs, counts, pops = data
+        # Use signed floating-point arithmetic before any frequency contrast,
+        # including when a missing observation selects the per-locus path.
+        afs = np.ma.filled(np.asanyarray(afs, dtype=np.float64), np.nan)
+        counts = np.ma.filled(np.asanyarray(counts), 0)
+        if afs.ndim != 2 or afs.shape != counts.shape or afs.shape[1] != len(pops):
+            raise ValueError("Frequencies and counts must both have shape (n_snps, n_pops).")
         return np.asarray(afs), np.asarray(counts), list(pops)
 
     raise ValueError(
@@ -341,7 +348,7 @@ def _prepare_weir_cockerham_inputs(
         if any("," in str(alt) for alt in alts if alt is not None):
             raise ValueError("method='weir_cockerham' currently supports only biallelic variants.")
 
-    genotypes = _genotypes_with_missing(data.genotypes)
+    genotypes = _genotypes_with_missing(data._masked_hard_calls())
     if genotypes.ndim not in (2, 3):
         raise ValueError("method='weir_cockerham' requires a 2D or 3D genotype array.")
     if genotypes.ndim == 3 and genotypes.shape[2] != 2:

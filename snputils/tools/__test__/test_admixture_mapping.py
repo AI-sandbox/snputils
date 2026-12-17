@@ -1542,3 +1542,28 @@ def test_admixture_intervals_follow_complete_case_rank(tmp_path):
         df = len(design) - np.linalg.matrix_rank(design)
         margin = stats.t.ppf(0.975, df) * row.SE
         np.testing.assert_allclose([row.L95, row.U95], [row.BETA - margin, row.BETA + margin])
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.int16, np.float64])
+@pytest.mark.parametrize("quantitative", [True, False])
+@pytest.mark.parametrize("adjusted", [True, False])
+def test_masked_lai_matches_explicit_missing_after_sample_alignment(tmp_path, dtype, quantitative, adjusted):
+    rng = np.random.default_rng(71)
+    ids = [f"s{i}" for i in range(48)]
+    raw = rng.integers(0, 2, (3, 96)).astype(dtype)
+    mask = np.zeros_like(raw, dtype=bool)
+    mask[0, 1::6] = True
+    mask[2, 0::4] = True
+    calls = np.ma.array(raw, mask=mask)
+    ref = np.where(mask, -1, raw.astype(np.int16))
+    phe = PhenotypeObject(ids[::-1], rng.normal(size=48) if quantitative else [0, 1] * 24,
+                          quantitative=quantitative)
+    cov = CovariateObject(ids, rng.normal(size=(48, 1))) if adjusted else None
+
+    def fit(lai, name):
+        obj = LocalAncestryObject(haplotypes=None, samples=ids, lai=lai, ancestry_map={"0": "A", "1": "B"})
+        return run_admixture_mapping(phe, obj, tmp_path / name, covar=cov, batch_size=2)
+
+    expected = fit(ref, "missing.tsv")
+    assert sorted(expected.OBS_CT) == [24, 24, 32, 32, 48, 48]
+    pd.testing.assert_frame_equal(fit(calls, "masked.tsv"), expected)

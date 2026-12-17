@@ -1,5 +1,7 @@
+import csv
 import gzip
 import warnings
+from itertools import chain
 from pathlib import Path
 from typing import Optional, TextIO, Union
 
@@ -15,12 +17,12 @@ _COMPRESSION_SUFFIXES = (".gz", ".zst")
 def _open_text(file_path: Path) -> TextIO:
     suffix = file_path.suffix.lower()
     if suffix == ".gz":
-        return gzip.open(file_path, "rt", encoding="utf-8")
+        return gzip.open(file_path, "rt", encoding="utf-8-sig")
     if suffix == ".zst":
         import zstandard as zstd
 
-        return zstd.open(file_path, "rt", encoding="utf-8")
-    return open(file_path, "rt", encoding="utf-8")
+        return zstd.open(file_path, "rt", encoding="utf-8-sig")
+    return open(file_path, "rt", encoding="utf-8-sig")
 
 
 def _format_suffix(file_path: Path) -> str:
@@ -30,6 +32,41 @@ def _format_suffix(file_path: Path) -> str:
     if suffixes[-1] in _COMPRESSION_SUFFIXES and len(suffixes) >= 2:
         return suffixes[-2]
     return suffixes[-1]
+
+
+def _space_fields(line: str):
+    if '"' not in line:
+        return line.split()
+    return next(csv.reader([line.strip().replace("\t", " ")], delimiter=" ", skipinitialspace=True))
+
+
+def _table_layout(path: Path, sep: Optional[str] = None):
+    """Validate row widths and return the delimiter and optional IID header."""
+    with _open_text(path) as handle:
+        first = next((line for line in handle if line.strip()), None)
+        if first is None:
+            raise ValueError("Empty phenotype or covariate file.")
+        if sep is None:
+            sep = "\t" if "\t" in first.strip() else r"\s+"
+        lines = chain([first], handle)
+        if len(sep) == 1:
+            rows = csv.reader(lines, delimiter=sep)
+        else:
+            rows = map(_space_fields, lines)
+        fields = next(rows)
+        iid_count = sum(field.lstrip("#").upper() == "IID" for field in fields)
+        # Check before pandas disambiguates repeated names with numeric suffixes.
+        if iid_count and (iid_count > 1 or len(set(fields)) != len(fields)):
+            raise ValueError("Table header contains duplicate column names or IID columns.")
+        for number, row in enumerate(rows, start=2):
+            if not row or (len(row) == 1 and not row[0].strip()):
+                continue
+            if len(row) != len(fields):
+                hint = " Use NA for missing values in space-separated tables." if sep == r"\s+" else ""
+                raise ValueError(
+                    f"Inconsistent column count at row {number}: expected {len(fields)}, got {len(row)}.{hint}"
+                )
+        return sep, fields if iid_count else None
 
 
 class PhenotypeReader(PhenotypeBaseReader):
@@ -54,23 +91,14 @@ class PhenotypeReader(PhenotypeBaseReader):
         return Path(self._file)
 
     @staticmethod
-    def _has_header_with_iid(file_path: Path) -> bool:
-        with _open_text(file_path) as handle:
-            for raw_line in handle:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                tokens = line.split()
-                return any(token.lstrip("#").upper() == "IID" for token in tokens)
-        raise ValueError("Empty phenotype file.")
-
-    @staticmethod
     def _resolve_column(columns, normalized_columns, requested: str) -> Optional[str]:
+        if requested in columns:
+            return requested
         requested_norm = str(requested).lstrip("#").upper()
-        for col, col_norm in zip(columns, normalized_columns):
-            if str(col) == str(requested) or col_norm == requested_norm:
-                return str(col)
-        return None
+        matches = [col for col, norm in zip(columns, normalized_columns) if norm == requested_norm]
+        if len(matches) > 1:
+            raise ValueError(f"Ambiguous phenotype column {requested!r}. Use an exact name from {matches}.")
+        return matches[0] if matches else None
 
     def read(
         self,
@@ -81,58 +109,21 @@ class PhenotypeReader(PhenotypeBaseReader):
         if not file_path.exists():
             raise FileNotFoundError(f"Phenotype file not found: '{file_path}'")
 
-        has_iid_header = self._has_header_with_iid(file_path)
-        if has_iid_header:
-            with _open_text(file_path) as handle:
-                phen_df = pd.read_csv(handle, sep=r"\s+", dtype=str)
-        else:
-            warnings.warn(
-                (
-                    "Phenotype file has no header/IID column. Legacy 3-column parsing "
-                    "(FID IID PHENO) is deprecated; please switch to a headered format."
-                ),
-                UserWarning,
-                stacklevel=2,
-            )
-            with _open_text(file_path) as handle:
-                legacy = pd.read_csv(handle, header=None, sep=r"\s+", dtype=str)
-            if legacy.shape[1] < 3:
-                raise ValueError(
-                    "Legacy phenotype parsing expects at least 3 columns: FID IID PHENO."
-                )
-            phen_df = legacy.iloc[:, :3].copy()
-            phen_df.columns = ["FID", "IID", "PHENO"]
-
-        if phen_df.empty:
-            raise ValueError("Empty phenotype file.")
-
-        columns = [str(col) for col in phen_df.columns]
+        sep, header = _table_layout(file_path)
+        columns = header if header is not None else ["FID", "IID", "PHENO"]
         normalized_columns = [col.lstrip("#").upper() for col in columns]
-        if "IID" not in normalized_columns:
-            raise ValueError("Phenotype file must include an IID column in the header.")
         iid_idx = normalized_columns.index("IID")
         iid_col = columns[iid_idx]
         phenotype_candidates = [
-            col
-            for col, norm in zip(columns[iid_idx + 1 :], normalized_columns[iid_idx + 1 :])
-            if norm != "FID"
+            col for col in columns[iid_idx + 1:] if col.lstrip("#").upper() != "FID"
         ]
         if not phenotype_candidates:
-            raise ValueError(
-                "Phenotype file must include at least one phenotype column after IID."
-            )
-
-        iid_series = phen_df[iid_col].astype(str).str.strip()
-        if iid_series.eq("").any():
-            raise ValueError("Phenotype IID column contains empty values.")
-        if iid_series.duplicated().any():
-            raise ValueError("Phenotype IID values must be unique.")
+            raise ValueError("Phenotype file must include at least one phenotype column after IID.")
 
         if phenotype_col is not None:
-            candidate_columns = [str(col) for col in phenotype_candidates]
-            candidate_normalized = [col.lstrip("#").upper() for col in candidate_columns]
+            candidate_normalized = [col.lstrip("#").upper() for col in phenotype_candidates]
             resolved = self._resolve_column(
-                candidate_columns,
+                phenotype_candidates,
                 candidate_normalized,
                 phenotype_col,
             )
@@ -150,18 +141,48 @@ class PhenotypeReader(PhenotypeBaseReader):
                 )
             target_col = phenotype_candidates[0]
 
-        raw_series = phen_df[target_col]
-        missing_tokens = {"", ".", "NA", "NAN", "NONE", "NULL"}
-        token_missing = raw_series.isna() | raw_series.astype(str).str.strip().str.upper().isin(missing_tokens)
-        values = pd.to_numeric(raw_series.where(~token_missing), errors="coerce")
-        invalid_mask = values.isna() & ~token_missing
-        if invalid_mask.any():
-            bad_examples = raw_series.loc[invalid_mask].astype(str).head(5).tolist()
-            raise ValueError(
-                f"Phenotype column '{target_col}' contains non-numeric or missing values: "
-                f"{bad_examples}"
+        if header is not None:
+            with _open_text(file_path) as handle:
+                phen_df = pd.read_csv(handle, sep=sep, usecols=[iid_col, target_col], dtype=str)
+        else:
+            warnings.warn(
+                (
+                    "Phenotype file has no header/IID column. Legacy 3-column parsing "
+                    "(FID IID PHENO) is deprecated; please switch to a headered format."
+                ),
+                UserWarning,
+                stacklevel=2,
             )
+            with _open_text(file_path) as handle:
+                legacy = pd.read_csv(handle, header=None, sep=sep, dtype=str)
+            if legacy.shape[1] < 3:
+                raise ValueError(
+                    "Legacy phenotype parsing expects at least 3 columns: FID IID PHENO."
+                )
+            phen_df = legacy.iloc[:, :3].copy()
+            phen_df.columns = ["FID", "IID", "PHENO"]
+
+        if phen_df.empty:
+            raise ValueError("Empty phenotype file.")
+
+        iid_series = phen_df[iid_col].astype(str).str.strip()
+        if phen_df[iid_col].isna().any() or iid_series.eq("").any():
+            raise ValueError("Phenotype IID column contains empty values.")
+        if iid_series.duplicated().any():
+            raise ValueError("Phenotype IID values must be unique.")
+
+        raw_series = phen_df[target_col]
+        values = pd.to_numeric(raw_series, errors="coerce")
+        token_missing = values.isna()
         if token_missing.any():
+            missing_tokens = {"", ".", "NA", "NAN", "NONE", "NULL"}
+            unresolved = raw_series.loc[token_missing].dropna().astype(str)
+            invalid = unresolved[~unresolved.str.strip().str.upper().isin(missing_tokens)]
+            if not invalid.empty:
+                raise ValueError(
+                    f"Phenotype column '{target_col}' contains non-numeric or missing values: "
+                    f"{invalid.astype(str).head(5).tolist()}"
+                )
             iid_series = iid_series[~token_missing]
             values = values[~token_missing]
         if values.empty:

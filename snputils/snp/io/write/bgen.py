@@ -12,6 +12,7 @@ from typing import Optional, Union
 import numpy as np
 import zstandard as zstd
 
+from snputils._utils.genotypes import _genotypes_with_missing, _numeric_genotypes, _probabilities_and_exclusions
 from snputils.snp.genobj.snpobj import SNPObject
 from snputils.snp.io.write._genotype_encoding import validate_hardcall_values
 
@@ -31,9 +32,10 @@ class BGENWriter:
     """
     Write a SNPObject to BGEN format.
 
-    ``calldata_gp`` is written directly when present. If it is absent and
-    ``genotypes`` is present, hard calls are encoded as one-hot genotype
-    probabilities so SNPObjects created from VCF/BED/PGEN can still be exported.
+    Preserve available genotype probabilities. If an unmasked call has no
+    probabilities, encode its hard call as a one-hot distribution. An explicit
+    mask on either source keeps the call missing.
+    A fractional dosage alone cannot reconstruct the missing probabilities.
     """
 
     def __init__(self, snpobj: SNPObject, filename: Union[str, Path]):
@@ -77,7 +79,7 @@ class BGENWriter:
         diploid_width = 4 if hardcalls_are_phased else 3
         hardcalls = self.__snpobj.genotypes if from_hardcalls else None
         if hardcalls is not None:
-            hardcalls = np.asarray(hardcalls)
+            hardcalls = _genotypes_with_missing(hardcalls)
         if (
             hardcalls is not None and recorded_ploidy is None and hardcalls.dtype.kind in "biu"
             and (
@@ -295,15 +297,102 @@ class BGENWriter:
 
     def _probabilities(self, phased: Optional[bool]) -> np.ndarray:
         if self.__snpobj.calldata_gp is not None:
-            return np.asarray(self.__snpobj.calldata_gp, dtype=np.float64)
+            gp, excluded = _probabilities_and_exclusions(
+                self.__snpobj.calldata_gp, np.float64,
+                genotypes=self.__snpobj.genotypes, ploidy=self.__snpobj.calldata_ploidy,
+            )
+            if self.__snpobj.genotypes is not None:
+                gp = self._fill_absent_probabilities(gp, phased, excluded)
+            return gp
         if self.__snpobj.genotypes is None:
             raise ValueError("BGENWriter requires either `calldata_gp` or `genotypes`.")
-        gt_arr = np.asarray(self.__snpobj.genotypes)
+        gt_arr = _genotypes_with_missing(self.__snpobj.genotypes)
         return self._hardcalls_to_probabilities(
             gt_arr,
             phased=phased,
             ploidy=self.__snpobj.calldata_ploidy,
         )
+
+    def _fill_absent_probabilities(
+        self, gp: np.ndarray, phased: Optional[bool], excluded: Optional[np.ndarray],
+    ) -> np.ndarray:
+        """Fill merge/concat padding before opening the file, preserving every observed GP."""
+        gt = self.__snpobj.genotypes
+        ploidy = self.__snpobj.calldata_ploidy
+        if gt.shape[:2] != gp.shape[:2] or (ploidy is not None and ploidy.shape != gp.shape[:2]):
+            raise ValueError("Genotypes, ploidy and probabilities must share the same variant and sample axes.")
+
+        # Scan only the first column in blocks. Trailing NaNs on haploid calls
+        # are padding, and do not qualify a sample for hard-call substitution.
+        shared = np.shares_memory(gp, self.__snpobj.calldata_gp)
+        unphased = gp.shape[2] == 3 and not phased
+        block_size = max(1, _HARDCALL_PROBABILITY_BLOCK_BYTES // max(1, gp.shape[1] * 24))
+        for start in range(0, len(gp), block_size):
+            rows = slice(start, start + block_size)
+            eligible = np.isnan(gp[rows, :, 0])
+            if excluded is not None:
+                eligible &= ~excluded[rows]
+            candidates = eligible.any(axis=1)
+            if not candidates.any():
+                continue
+            # With three probability columns, all diploid calls are unphased.
+            # Encode them together, limiting temporary buffers to one block.
+            if unphased and (ploidy is None or ploidy[rows].max(initial=0) <= 2):
+                alt = self.__snpobj.variants_alt
+                if alt is None or not any("," in str(a) for a in np.asarray(alt[rows])[candidates]):
+                    absent = eligible & np.isnan(gp[rows]).all(axis=2)
+                    calls = _numeric_genotypes(gt[rows][absent])[None]
+                    if not np.any(calls >= 0):
+                        continue
+                    copies = None if ploidy is None else ploidy[rows][absent][None]
+                    fallback = self._hardcalls_to_probabilities(calls, False, copies)[0]
+                    if np.isnan(fallback).all():
+                        continue
+                    if shared:
+                        gp = gp.copy()
+                        shared = False
+                    gp[rows][absent, :fallback.shape[1]] = fallback
+                    continue
+            for idx in start + np.flatnonzero(candidates):
+                absent = eligible[idx - start] & np.isnan(gp[idx]).all(axis=1)
+                calls = _numeric_genotypes(gt[idx, absent])[None]
+                if not np.any(calls >= 0):
+                    continue
+                if self.__snpobj.variants_alt is not None and "," in str(self.__snpobj.variants_alt[idx]):
+                    raise ValueError("Filling absent BGEN probabilities requires biallelic hard calls.")
+                copies = None if ploidy is None else ploidy[idx, absent][None]
+                # Width two is compatible with either phase. With no observed
+                # diploid probabilities, follow the hard-call export default.
+                use_phase = phased
+                if use_phase is None:
+                    widths = np.isfinite(gp[idx]).sum(axis=1)
+                    use_phase = widths.max(initial=0) > 2 and SNPObject._bgen_biallelic_rows_look_phased(
+                        gp[idx], widths
+                    )
+                if use_phase and calls.ndim == 2:
+                    # Haploid and homozygous calls have unambiguous phase.
+                    validate_hardcall_values(calls, allowed_values=(0, 1, 2))
+                    n = 2 if copies is None else copies
+                    if np.any(calls > n):
+                        raise ValueError("A genotype dosage exceeds its recorded ploidy.")
+                    if np.any((calls >= 0) & (calls != 0) & (calls != n)):
+                        raise ValueError("Phased BGEN export requires haplotype calls for heterozygotes.")
+                    allele = np.where(calls >= 0, calls > 0, -1)
+                    calls = np.stack([allele, np.where(n == 1, -1, allele)], axis=-1)
+                fallback = self._hardcalls_to_probabilities(calls, use_phase, copies)[0]
+                if np.isnan(fallback).all():
+                    continue
+                width = fallback.shape[1]
+                if width > gp.shape[2]:
+                    expanded = np.full((*gp.shape[:2], width), np.nan, dtype=gp.dtype)
+                    expanded[:, :, :gp.shape[2]] = gp
+                    gp = expanded
+                    shared = False
+                elif shared:
+                    gp = gp.copy()
+                    shared = False
+                gp[idx, absent, :width] = fallback
+        return gp
 
     @staticmethod
     def _hardcalls_to_probabilities(

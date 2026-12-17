@@ -330,3 +330,11 @@ def test_lanc_zst_and_gz(tmp_path: Path):
     np.testing.assert_array_equal(loaded_gz_auto.lai, laiobj.lai)
     np.testing.assert_array_equal(loaded_gz.physical_pos, laiobj.physical_pos)
     np.testing.assert_array_equal(loaded_gz.samples, laiobj.samples)
+
+
+def test_lanc_rejects_masked_ancestry_before_writing(tmp_path):
+    obj = LocalAncestryObject(lai=np.ma.array([[2, 1]], mask=[[True, False]]),
+                              samples=["s"], haplotypes=["s.0", "s.1"])
+    with pytest.raises(ValueError, match="masked ancestry"):
+        LANCWriter(obj, tmp_path / "masked.lanc").write()
+    assert not list(tmp_path.iterdir())

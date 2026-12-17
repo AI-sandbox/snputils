@@ -8,6 +8,7 @@ from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 import numpy as np
 import pandas as pd
 
+from snputils._utils.genotypes import _genotype_exclusions, _genotypes_with_missing, _validate_probability_shape
 from snputils.phenotype.io.read import PhenotypeReader
 from snputils.phenotype.genobj import CovariateObject, PhenotypeObject
 from snputils.snp.genobj import SNPObject
@@ -396,33 +397,43 @@ def _iter_snp_chunks(
     aligned_samples: Sequence[str],
 ) -> Iterator[Dict[str, Optional[np.ndarray]]]:
     if isinstance(snp_reader, SNPObject):
-        if snp_reader.genotypes is None:
-            if snp_reader.calldata_gp is None:
-                return
-            gt = np.asanyarray(snp_reader.dosage())
-        else:
-            gt = np.asanyarray(snp_reader.genotypes)
-        if gt.ndim not in (2, 3):
+        gt = None if snp_reader.genotypes is None else np.asanyarray(snp_reader.genotypes)
+        gp = None if snp_reader.calldata_gp is None else np.asanyarray(snp_reader.calldata_gp)
+        if gt is None and gp is None:
+            return
+        ploidy = None if snp_reader.calldata_ploidy is None else np.asanyarray(snp_reader.calldata_ploidy)
+        if gt is not None and gt.ndim not in (2, 3):
             raise ValueError("GWAS expects SNPObject.genotypes with shape (variants, samples[, haplotypes]).")
+        if gp is not None:
+            _validate_probability_shape(gp, gt)
+        n_variants, n_samples = (gt if gt is not None else gp).shape[:2]
 
         sample_indices = np.asarray(sample_indices, dtype=np.int64)
         identity_samples = (
-            sample_indices.shape[0] == int(gt.shape[1])
-            and np.array_equal(sample_indices, np.arange(int(gt.shape[1]), dtype=np.int64))
+            sample_indices.size == n_samples
+            and np.array_equal(sample_indices, np.arange(n_samples, dtype=np.int64))
         )
-        n_variants = int(gt.shape[0])
+        selected = slice(None) if identity_samples else sample_indices
         for start in range(0, n_variants, int(chunk_size)):
             stop = min(start + int(chunk_size), n_variants)
-            selected = slice(None) if identity_samples else sample_indices
-            ploidy = snp_reader.calldata_ploidy
+            calls = None if gt is None else gt[start:stop, selected]
+            copies = None if ploidy is None else ploidy[start:stop, selected]
+            alt = None if snp_reader.variants_alt is None else snp_reader.variants_alt[start:stop]
+            if gp is not None:
+                # Resolve only this batch, after intersecting samples with the phenotype.
+                resolved = SNPObject(
+                    genotypes=calls, calldata_gp=gp[start:stop, selected], calldata_ploidy=copies,
+                    variants_alt=alt,
+                )._with_probability_calls()
+                calls, copies = resolved.genotypes, resolved.calldata_ploidy
             yield {
-                "genotypes": gt[start:stop][:, selected],
-                "calldata_ploidy": None if ploidy is None else ploidy[start:stop][:, selected],
+                "genotypes": calls,
+                "calldata_ploidy": copies,
                 "variants_chrom": None if snp_reader.variants_chrom is None else snp_reader.variants_chrom[start:stop],
                 "variants_pos": None if snp_reader.variants_pos is None else snp_reader.variants_pos[start:stop],
                 "variants_id": None if snp_reader.variants_id is None else snp_reader.variants_id[start:stop],
                 "variants_ref": None if snp_reader.variants_ref is None else snp_reader.variants_ref[start:stop],
-                "variants_alt": None if snp_reader.variants_alt is None else snp_reader.variants_alt[start:stop],
+                "variants_alt": alt,
             }
         return
 
@@ -631,9 +642,11 @@ def _extract_chunk_arrays(
     if gt is None:
         raise ValueError("Missing genotype calls in GWAS chunk.")
 
-    if np.ma.is_masked(gt):
+    ploidy = chunk.get("calldata_ploidy")
+    excluded = _genotype_exclusions(gt, ploidy)
+    if excluded is not None and excluded.any():
         raise ValueError("GWAS requires hard-call genotypes with no missing values.")
-    genotypes = np.asarray(gt)
+    genotypes = _genotypes_with_missing(gt)
     if genotypes.ndim not in (2, 3):
         raise ValueError("GWAS expects genotype chunks with shape (variants, samples).")
     if genotypes.ndim == 3 and genotypes.shape[2] != 2:
@@ -644,7 +657,6 @@ def _extract_chunk_arrays(
     if np.issubdtype(genotypes.dtype, np.complexfloating):
         raise ValueError("GWAS requires real-valued hard-call genotypes.")
 
-    ploidy = chunk.get("calldata_ploidy")
     if genotypes.ndim == 3 and ploidy is not None:
         if ploidy.shape != genotypes.shape[:2] or np.any((ploidy < 1) | (ploidy > 2)):
             raise ValueError("GWAS requires haploid or diploid hard-call genotypes.")

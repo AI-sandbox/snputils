@@ -16,6 +16,7 @@ from typing import Any, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 
+from snputils._utils.genotypes import _genotypes_with_missing
 from snputils.snp.genobj import SNPObject
 
 
@@ -110,7 +111,7 @@ def _zygosity_distribution(
     genotypes: np.ndarray, ploidy: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Count genotype classes after orienting each multi-sample site to its major allele."""
-    gt = np.asarray(genotypes)
+    gt = _genotypes_with_missing(genotypes)
     if gt.dtype.kind not in "biuf":
         raise ValueError("Sex checking requires numeric hard-call genotypes.")
 
@@ -281,7 +282,7 @@ def sex_check(
             )
         raise ValueError("Sex checking requires genotype data in `SNPObject.genotypes`.")
 
-    genotypes = np.asarray(snpobj.genotypes)
+    genotypes = np.asanyarray(snpobj._masked_hard_calls())
     if genotypes.ndim not in (2, 3):
         raise ValueError("Sex checking requires a 2D dosage or 3D allele-call genotype array.")
     n_variants, n_samples = genotypes.shape[:2]

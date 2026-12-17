@@ -6,6 +6,7 @@ import warnings
 import numpy as np
 
 from .base import LAIBaseWriter
+from snputils._utils.genotypes import _genotypes_with_missing
 from snputils.ancestry.genobj.local import LocalAncestryObject
 from snputils.snp.genobj.snpobj import SNPObject
 from snputils.snp.io.write.vcf import _as_item_list, _effective_n_jobs
@@ -14,7 +15,7 @@ log = logging.getLogger(__name__)
 
 
 def _to_native_int_array(values: np.ndarray) -> np.ndarray:
-    arr = np.asarray(values)
+    arr = _genotypes_with_missing(values)
     if arr.dtype == np.bool_:
         return np.ascontiguousarray(arr, dtype=np.uint8)
     if arr.dtype.kind in "iu":
@@ -245,7 +246,7 @@ class FLAREWriter(LAIBaseWriter):
         quals = self._optional_variant_array(snpobj, "variants_qual", ".", n_variants)[variant_indices]
         filters = self._optional_variant_array(snpobj, "variants_filter_pass", ".", n_variants)[variant_indices]
         infos = self._optional_variant_array(snpobj, "variants_info", ".", n_variants)[variant_indices]
-        genotypes = np.asarray(snpobj.genotypes)
+        genotypes = np.asanyarray(snpobj._masked_hard_calls())
 
         identity_order = (
             variant_indices.shape[0] == n_variants
@@ -265,7 +266,7 @@ class FLAREWriter(LAIBaseWriter):
 
         ancestry_map = self.laiobj.ancestry_map
         if ancestry_map is None:
-            codes = sorted(int(code) for code in np.unique(lai_contig))
+            codes = sorted(int(code) for code in np.unique(lai_contig) if code >= 0)
             ancestry_map = {str(code): f"ANC{code}" for code in codes}
 
         ancestry_items = sorted(((int(code), str(label)) for code, label in ancestry_map.items()), key=lambda x: x[0])

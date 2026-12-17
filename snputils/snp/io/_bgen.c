@@ -789,28 +789,32 @@ decode_phased_biallelic16_probabilities_avx2(const unsigned char *bits, uint32_t
 {
     uint32_t sample = 0;
     const __m256 scale = _mm256_set1_ps(1.0f / 65535.0f);
-    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256i max_val = _mm256_set1_epi32(65535);
 
     for (; sample + 8 <= n_samples; sample += 8) {
         __m256i packed = _mm256_loadu_si256((const __m256i *)(bits + (uint64_t)sample * 4U));
         __m128i low_words = _mm256_castsi256_si128(packed);
         __m128i high_words = _mm256_extracti128_si256(packed, 1);
-        __m256 low_probs = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(low_words)), scale);
-        __m256 high_probs = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(high_words)), scale);
+        __m256i low_ints = _mm256_cvtepu16_epi32(low_words);
+        __m256i high_ints = _mm256_cvtepu16_epi32(high_words);
+        __m256 low_probs = _mm256_mul_ps(_mm256_cvtepi32_ps(low_ints), scale);
+        __m256 low_comp = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(max_val, low_ints)), scale);
+        __m256 high_probs = _mm256_mul_ps(_mm256_cvtepi32_ps(high_ints), scale);
+        __m256 high_comp = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(max_val, high_ints)), scale);
 
-        store_interleaved_prob_pairs_avx2(out + (uint64_t)sample * 4U, low_probs, _mm256_sub_ps(one, low_probs));
-        store_interleaved_prob_pairs_avx2(out + (uint64_t)sample * 4U + 16U, high_probs, _mm256_sub_ps(one, high_probs));
+        store_interleaved_prob_pairs_avx2(out + (uint64_t)sample * 4U, low_probs, low_comp);
+        store_interleaved_prob_pairs_avx2(out + (uint64_t)sample * 4U + 16U, high_probs, high_comp);
     }
 
     for (; sample < n_samples; sample++) {
         const unsigned char *ptr = bits + (uint64_t)sample * 4U;
-        float ref0 = (float)read_u16_le(ptr) * (1.0f / 65535.0f);
-        float ref1 = (float)read_u16_le(ptr + 2) * (1.0f / 65535.0f);
+        uint32_t raw0 = read_u16_le(ptr);
+        uint32_t raw1 = read_u16_le(ptr + 2);
         float *row = out + (uint64_t)sample * 4U;
-        row[0] = ref0;
-        row[1] = 1.0f - ref0;
-        row[2] = ref1;
-        row[3] = 1.0f - ref1;
+        row[0] = (float)raw0 * (1.0f / 65535.0f);
+        row[1] = (float)(65535U - raw0) * (1.0f / 65535.0f);
+        row[2] = (float)raw1 * (1.0f / 65535.0f);
+        row[3] = (float)(65535U - raw1) * (1.0f / 65535.0f);
     }
 }
 
@@ -820,27 +824,31 @@ decode_phased_biallelic8_probabilities_avx2(const unsigned char *bits, uint32_t 
 {
     uint32_t sample = 0;
     const __m256 scale = _mm256_set1_ps(1.0f / 255.0f);
-    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256i max_val = _mm256_set1_epi32(255);
 
     for (; sample + 8 <= n_samples; sample += 8) {
         __m128i packed = _mm_loadu_si128((const __m128i *)(bits + (uint64_t)sample * 2U));
         __m128i high_bytes = _mm_srli_si128(packed, 8);
-        __m256 low_probs = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(packed)), scale);
-        __m256 high_probs = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(high_bytes)), scale);
+        __m256i low_ints = _mm256_cvtepu8_epi32(packed);
+        __m256i high_ints = _mm256_cvtepu8_epi32(high_bytes);
+        __m256 low_probs = _mm256_mul_ps(_mm256_cvtepi32_ps(low_ints), scale);
+        __m256 low_comp = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(max_val, low_ints)), scale);
+        __m256 high_probs = _mm256_mul_ps(_mm256_cvtepi32_ps(high_ints), scale);
+        __m256 high_comp = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(max_val, high_ints)), scale);
 
-        store_interleaved_prob_pairs_avx2(out + (uint64_t)sample * 4U, low_probs, _mm256_sub_ps(one, low_probs));
-        store_interleaved_prob_pairs_avx2(out + (uint64_t)sample * 4U + 16U, high_probs, _mm256_sub_ps(one, high_probs));
+        store_interleaved_prob_pairs_avx2(out + (uint64_t)sample * 4U, low_probs, low_comp);
+        store_interleaved_prob_pairs_avx2(out + (uint64_t)sample * 4U + 16U, high_probs, high_comp);
     }
 
     for (; sample < n_samples; sample++) {
         const unsigned char *ptr = bits + (uint64_t)sample * 2U;
-        float ref0 = (float)ptr[0] * (1.0f / 255.0f);
-        float ref1 = (float)ptr[1] * (1.0f / 255.0f);
+        uint32_t raw0 = ptr[0];
+        uint32_t raw1 = ptr[1];
         float *row = out + (uint64_t)sample * 4U;
-        row[0] = ref0;
-        row[1] = 1.0f - ref0;
-        row[2] = ref1;
-        row[3] = 1.0f - ref1;
+        row[0] = (float)raw0 * (1.0f / 255.0f);
+        row[1] = (float)(255U - raw0) * (1.0f / 255.0f);
+        row[2] = (float)raw1 * (1.0f / 255.0f);
+        row[3] = (float)(255U - raw1) * (1.0f / 255.0f);
     }
 }
 #endif
@@ -919,12 +927,10 @@ decode_layout2_probabilities_into_impl(
             if (missing) {
                 fill_nan(row, output_width);
             } else {
-                float ref0 = (float)raw0 * (1.0f / 65535.0f);
-                float ref1 = (float)raw1 * (1.0f / 65535.0f);
-                row[0] = ref0;
-                row[1] = 1.0f - ref0;
-                row[2] = ref1;
-                row[3] = 1.0f - ref1;
+                row[0] = (float)raw0 * (1.0f / 65535.0f);
+                row[1] = (float)(65535U - raw0) * (1.0f / 65535.0f);
+                row[2] = (float)raw1 * (1.0f / 65535.0f);
+                row[3] = (float)(65535U - raw1) * (1.0f / 65535.0f);
                 for (uint32_t j = 4; j < output_width; j++) {
                     row[j] = NAN;
                 }
@@ -948,11 +954,9 @@ decode_layout2_probabilities_into_impl(
             if (missing) {
                 fill_nan(row, output_width);
             } else {
-                float p0 = (float)raw0 * (1.0f / 65535.0f);
-                float p1 = (float)raw1 * (1.0f / 65535.0f);
-                row[0] = p0;
-                row[1] = p1;
-                row[2] = 1.0f - p0 - p1;
+                row[0] = (float)raw0 * (1.0f / 65535.0f);
+                row[1] = (float)raw1 * (1.0f / 65535.0f);
+                row[2] = (float)(65535 - (int32_t)raw0 - (int32_t)raw1) * (1.0f / 65535.0f);
                 for (uint32_t j = 3; j < output_width; j++) {
                     row[j] = NAN;
                 }
@@ -976,12 +980,10 @@ decode_layout2_probabilities_into_impl(
             if (missing) {
                 fill_nan(row, output_width);
             } else {
-                float ref0 = (float)raw0 * (1.0f / 255.0f);
-                float ref1 = (float)raw1 * (1.0f / 255.0f);
-                row[0] = ref0;
-                row[1] = 1.0f - ref0;
-                row[2] = ref1;
-                row[3] = 1.0f - ref1;
+                row[0] = (float)raw0 * (1.0f / 255.0f);
+                row[1] = (float)(255U - raw0) * (1.0f / 255.0f);
+                row[2] = (float)raw1 * (1.0f / 255.0f);
+                row[3] = (float)(255U - raw1) * (1.0f / 255.0f);
                 for (uint32_t j = 4; j < output_width; j++) {
                     row[j] = NAN;
                 }
@@ -1005,11 +1007,9 @@ decode_layout2_probabilities_into_impl(
             if (missing) {
                 fill_nan(row, output_width);
             } else {
-                float p0 = (float)raw0 * (1.0f / 255.0f);
-                float p1 = (float)raw1 * (1.0f / 255.0f);
-                row[0] = p0;
-                row[1] = p1;
-                row[2] = 1.0f - p0 - p1;
+                row[0] = (float)raw0 * (1.0f / 255.0f);
+                row[1] = (float)raw1 * (1.0f / 255.0f);
+                row[2] = (float)(255 - (int32_t)raw0 - (int32_t)raw1) * (1.0f / 255.0f);
                 for (uint32_t j = 3; j < output_width; j++) {
                     row[j] = NAN;
                 }
@@ -1155,7 +1155,7 @@ decode_layout2_dosage_into_impl(
             if (!assume_no_missing && (info.ploidy_bytes[sample] & 0x80U)) {
                 out[sample] = NAN;
             } else {
-                out[sample] = 2.0f - ((float)(raw0 + raw1) * (1.0f / 65535.0f));
+                out[sample] = (float)(131070 - (int32_t)raw0 - (int32_t)raw1) * (1.0f / 65535.0f);
             }
         }
         return 0;
@@ -1174,9 +1174,7 @@ decode_layout2_dosage_into_impl(
             if (!assume_no_missing && (info.ploidy_bytes[sample] & 0x80U)) {
                 out[sample] = NAN;
             } else {
-                float p0 = (float)raw0 * (1.0f / 65535.0f);
-                float p1 = (float)raw1 * (1.0f / 65535.0f);
-                out[sample] = 2.0f - 2.0f * p0 - p1;
+                out[sample] = (float)(131070 - 2 * (int32_t)raw0 - (int32_t)raw1) * (1.0f / 65535.0f);
             }
         }
         return 0;
@@ -1195,7 +1193,7 @@ decode_layout2_dosage_into_impl(
             if (!assume_no_missing && (info.ploidy_bytes[sample] & 0x80U)) {
                 out[sample] = NAN;
             } else {
-                out[sample] = 2.0f - ((float)(raw0 + raw1) * (1.0f / 255.0f));
+                out[sample] = (float)(510 - (int32_t)raw0 - (int32_t)raw1) * (1.0f / 255.0f);
             }
         }
         return 0;
@@ -1214,9 +1212,7 @@ decode_layout2_dosage_into_impl(
             if (!assume_no_missing && (info.ploidy_bytes[sample] & 0x80U)) {
                 out[sample] = NAN;
             } else {
-                float p0 = (float)raw0 * (1.0f / 255.0f);
-                float p1 = (float)raw1 * (1.0f / 255.0f);
-                out[sample] = 2.0f - 2.0f * p0 - p1;
+                out[sample] = (float)(510 - 2 * (int32_t)raw0 - (int32_t)raw1) * (1.0f / 255.0f);
             }
         }
         return 0;

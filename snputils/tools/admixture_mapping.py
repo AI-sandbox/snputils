@@ -790,9 +790,13 @@ def run_admixture_mapping(
 
                 haplotype_0 = np.ascontiguousarray(chunk_lai[:, 0::2])
                 haplotype_1 = np.ascontiguousarray(chunk_lai[:, 1::2])
-                if np.issubdtype(chunk_lai.dtype, np.unsignedinteger):
-                    called_samples = None
-                else:
+                # Contiguous buffers contain only values. Consult the original
+                # mask as well, including for unsigned ancestry codes.
+                called_samples = None
+                if np.ma.is_masked(chunk_lai):
+                    known = known_lai_mask(chunk_lai)
+                    called_samples = known[:, 0::2] & known[:, 1::2]
+                elif not np.issubdtype(chunk_lai.dtype, np.unsignedinteger):
                     called_mask = known_lai_mask(haplotype_0) & known_lai_mask(haplotype_1)
                     called_samples = None if np.all(called_mask) else called_mask
 

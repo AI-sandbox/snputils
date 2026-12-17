@@ -490,3 +490,186 @@ def test_mixed_ploidy_bgen_dosages_use_observed_chromosome_counts(tmp_path):
         np.testing.assert_array_equal(obj.maf(), [0])
         np.testing.assert_allclose(obj.dosage(0), [[0, 0, np.nan]], equal_nan=True)
         np.testing.assert_array_equal(obj.allele_counts(), [3])
+
+
+def _mixed_source(samples, *, pos=10, **data):
+    return SNPObject(
+        samples=np.array(samples), variants_ref=np.array(["A"]), variants_alt=np.array(["G"]),
+        variants_chrom=np.array(["1"]), variants_pos=np.array([pos]), **data,
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("mode", ["gp", "dosage"])
+def test_merged_bgen_export_preserves_both_cohorts(tmp_path, reverse, mode):
+    left = _mixed_source(["a", "b"], genotypes=np.array([[0, 0]]))
+    right = _mixed_source(["c", "d"], genotypes=np.array([[2, 2]]))
+    path = tmp_path / "right.bgen"
+    right.save_bgen(path)
+    right = BGENReader(path).read()
+    if mode == "dosage":
+        right = right.to_dosage()
+    merged = (right.merge(left) if reverse else left.merge(right)).to_dosage()
+    original = merged.calldata_gp.copy()
+    path = tmp_path / "merged.bgen"
+    merged.save_bgen(path)
+    observed = BGENReader(path).read(genotype_mode="dosage")
+    np.testing.assert_array_equal(observed.samples, merged.samples)
+    np.testing.assert_array_equal(observed.genotypes, [[2, 2, 0, 0] if reverse else [0, 0, 2, 2]])
+    np.testing.assert_allclose(observed.allele_freq(return_counts=True), [[0.5], [8]])
+    np.testing.assert_array_equal(merged.calldata_gp, original)
+
+
+@pytest.mark.parametrize("operation", ["merge", "concat"])
+@pytest.mark.parametrize("phased", [False, True])
+def test_mixed_export_preserves_probabilities_ploidy_and_masks(tmp_path, operation, phased):
+    gt = np.ma.array([[[0, 1], [1, -1], [1, 1]]], mask=False)
+    gt.mask[0, 2] = True
+    calls = _mixed_source(["a", "b", "c"], genotypes=gt, calldata_ploidy=np.array([[2, 1, 2]]))
+    gp = np.array([[[.2, .8, .6, .4], [.4, .6, np.nan, np.nan], [np.nan] * 4]
+                   if phased else [[.2, .2, .6], [.4, .6, np.nan], [np.nan] * 3]])
+    probs = _mixed_source(["d", "e", "f"] if operation == "merge" else calls.samples,
+                          pos=10 if operation == "merge" else 20, calldata_gp=gp)
+    merged = getattr(calls, operation)(probs)
+    original = merged.calldata_gp.copy()
+    path = tmp_path / "mixed.bgen"
+    BGENWriter(merged, path).write(phased=phased)
+    observed = BGENReader(path).read()
+    expected = np.array([[[1, 0, 0, 1], [0, 1, np.nan, np.nan], [np.nan] * 4]
+                         if phased else [[0, 1, 0], [0, 1, np.nan], [np.nan] * 3]])
+    np.testing.assert_allclose(observed.calldata_gp, np.concatenate([expected, gp], axis=int(operation == "merge")))
+    np.testing.assert_allclose(observed.dosage("REF"), merged.dosage("REF"), atol=1e-6)
+    np.testing.assert_array_equal(merged.calldata_gp, original)
+
+
+def test_mixed_export_expands_haploid_probabilities_for_diploid_calls(tmp_path):
+    obj = _mixed_source(["a", "b", "c"], genotypes=np.array([[.8, 1, np.nan]]),
+                        calldata_gp=np.array([[[.2, .8], [np.nan] * 2, [np.nan] * 2]]))
+    path = tmp_path / "expanded.bgen"
+    obj.save_bgen(path)
+    observed = BGENReader(path).read()
+    np.testing.assert_allclose(observed.calldata_gp, [[[.2, .8, np.nan], [0, 1, 0], [np.nan] * 3]])
+    np.testing.assert_allclose(observed.dosage("REF"), [[.2, 1, np.nan]], atol=1e-6)
+
+
+def test_mixed_export_rejects_fractional_fallback_before_overwriting(tmp_path):
+    obj = _mixed_source(["a", "b"], genotypes=np.array([[.8, 1.3]]),
+                        calldata_gp=np.array([[[.2, .8, 0], [np.nan] * 3]]))
+    path = tmp_path / "existing.bgen"
+    path.write_bytes(b"existing")
+    with pytest.raises(ValueError, match="hard calls"):
+        obj.save_bgen(path)
+    assert path.read_bytes() == b"existing"
+
+
+def test_mixed_export_infers_phase_without_inventing_haplotype_order(tmp_path):
+    gp = np.array([[[.2, .8, .6, .4], [np.nan] * 4, [np.nan] * 4, [np.nan] * 4]])
+    obj = _mixed_source(["a", "b", "c", "d"], genotypes=np.array([[1.2, 2, 0, 1]]),
+                        calldata_gp=gp, calldata_ploidy=np.array([[2, 2, 2, 1]]))
+    path = tmp_path / "phased.bgen"
+    obj.save_bgen(path)
+    observed = BGENReader(path).read()
+    np.testing.assert_allclose(observed.calldata_gp, [
+        [[.2, .8, .6, .4], [0, 1, 0, 1], [1, 0, 1, 0], [0, 1, np.nan, np.nan]]
+    ])
+    obj.genotypes[0, 1] = 1
+    with pytest.raises(ValueError, match="haplotype calls"):
+        obj.save_bgen(path)
+    np.testing.assert_array_equal(BGENReader(path).read().calldata_gp, observed.calldata_gp)
+
+
+@pytest.mark.parametrize("block_bytes", [1, 8 * 1024 * 1024])
+def test_mixed_export_block_size_preserves_missing_and_haploid_calls(tmp_path, monkeypatch, block_bytes):
+    monkeypatch.setattr("snputils.snp.io.write.bgen._HARDCALL_PROBABILITY_BLOCK_BYTES", block_bytes)
+    gp = np.array([
+        [[np.nan] * 3, [.2, .2, .6], [np.nan] * 3],
+        [[0, 1, 0], [1, 0, 0], [0, 0, 1]],
+        [[np.nan] * 3, [np.nan] * 3, [.2, .8, np.nan]],
+    ])
+    original = gp.copy()
+    obj = SNPObject(
+        genotypes=np.array([[1, 1.4, np.nan], [1, 0, 2], [2, 0, .8]]), calldata_gp=gp,
+        calldata_ploidy=np.array([[1, 2, 2], [2, 2, 2], [2, 1, 1]]),
+        variants_chrom=np.repeat("1", 3), variants_pos=np.arange(1, 4),
+        variants_ref=np.repeat("A", 3), variants_alt=np.repeat("C", 3),
+    )
+    path = tmp_path / "block.bgen"
+    obj.save_bgen(path)
+    expected = original.copy()
+    expected[0, 0] = [0, 1, np.nan]
+    expected[2, 0] = [0, 0, 1]
+    expected[2, 1] = [1, 0, np.nan]
+    np.testing.assert_allclose(BGENReader(path).read().calldata_gp, expected)
+    np.testing.assert_array_equal(gp, original)
+
+
+@pytest.mark.parametrize("dtype", ["U2", "S2", object])
+@pytest.mark.parametrize("paired", [False, True])
+def test_mixed_numeric_text_calls(tmp_path, dtype, paired):
+    raw = np.array([[["0", "1"], ["-1", "-1"]]] if paired else [["1", "-1"]], dtype=dtype)
+    obj = _mixed_source(["a", "b"], genotypes=raw, calldata_gp=np.array([[[np.nan] * 3, [0, 0, 1]]]))
+    np.testing.assert_allclose(obj.allele_freq(), [0.75])
+    np.testing.assert_allclose(obj.dosage(), [[1, 2]])
+    path = tmp_path / "text.bgen"
+    obj.save(path)
+    np.testing.assert_allclose(BGENReader(path).read().dosage(), [[1, 2]])
+
+
+def test_mixed_export_skips_empty_fallback_without_copy(tmp_path):
+    gp = np.array([[[np.nan] * 3, [1., 0., 0.]]])
+    obj = _mixed_source(["a", "b"], genotypes=np.array([[[0, -1], [0, 0]]]), calldata_gp=gp)
+    result = BGENWriter(obj, tmp_path / "empty.bgen")._probabilities(None)
+    assert np.shares_memory(gp, result)
+    assert np.isnan(result[0, 0]).all()
+
+
+@pytest.mark.parametrize("value", [0.5, 3.0])
+def test_phased_fallback_validates_before_inferring_phase(tmp_path, value):
+    obj = _mixed_source(["a", "b"], genotypes=np.array([[value, 1]]),
+                        calldata_gp=np.array([[[np.nan] * 4, [0., 1., 1., 0.]]]))
+    path = tmp_path / "invalid.bgen"
+    with pytest.raises(ValueError, match="hard calls encoded as 0, 1, 2"):
+        obj.save(path)
+    assert not path.exists()
+
+
+def test_masked_haploid_padding_does_not_exclude_probabilities(tmp_path):
+    gt = np.ma.array([[[0, 1], [1, 0], [-1, 0]]], mask=[[[0, 1], [1, 1], [0, 1]]])
+    obj = _mixed_source(["a", "b", "c"], genotypes=gt, calldata_ploidy=np.ones((1, 3), dtype=int),
+                        calldata_gp=np.array([[[0.75, 0.25], [1, 0], [0, 1]]]))
+    np.testing.assert_array_equal(obj.sample_call_rate(), [1, 0, 1])
+    np.testing.assert_allclose(obj.dosage(), [[0.25, np.nan, 1]])
+    path = tmp_path / "haploid.bgen"
+    obj.save(path)
+    np.testing.assert_allclose(BGENReader(path).read().dosage(), [[0.25, np.nan, 1]], atol=1 / 255)
+
+
+@pytest.mark.parametrize("padding", ["second", "third", "all"])
+def test_single_probability_preserves_zero_ploidy_with_masked_padding(tmp_path, padding):
+    gp = np.ma.array([[[1., np.nan, np.nan], [0., 0., 1.]]], mask=False)
+    if padding == "all":
+        gp = np.ma.masked_invalid(gp)
+    else:
+        gp.mask[0, 0, 1 if padding == "second" else 2] = True
+    obj = _mixed_source(["a", "b"], calldata_gp=gp)
+    path = tmp_path / "zero.bgen"
+    BGENWriter(obj, path).write(phased=False)
+    for source in (obj, BGENReader(path).read()):
+        np.testing.assert_array_equal(source.dosage(), [[0, 2]])
+        np.testing.assert_array_equal(source.to_dosage().calldata_ploidy, [[0, 2]])
+
+
+@pytest.mark.parametrize("phased", [False, True])
+def test_trailing_masked_nan_is_haploid_padding(tmp_path, phased):
+    gp = np.ma.array(np.full((1, 3, 4 if phased else 3), np.nan), mask=False)
+    gp[0, 0, :2] = [0.25, 0.75]
+    gp.mask[0, 0, 2:] = True
+    gp.mask[0, 1] = True
+    obj = _mixed_source(["a", "b", "c"], genotypes=np.array([[0, 2, 2]]),
+                        calldata_ploidy=np.array([[1, 2, 2]]), calldata_gp=gp)
+    expected = [[0.75, np.nan, 2]]
+    np.testing.assert_array_equal(obj.sample_call_rate(), [1, 0, 1])
+    np.testing.assert_allclose(obj.dosage(), expected)
+    path = tmp_path / "padding.bgen"
+    BGENWriter(obj, path).write(phased=phased)
+    np.testing.assert_allclose(BGENReader(path).read().dosage(), expected, atol=1 / 255)

@@ -57,6 +57,12 @@ def test_pca_row_haplotype_ids_3d_two_rows_per_sample():
     assert out == ["x|0", "x|1", "y|0", "y|1"]
 
 
+@pytest.mark.parametrize("average", [True, False])
+def test_pca_row_ids_empty_bgen_selection(average):
+    snp = SNPObject(samples=np.array(["x", "y", "z"]), calldata_gp=np.empty((0, 3, 0)))
+    assert pca_row_haplotype_ids(snp, average_haplotypes=average, samples_subset=[2, 0]) == ["z", "x"]
+
+
 def test_pca_expanded_rows_preserve_haplotypes_across_variants():
     gt = np.array(
         [
@@ -511,3 +517,51 @@ def test_projection_requires_allele_metadata_for_other_objects(ref):
     model = PCA(n_components=1).fit(SNPObject(genotypes=dosage, variants_ref=["A"], variants_alt=["G"], **variants))
     with pytest.raises(ValueError, match="fitted variant order"):
         model.transform(SNPObject(genotypes=2 - dosage, variants_ref=ref, variants_alt=["G"], **variants))
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_pca_mixed_merge_matches_observed_calls_and_expected_dosages(paired):
+    gt = np.array([[0, 1], [1, 2], [0, 0]])
+    hard = np.stack([gt // 2, gt - gt // 2], axis=-1) if paired else gt
+    left = SNPObject(genotypes=hard, samples=np.array(["a", "b"]))
+    gp = np.array([[[0, 0, 1], [0, 1, 0]], [[0.5, 0.5, 0], [0, 1, 0]], [[0, 0, 1], [0, 0, 1]]])
+    right = SNPObject(calldata_gp=gp, samples=np.array(["c", "d"]))
+    merged = left.merge(right)
+    merged.calldata_gp[0, 0] = [0, 0, 1]  # Observed GT wins for sample PCA.
+    original = merged.genotypes.copy()
+    expected = np.array([[0, 1, 0], [1, 2, 0], [2, 0.5, 2], [1, 1, 2]]) / (2 if paired else 1)
+    model = PCA(n_components=2)
+    scores = model.fit_transform(merged)
+    np.testing.assert_allclose(model.X_, expected)
+    np.testing.assert_array_equal(model.samples_, ["a", "b", "c", "d"])
+    np.testing.assert_allclose(model.transform(merged, samples_subset=[3, 0]), scores[[3, 0]], atol=1e-10)
+    subset = model._get_data_from_snpobj(merged, samples_subset=[3, 1], snps_subset=[2, 0])
+    np.testing.assert_allclose(subset, expected[[3, 1]][:, [2, 0]])
+    np.testing.assert_array_equal(merged.genotypes, original)
+    if paired:
+        with pytest.raises(ValueError, match="missing"):
+            PCA(n_components=1, average_haplotypes=False).fit_transform(merged)
+
+
+@pytest.mark.parametrize("shape", [(3,), (2, 3), (2, 3, 0)])
+def test_pca_validates_probability_shape_before_selection(shape):
+    with pytest.raises(ValueError, match="Genotype probabilities require a 3D array"):
+        PCA(n_components=1).fit_transform(SNPObject(calldata_gp=np.empty(shape)))
+
+
+def test_pca_probability_only_and_masked_haploid_padding():
+    gp = np.eye(3)[[[0, 1, 2], [1, 2, 0]]]
+    obj = SNPObject(calldata_gp=gp, samples=np.array(["a", "b", "c"]))
+    model = PCA(n_components=1)
+    scores = model.fit_transform(obj)
+    np.testing.assert_allclose(model.X_, [[0, 1], [1, 2], [2, 0]])
+    np.testing.assert_allclose(model.transform(obj), scores, atol=1e-10)
+    np.testing.assert_array_equal(model.samples_, obj.samples)
+    with pytest.raises(ValueError, match="Haplotype PCA"):
+        PCA(average_haplotypes=False)._get_data_from_snpobj(obj)
+    gt = np.ma.array([[[1, 1], [0, 1]]], mask=[[[0, 1], [0, 0]]])
+    obj = SNPObject(genotypes=gt, calldata_ploidy=np.array([[1, 2]]), calldata_gp=gp[:1, :2])
+    np.testing.assert_allclose(model._get_data_from_snpobj(obj), [[1], [0.5]])
+    gt.mask[0, 0, 0] = True
+    with pytest.raises(ValueError, match="missing"):
+        model._get_data_from_snpobj(obj)

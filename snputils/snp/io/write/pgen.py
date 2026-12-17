@@ -164,21 +164,23 @@ class PGENWriter:
         dosage_genotypes = False if self.__snpobj.genotypes.ndim == 3 else True
         if not dosage_genotypes:
             num_variants, num_samples, num_alleles = self.__snpobj.genotypes.shape
+            ploidy = self.__snpobj.calldata_ploidy
             flat_genotypes = phased_to_flat_alleles(
-                self.__snpobj.genotypes,
+                self.__snpobj._masked_hard_calls(),
+                ploidy=ploidy,
                 rename_missing_values=self.__rename_missing_values,
                 before=self.__missing_before,
                 after=self.__missing_after,
             )
             if num_alleles == 2:
                 pairs = flat_genotypes.reshape(num_variants, num_samples, 2)
-                ploidy = self.__snpobj.calldata_ploidy
                 if ploidy is not None:
                     if ploidy.shape != (num_variants, num_samples) or np.any((ploidy < 0) | (ploidy > 2)):
                         raise ValueError("Hard-call export requires matching haploid or diploid ploidy.")
                     if np.any(((ploidy == 1) & (pairs[..., 1] >= 0)) | ((ploidy == 0) & ((pairs[..., 0] >= 0) | (pairs[..., 1] >= 0)))):
                         raise ValueError("A called genotype is incompatible with its recorded ploidy.")
-                    haploid = (ploidy == 1) & (pairs[..., 0] >= 0) & (pairs[..., 1] < 0)
+                    # Duplicate the recorded allele, including a native missing call.
+                    haploid = (ploidy == 1) & (pairs[..., 0] != pairs[..., 1])
                     if np.any(haploid):
                         flat_genotypes = flat_genotypes.copy()
                         pairs = flat_genotypes.reshape(num_variants, num_samples, 2)
@@ -204,7 +206,7 @@ class PGENWriter:
                         writer.append_alleles(variant_genotypes, all_phased=True)
         else:
             genotypes = plink_hardcalls(
-                self.__snpobj.genotypes,
+                self.__snpobj._masked_hard_calls(),
                 ploidy=self.__snpobj.calldata_ploidy,
                 rename_missing_values=self.__rename_missing_values,
                 before=self.__missing_before,

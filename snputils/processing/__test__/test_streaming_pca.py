@@ -735,3 +735,23 @@ def test_object_array_containing_masked_constant_in_samples_is_rejected():
 
     with pytest.raises(ValueError, match="nonmissing sample IDs"):
         StreamingPCA(1).fit_transform(_ObjReader(), chunk_size=4)
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_streaming_pca_preserves_scale_across_mixed_blocks(paired):
+    dosage = np.random.default_rng(56).integers(0, 3, (10, 5))
+    raw = np.stack([dosage // 2, dosage - dosage // 2], axis=2) if paired else dosage
+
+    class MixedReader(Reader):
+        def iter_read(self, chunk_size):
+            for i, chunk in enumerate(super().iter_read(chunk_size)):
+                if i % 2:
+                    chunk.calldata_gp = np.eye(3)[dosage[i * chunk_size:(i + 1) * chunk_size]]
+                    chunk.genotypes = chunk.genotypes.copy()
+                    chunk.genotypes[:, 0] = -1
+                yield chunk
+
+    reader = MixedReader(raw)
+    model = StreamingPCA(2)
+    scores = model.fit_transform(reader, chunk_size=3)
+    np.testing.assert_allclose(model.transform(Reader(raw), chunk_size=4), scores, atol=1e-10)

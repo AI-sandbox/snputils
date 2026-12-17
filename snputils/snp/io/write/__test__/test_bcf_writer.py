@@ -376,3 +376,22 @@ def test_bcf_dosage_roundtrip_preserves_call_ploidy(tmp_path, chromosome):
         np.testing.assert_array_equal(observed.genotypes, genotypes)
         np.testing.assert_array_equal(observed.calldata_ploidy, ploidy)
         np.testing.assert_allclose(observed.allele_freq(), source.allele_freq())
+
+
+def test_bcf_header_indexes_contigs_in_record_order(tmp_path):
+    import gzip
+
+    obj = SNPObject(
+        genotypes=np.array([[0], [1], [2]]), samples=np.array(["s"]),
+        variants_chrom=np.array(["22", "22", "3"]), variants_pos=np.array([1, 2, 1]),
+        variants_ref=np.repeat("C", 3), variants_alt=np.repeat("T", 3),
+    )
+    path = tmp_path / "indexed.bcf"
+    obj.save_bcf(path)
+    with gzip.open(path, "rb") as handle:
+        assert handle.read(5) == b"BCF\x02\x02"
+        header = handle.read(int.from_bytes(handle.read(4), "little")).decode()
+    assert [line for line in header.splitlines() if line.startswith("##contig=")] == [
+        "##contig=<ID=22,IDX=0>", "##contig=<ID=3,IDX=1>"
+    ]
+    np.testing.assert_array_equal(BCFReader(path).read().variants_chrom, obj.variants_chrom)

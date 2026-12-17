@@ -8,6 +8,7 @@ import numpy as np
 from pandas import NA, NaT
 
 from .pca import PCA, _PCAInput
+from snputils._utils.genotypes import _genotype_exclusions
 from snputils.snp.genobj.snpobj import _is_missing_variant_id
 from snputils.snp.io.read.pgen import PGENReader
 
@@ -50,9 +51,12 @@ class StreamingPCA:
         prep = PCA()
         samples = None
         for chunk in reader.iter_read(chunk_size=chunk_size, **reader_options):
+            if chunk.genotypes is None and self.average_haplotypes and getattr(chunk, "calldata_gp", None) is not None:
+                chunk = chunk._with_probability_calls()
             if chunk.genotypes is None:
                 raise ValueError("Each PCA block must contain genotype calls.")
-            if np.ma.is_masked(chunk.genotypes):
+            excluded = _genotype_exclusions(chunk.genotypes, getattr(chunk, "calldata_ploidy", None))
+            if excluded is not None and excluded.any():
                 raise ValueError("PCA does not support missing genotype values.")
             if len(chunk.genotypes) == 0:
                 continue

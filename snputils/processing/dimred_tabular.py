@@ -16,6 +16,7 @@ from typing import Any, List, Literal, Optional, Sequence, Union
 import numpy as np
 import pandas as pd
 
+from snputils._utils.genotypes import _validate_probability_shape
 from snputils.snp.genobj.snpobj import SNPObject
 
 ComponentStyle = Literal["PC", "MDS"]
@@ -25,7 +26,7 @@ def _to_numpy2d(X: Any) -> np.ndarray:
     """Coerce embedding matrix to a 2D float ndarray (handles torch.Tensor)."""
     if hasattr(X, "detach"):
         return np.asarray(X.detach().cpu().numpy(), dtype=float)
-    a = np.asarray(X, dtype=float)
+    a = np.asanyarray(X, dtype=float)
     if a.ndim != 2:
         raise ValueError(f"embedding must be 2D, got shape {a.shape}")
     return a
@@ -98,17 +99,23 @@ def _pca_row_ids(
             "Set sample IDs on the SNPObject or pass explicit row IDs to save_embedding_table."
         )
     s = np.asarray(snpobj.samples, dtype=str)
-    gt = snpobj.genotypes
-    if gt.ndim not in (2, 3):
-        raise ValueError(f"genotypes must be 2D or 3D, got {gt.ndim}D")
-    if len(s) != gt.shape[1]:
+    if snpobj.genotypes is not None:
+        shape = snpobj.genotypes.shape
+        if len(shape) not in (2, 3):
+            raise ValueError(f"genotypes must be 2D or 3D, got {len(shape)}D")
+    elif snpobj.calldata_gp is not None:
+        _validate_probability_shape(snpobj.calldata_gp)
+        shape = snpobj.calldata_gp.shape[:2]
+    else:
+        raise ValueError("PCA row IDs require genotypes or genotype probabilities.")
+    if len(s) != shape[1]:
         raise ValueError(
-            f"Length of samples ({len(s)}) does not match genotype matrix ({gt.shape[1]} samples)."
+            f"Length of samples ({len(s)}) does not match genotype matrix ({shape[1]} samples)."
         )
     samples = s[_pca_subset_indexer(samples_subset, len(s))].tolist()
-    if gt.ndim == 2 or average_haplotypes:
+    if len(shape) == 2 or average_haplotypes:
         return samples, samples
-    ploidy = gt.shape[2]
+    ploidy = shape[2]
     sample_ids = [sample for sample in samples for _ in range(ploidy)]
     haplotype_ids = [f"{sample}|{i}" for sample in samples for i in range(ploidy)]
     return sample_ids, haplotype_ids

@@ -5,7 +5,7 @@ from typing import List, Optional, Union
 import pandas as pd
 
 from .base import PhenotypeBaseReader
-from .phenotypeReader import _COMPRESSION_SUFFIXES, _format_suffix, _open_text, PhenotypeReader
+from .phenotypeReader import _COMPRESSION_SUFFIXES, _format_suffix, _open_text, _space_fields, _table_layout
 from snputils.phenotype.genobj import MultiPhenotypeObject
 
 log = logging.getLogger(__name__)
@@ -33,30 +33,15 @@ class MultiPhenReader(PhenotypeBaseReader):
             if self.file.suffix.lower() in _COMPRESSION_SUFFIXES:
                 raise ValueError("Outer gzip/Zstandard compression is not supported for .xlsx files.")
             return pd.read_excel(self.file, header=header, index_col=None, dtype=id_dtype)
-        if file_extension == ".csv":
+        if file_extension == ".phen" and sep != "\t":
             with _open_text(self.file) as handle:
-                return pd.read_csv(handle, sep=sep, header=header, dtype=id_dtype)
-        if file_extension in [".map", ".smap"]:
-            with _open_text(self.file) as handle:
-                return pd.read_csv(handle, sep=sep, header=header, dtype=id_dtype)
-        if file_extension == ".tsv":
-            with _open_text(self.file) as handle:
-                return pd.read_csv(handle, sep="\t", header=header, dtype=id_dtype)
-        if file_extension in [".txt", ".phe", ".pheno"]:
-            with _open_text(self.file) as handle:
-                return pd.read_csv(handle, sep=r"\s+", header=header, dtype=id_dtype)
-        if file_extension == ".phen":
-            with _open_text(self.file) as handle:
-                contents = [line.split() for line in handle if line.strip()]
+                contents = [_space_fields(line) for line in handle if line.strip()]
             if len(contents) < 2:
                 raise ValueError("Empty phenotype file.")
             header_cols = contents[0]
-            if any(len(row) != len(header_cols) for row in contents[1:]):
-                raise ValueError("Inconsistent column counts in .phen file.")
             return pd.DataFrame(contents[1:], columns=header_cols)
-        raise ValueError(
-            f"Unsupported file extension {file_extension}. Supported extensions: {SUPPORTED_EXTENSIONS}."
-        )
+        with _open_text(self.file) as handle:
+            return pd.read_csv(handle, sep=sep, header=header, dtype=id_dtype)
 
     def read(
         self,
@@ -76,11 +61,16 @@ class MultiPhenReader(PhenotypeBaseReader):
             )
 
         file_extension = _format_suffix(self.file)
+        if file_extension not in SUPPORTED_EXTENSIONS:
+            raise ValueError(
+                f"Unsupported file extension {file_extension}. Supported extensions: {SUPPORTED_EXTENSIONS}."
+            )
         if file_extension != ".xlsx":
-            has_iid_header = PhenotypeReader._has_header_with_iid(self.file)
-            if header is None and has_iid_header:
+            explicit_sep = sep if file_extension in (".csv", ".map", ".smap") else None
+            sep, columns = _table_layout(self.file, explicit_sep)
+            if header is None and columns is not None:
                 raise ValueError("header=None is not supported for headered phenotype files with IID.")
-            if not has_iid_header:
+            if columns is None:
                 raise ValueError("Phenotype file must include an IID column in the header.")
 
         phen_df = self._read_raw_table(sep=sep, header=header)
